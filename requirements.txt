@@ -1,0 +1,1 @@
+google-genai>=1.0  # needed to start; Gemini itself is only used if you add a Gemini key (hard messages, voice notes)

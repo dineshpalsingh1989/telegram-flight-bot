@@ -1,0 +1,6 @@
+# your keys and your users' data: never commit
+settings.json
+homes.json
+
+__pycache__/
+*.pyc
