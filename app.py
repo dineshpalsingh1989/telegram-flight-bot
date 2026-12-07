@@ -20,8 +20,8 @@ PORT = 8000
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
 DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "gemini-3.5-flash-lite"}
 GEMINI_MODELS = [  # (model id, label) from ai.google.dev/gemini-api/docs/models, checked Dec 2026
-    ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - cheapest, fast"),
-    ("gemini-3.8-flash", "Flash 3.8 - smarter, costs more"),
+    ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
+    ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
     ("gemini-flash-latest", "Flash latest - always Google's newest Flash"),
 ]
 HELP = ("Just tell me your trip in your own words, e.g. \"KL to Perth 8 Dec for 5 days, direct, 2 adults\".\n"
@@ -388,6 +388,10 @@ def _places(text, low):
     """(position, code, cue) for every place: our city list, world cities (when written with a capital or
     after to/from), airport codes in CAPITALS, and close spellings after to/from ("prth" -> Perth)."""
     found = {m.start(): (CITIES[m.group(1)], m.end()) for m in _CITY_RE.finditer(low)}
+    # shortcut: one search per learned word; fine for a few thousand words, build one regex if it grows past that
+    for word, info in list(BRAIN["places"].items()):  # place names the brain learned from customers
+        for m in re.finditer(_word_re(word), low):
+            found.setdefault(m.start(), (info["code"], m.end()))
     if _WORLD_RE:
         for m in _WORLD_RE.finditer(low):  # "nice" or "split" are words too, so ask for a capital or a cue
             capital = m.start() > 0 and text[m.start()].isupper()
@@ -437,7 +441,9 @@ def _prefs(low, slots):
 def understand(text, slots, today=None):
     """Fill trip slots from plain words: origin, dest, out, ret, oneway, days, plus preferences.
     Returns True if anything was understood."""
-    today, low = today or date.today(), text.lower()
+    today = today or date.today()
+    text = apply_brain(text)  # learned words first: "明天" becomes "tomorrow"
+    low = text.lower()
     places = _places(text, low)
     cued = {cue for _, _, cue in places if cue}
     free = [code for _, code, cue in places if not cue]
@@ -446,7 +452,7 @@ def understand(text, slots, today=None):
             slots[cue] = code
     if len(free) >= 2:  # "kl perth": first is from, last is to
         slots["origin"], slots["dest"] = free[0], free[-1]
-    elif free:
+    elif free and free[0] not in (slots.get("origin"), slots.get("dest")):  # "kul" again just confirms it
         code = free[0]
         if "dest" in cued or ("dest" in slots and "origin" not in slots and "origin" not in cued):
             slots["origin"] = code
@@ -454,17 +460,30 @@ def understand(text, slots, today=None):
             slots["dest"] = code
     got = bool(places)
     for m in _DATE_RE.finditer(low):
-        going = re.search(r"\b(go|pergi|depart|leave)\b", low[:m.start()][-12:])
+        before = low[:m.start()][-16:]
+        going = re.search(r"\b(go|pergi|depart|leave)\b", before)
+        back = re.search(r"\b(return|returning|back|balik|pulang)\b", before)
         try:
             ds = _dates_from(m, today)
-            if m["wd"] and "out" in slots and not going:
+            if m["wd"] and "out" in slots and not going and (back or not slots.get("done")):
                 ds = [_next_weekday(m["wd"], date.fromisoformat(slots["out"]))]  # "back thursday" = after departure
         except (ValueError, KeyError):
             continue
-        for d in ds:
-            role = "ret" if "out" in slots and not going else "out"
+        for i, d in enumerate(ds):
+            if len(ds) == 2:
+                role = ("out", "ret")[i]
+            elif back:
+                role = "ret"
+            elif going or "out" not in slots or slots.get("done"):  # after a search, a plain date = new departure
+                role = "out"
+            else:
+                role = "ret"
             if role == "ret" and len(ds) == 1 and slots.get("ret") and d.isoformat() < slots["out"]:
                 role = "out"  # a new earlier date after a full trip = changing the departure
+            if role == "out" and slots.pop("done", False):
+                slots.pop("ret", None)  # new departure: ask the return again (or use "days")
+            if role == "ret":
+                slots.pop("oneway", None)
             slots[role] = d.isoformat()
             got = True
     for m in _LENGTH_RE.finditer(low):
@@ -507,12 +526,139 @@ unknown = []  # messages the free brain did not understand, shown on the dashboa
 # shortcut: unknown list is in memory (last 50), lost on restart; save to a file if you want to keep it
 
 
+BRAIN_DIR = Path(__file__).with_name("brain")  # what the bot learned from customers' words
+_brain_lock = threading.Lock()
+
+
+# what a learned word can mean: the free brain already understands these, so a new word is swapped for one
+MEANINGS = ("one way", "direct", "back", "to", "from", "today", "tomorrow", "lusa", "morning", "afternoon",
+            "evening", "weekend", "ignore")  # ignore: filler like "我想" (I want), so it stops calling Gemini
+_KINDS = ("places", "words")  # brain/places.json: word -> airport; brain/words.json: word -> meaning
+
+
+def _load_brain():
+    brain = {}
+    for kind in _KINDS:
+        f = BRAIN_DIR / f"{kind}.json"
+        try:
+            brain[kind] = json.loads(f.read_text("utf-8")) if f.exists() else {}
+        except (OSError, ValueError):
+            traceback.print_exc()
+            brain[kind] = {}
+    return brain
+
+
+BRAIN = _load_brain()
+
+
+def _save_brain(kind):
+    BRAIN_DIR.mkdir(exist_ok=True)
+    (BRAIN_DIR / f"{kind}.json").write_text(json.dumps(BRAIN[kind], ensure_ascii=False, indent=1), "utf-8")
+
+
+def _word_re(word):
+    return rf"\b{re.escape(word)}\b" if word.isascii() else re.escape(word)  # 去珀斯 has no gaps between words
+
+
+def apply_brain(text):
+    """Swap learned words for words the free brain knows: "单程" -> "one way", "回来" -> "back"."""
+    for word in sorted(BRAIN["words"], key=len, reverse=True):
+        text = re.sub(_word_re(word), f" {BRAIN['words'][word]['means']} ", text, flags=re.I)
+    return text
+
+
+def unexplained_foreign(text):
+    """True if the message still has letters in another script that no learned word explains."""
+    low = apply_brain(text).lower()
+    for word in sorted(BRAIN["places"], key=len, reverse=True):
+        low = low.replace(word, " ")
+    return any(c.isalpha() and not c.isascii() for c in low)
+
+
+def learn(word, means, source):
+    """Save a customer's word with its meaning (an airport code, or one of MEANINGS / "5 days"), so next time
+    the free brain understands it without Gemini. Returns the cleaned word, or None if it isn't safe to learn."""
+    word = re.sub(r"\s+", " ", (word or "").strip().lower())
+    means = re.sub(r"\s+", " ", (means or "").strip())
+    if means.lower() == "ignore" and word.isascii():
+        return None  # only other scripts: an English or Malay word wrongly ignored would hide real meaning
+    if not (3 if word.isascii() else 1) <= len(word) <= 40 or re.search(r"[\d<>]", word) or word == means.lower():
+        return None
+    if word in _NOT_PLACES or word in MONTHS or word in DAYS or word in CITIES or word in MEANINGS or _DATE_RE.search(word):
+        return None
+    if re.fullmatch(r"[A-Za-z]{3}", means) and means.upper() in CODES:
+        kind, entry = "places", {"code": means.upper()}
+    elif means.lower() in MEANINGS or re.fullmatch(r"([1-9]|[1-5]\d) days", means.lower()):
+        kind, entry = "words", {"means": means.lower()}
+    else:
+        return None
+    with _brain_lock:
+        BRAIN[kind][word] = dict(entry, **{"from": source, "time": time.strftime("%Y-%m-%d %H:%M")})
+        _save_brain(kind)
+    return word
+
+
+def forget(word):
+    with _brain_lock:
+        for kind in _KINDS:
+            if BRAIN[kind].pop(word, None):
+                _save_brain(kind)
+
+
 def remember_home(chat_id, code):
     homes[str(chat_id)] = code
     HOMES_FILE.write_text(json.dumps(homes), "utf-8")
 
 
+USERS_DIR = Path(__file__).with_name("users")  # one folder per chat: profile.json + chat.jsonl (private data)
+_users_lock = threading.Lock()
+
+
+def log_chat(chat_id, who, text, sender=None):
+    """Add one line to users/<chat id>/chat.jsonl and keep that customer's profile.json up to date."""
+    folder = USERS_DIR / str(int(chat_id))
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        with _users_lock:
+            folder.mkdir(parents=True, exist_ok=True)
+            with open(folder / "chat.jsonl", "a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": now, "who": who, "text": text}, ensure_ascii=False) + "\n")
+            pf = folder / "profile.json"
+            p = json.loads(pf.read_text("utf-8")) if pf.exists() else {"id": int(chat_id), "first_seen": now, "messages": 0}
+            if sender:
+                name = " ".join(x for x in (sender.get("first_name"), sender.get("last_name")) if x)
+                p.update(name=name, username=sender.get("username", ""), language=sender.get("language_code", ""))
+            p["messages"] += who == "user"
+            p["last_seen"] = now
+            pf.write_text(json.dumps(p, ensure_ascii=False), "utf-8")
+    except (OSError, ValueError):  # a full disk must never stop the bot answering
+        traceback.print_exc()
+
+
+def load_users():
+    users = []
+    for pf in USERS_DIR.glob("*/profile.json"):
+        try:
+            users.append(json.loads(pf.read_text("utf-8")))
+        except (OSError, ValueError):
+            pass
+    return sorted(users, key=lambda p: p.get("last_seen", ""), reverse=True)
+
+
+def load_chat(chat_id, limit=500):
+    f = USERS_DIR / str(int(chat_id)) / "chat.jsonl"
+    if not f.exists():
+        return []
+    # shortcut: reads the whole file to show the last 500 lines; fine until a chat has many thousands of lines
+    return [json.loads(line) for line in f.read_text("utf-8").splitlines()[-limit:] if line.strip()]
+
+
 # ---------- Gemini: translator for what the free brain can't read, and voice notes ----------
+
+class WordMeaning(BaseModel):
+    text: str = Field(description="the word(s) exactly as written in the message")
+    means: str = Field(description="an airport code, or one of the listed meanings")
+
 
 class TripAI(BaseModel):
     origin: Optional[str] = Field(None, description="3-letter IATA code of the departure airport")
@@ -526,6 +672,7 @@ class TripAI(BaseModel):
     max_price: Optional[int] = Field(None, description="budget per booking, in the bot's currency")
     time_of_day: Optional[str] = Field(None, description="morning, afternoon or evening")
     reply: Optional[str] = Field(None, description="only when the message is not about a flight search")
+    learned_words: Optional[list[WordMeaning]] = Field(None, description="words a simple keyword bot may not know")
 
 
 AI_PROMPT = """You read messages sent to a flight-search bot. Today is {today}. The bot's currency is {currency}.
@@ -535,19 +682,43 @@ Return only what THIS message says; leave everything else null.
 - Dates: YYYY-MM-DD, never in the past. Resolve words like "next Friday", "Chinese New Year", "school holidays" from today.
 - one_way true only if they say one way. direct_only true only if they ask for direct / no transit.
 - If the message is not about searching flights (a question, small talk), leave the trip fields null and put a
-  short, friendly answer in the user's own language in reply. Never invent prices or flight times."""
+  short, friendly answer in the user's own language in reply. Never invent prices or flight times.
+- learned_words: teach a simple keyword bot this message's words, copied exactly as written (any language,
+  slang or spelling), one word or short phrase each, with what it means:
+  a place name -> its 3-letter airport code; or one of: one way, direct, back (= the return trip), to, from,
+  today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length).
+  Use ignore for other non-English filler words with no trip meaning (like "I want", "please").
+  Skip plain English words, and never teach "home" or "there"."""
+
+
+_clients = {}
 
 
 def gemini(s):
-    return genai.Client(api_key=s["gemini_key"])
+    # keep the client alive: a throwaway Client closes its connection before .models can use it
+    if s["gemini_key"] not in _clients:
+        _clients.clear()
+        _clients[s["gemini_key"]] = genai.Client(api_key=s["gemini_key"])
+    return _clients[s["gemini_key"]]
 
 
-def ai_understand(text, slots, s, today=None):
+def generate(s, **kw):
+    """One Gemini call; tries once more after 2 s when Google says it's busy (503 "high demand")."""
+    for attempt in (1, 2):
+        try:
+            return gemini(s).models.generate_content(model=s["gemini_model"] or DEFAULTS["gemini_model"], **kw)
+        except genai_errors.ServerError:
+            if attempt == 2:
+                raise
+            time.sleep(2)
+
+
+def ai_understand(text, slots, s, today=None, learned=None):
     """Ask Gemini to turn a message into trip details (small JSON answer: few tokens). Returns (got, reply)."""
     today = today or date.today()
     known = {k: v for k, v in slots.items() if k in ("origin", "dest", "out", "ret", "oneway")} or "nothing yet"
-    resp = gemini(s).models.generate_content(
-        model=s["gemini_model"] or DEFAULTS["gemini_model"], contents=text,
+    resp = generate(
+        s, contents=text,
         config=genai_types.GenerateContentConfig(
             system_instruction=AI_PROMPT.format(today=f"{today:%A} {today.isoformat()}", currency=s["currency"], known=known),
             response_mime_type="application/json", response_schema=TripAI))
@@ -580,7 +751,34 @@ def ai_understand(text, slots, s, today=None):
         put("max_price", t.max_price)
     if t.time_of_day in TIMES:
         put("time", t.time_of_day)
+    low = text.lower()
+    for w in t.learned_words or []:
+        word, means = (w.text or "").strip(), (w.means or "").strip()
+        # learn only words really in this message, that the free brain doesn't know yet, and only when the
+        # meaning agrees with what Gemini itself read from the message (so one odd answer can't teach nonsense)
+        if not word or word.lower() not in low or understand(word, {}, today) or not _agrees(means, t, slots, today):
+            continue
+        if learn(word, means, "Gemini") and learned is not None:
+            learned.append(f"{word.lower()} → {means.upper() if len(means) == 3 else means.lower()}")
     return got, (t.reply or "").strip()
+
+
+def _agrees(means, t, slots, today):
+    m = means.lower()
+    offsets = {"today": 0, "tomorrow": 1, "lusa": 2}
+    if m in offsets:
+        return (today + timedelta(days=offsets[m])).isoformat() in (t.depart_date, t.return_date)
+    if re.fullmatch(r"\d{1,2} days", m):
+        try:
+            return (date.fromisoformat(t.return_date) - date.fromisoformat(t.depart_date)).days == int(m.split()[0])
+        except (TypeError, ValueError):
+            return False
+    checks = {"ignore": True, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
+              "from": t.origin, "weekend": t.depart_date, "morning": t.time_of_day == "morning",
+              "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
+    if m in checks:
+        return bool(checks[m])
+    return len(m) == 3 and m.upper() in (slots.get("origin"), slots.get("dest"))
 
 
 def transcribe(token, voice, s):
@@ -588,14 +786,23 @@ def transcribe(token, voice, s):
     path = tg(token, "getFile", file_id=voice["file_id"])["file_path"]
     with urllib.request.urlopen(f"https://api.telegram.org/file/bot{token}/{path}", timeout=60) as r:
         audio = r.read()
-    resp = gemini(s).models.generate_content(
-        model=s["gemini_model"] or DEFAULTS["gemini_model"],
-        contents=[genai_types.Part.from_bytes(data=audio, mime_type=voice.get("mime_type") or "audio/ogg"),
+    resp = generate(
+        s, contents=[genai_types.Part.from_bytes(data=audio, mime_type=voice.get("mime_type") or "audio/ogg"),
                   "Write down exactly what is said in this voice message, in its own language. Only the words."])
     return (resp.text or "").strip()
 
 
 # ---------- telegram bot ----------
+
+def ai_error(e):
+    if e.code == 429:  # free tier: Flash-Lite allows 15 a minute and 500 a day
+        return ("I've hit my free AI limit for now. Please try again in a minute, or type it simply, "
+                "e.g. \"KL to Perth 8 Dec\".")
+    if e.code in (500, 503, 504):  # Google's side: "high demand", usually gone in a minute
+        return ("My AI helper is busy right now. Please try again in a minute, or type it simply, "
+                "e.g. \"KL to Perth 8 Dec\".")
+    return f"AI error ({e.code}): check the Gemini key and model in the dashboard. /fly still works."
+
 
 def tg(token, method, **params):
     r = http_json(f"https://api.telegram.org/bot{token}/{method}", params, timeout=40)
@@ -619,14 +826,20 @@ def trip_search(chat_id, slots, s, found):
         found.append(run_search(query, s, {k: slots[k] for k in PREF_KEYS if k in slots}))
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
         raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
-    trips.pop(chat_id, None)
+    slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     remember_home(chat_id, slots["origin"])
     return html.escape(note) + tg_results(*found[-1], s), True
 
 
 def handle(token, msg, s):
     chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
-    send = lambda t, **kw: tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+
+    def send(t, **kw):
+        log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", t)) if kw.get("parse_mode") else t)
+        return tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+
+    log_chat(chat_id, "user", text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"),
+             msg.get("from"))
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return send(f"Not allowed. Your chat ID is {chat_id}.")
@@ -641,6 +854,8 @@ def handle(token, msg, s):
         try:
             text = transcribe(token, voice, s)
         except Exception as e:
+            if isinstance(e, genai_errors.APIError):
+                return send(ai_error(e))
             return send(f"Sorry, I couldn't listen to that ({e}). Please type it instead.")
         if not text:
             return send("Sorry, I couldn't hear any words. Please try again or type it.")
@@ -667,15 +882,22 @@ def handle(token, msg, s):
         else:
             slots = trips.setdefault(chat_id, {})
             got = understand(text, slots)
+            # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
+            missed_place = unexplained_foreign(text)
             reply = None
             if not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
-            elif not got:
-                unknown.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
-                                   "next": "sent to Gemini" if s["gemini_key"] else "help shown"})
+            elif not got or (missed_place and s["gemini_key"]):
+                entry = {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
+                         "next": "sent to Gemini" if s["gemini_key"] else "help shown"}
+                unknown.insert(0, entry)
                 del unknown[50:]
                 if s["gemini_key"]:
-                    got, answer = ai_understand(text, slots, s)
+                    learned = []
+                    got2, answer = ai_understand(text, slots, s, learned=learned)
+                    got = got or got2
+                    if learned:
+                        entry["next"] = "Gemini understood · learned " + ", ".join(learned)
                     if not got:
                         reply = answer or ("Sorry, I didn't get that. " + HELP)
                 elif not slots:
@@ -684,8 +906,8 @@ def handle(token, msg, s):
                 reply, as_html = trip_search(chat_id, slots, s, found)
     except (ValueError, RuntimeError) as e:
         reply = str(e)
-    except genai_errors.ClientError as e:  # bad key, unknown model name, quota
-        reply = f"AI error ({e.code}): check the Gemini key and model in the dashboard. /fly still works."
+    except genai_errors.APIError as e:  # bad key, unknown model name, free limit, Google busy
+        reply = ai_error(e)
     except Exception as e:
         traceback.print_exc()
         reply = f"Something went wrong: {e}"
@@ -722,8 +944,10 @@ def handle_button(token, cq, s):
     if not saved or int(m[2]) >= len(saved[0]):
         return tg(token, "sendMessage", chat_id=chat_id, text="That search has expired. Please search again.")
     options, link, ret = saved
-    tg(token, "sendMessage", chat_id=chat_id, text=details_text(options[int(m[2])], s["currency"], link, ret),
-       parse_mode="HTML", disable_web_page_preview=True)
+    text = details_text(options[int(m[2])], s["currency"], link, ret)
+    log_chat(chat_id, "user", f"[tapped option {int(m[2]) + 1}]", cq.get("from"))
+    log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", text)))
+    tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview=True)
 
 
 def bot_loop():
@@ -813,6 +1037,19 @@ a{{color:#0b5cd5}}
 <button>Search</button></div></form>{result}</section>
 <section><h2>Recent searches</h2><div class="scroll"><table>
 <tr><th>Time</th><th>Trip</th><th class="n">Options</th><th class="n">Cheapest</th></tr>{rows}</table></div></section>
+<section><h2>Customers</h2>
+<p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
+<div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
+<th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
+<section id="brain"><h2>Brain: learned words</h2>
+<p><small>Words the bot learned from customers (via Gemini) or from you: places, and words for one way, direct, return,
+dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
+<form method="post" action="/teach" class="row" style="margin-bottom:12px">
+<div class="f"><label for="tw">Word customers use</label><input id="tw" name="word" maxlength="40" placeholder="e.g. 珀斯 or kl sentral" required></div>
+<div class="f"><label for="tc">Means</label><input id="tc" name="means" list="meanings" maxlength="20" placeholder="PER, one way, back, tomorrow..." required>
+<datalist id="meanings">{meaning_options}<option value="5 days"></datalist></div>
+<button>Teach</button></form>{teach_msg}
+<div class="scroll"><table><tr><th>Word</th><th>Means</th><th>Learned from</th><th>When</th><th></th></tr>{brain_rows}</table></div></section>
 <section><h2>Messages the bot didn't understand</h2>
 <p><small>What people typed that the free brain couldn't read. Use it to see which words or cities to teach it.</small></p>
 <div class="scroll"><table><tr><th>Time</th><th>Message</th><th>What happened</th></tr>{unknown_rows}</table></div></section>
@@ -835,8 +1072,29 @@ def results_html(trip, options, link, ret, s):
     return "".join(out)
 
 
+def user_page(chat_id):
+    esc = lambda v: html.escape(str(v), quote=True)
+    p = next((u for u in load_users() if str(u.get("id")) == chat_id), {"id": chat_id})
+    lines = "".join(f'<div class="m {"u" if c["who"] == "user" else "b"}"><div>{esc(c["text"])}</div>'
+                    f'<small>{esc(c["time"])}</small></div>' for c in load_chat(chat_id)) or "<p>No messages yet.</p>"
+    facts = [("Chat ID", p["id"]), ("Telegram", "@" + p["username"] if p.get("username") else "-"),
+             ("Flies from", homes.get(chat_id, "-")), ("Language", p.get("language") or "-"),
+             ("Messages", p.get("messages", 0)), ("First seen", p.get("first_seen", "-")), ("Last seen", p.get("last_seen", "-"))]
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(p.get('name') or chat_id)} · Flight Bot</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+body{{margin:0;background:#eef2f8;color:#0f172a;font:16px/1.5 system-ui,"Segoe UI",sans-serif}}
+header{{background:#0b2a5b;color:#fff;padding:20px max(4vw,16px)}} header a{{color:#b9cbe8}} h1{{margin:4px 0 0;font-size:26px}}
+main{{max-width:820px;margin:0 auto;padding:24px 16px 48px}} section{{background:#fff;border:1px solid #d6dee9;border-radius:12px;padding:20px;margin-bottom:20px}}
+dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}} dt{{font-weight:600;color:#475569}} dd{{margin:0}}
+.m{{max-width:80%;margin:8px 0;padding:10px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}}
+.u{{margin-left:auto;background:#dcfce7}} .b{{background:#f1f5f9}} small{{display:block;font-size:12px;color:#64748b;margin-top:4px}}
+</style></head><body><header><a href="/">← Dashboard</a><h1>{esc(p.get('name') or 'Chat ' + chat_id)}</h1></header><main>
+<section><dl>{"".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in facts)}</dl></section>
+<section>{lines}</section></main></body></html>"""
+
+
 class Dashboard(BaseHTTPRequestHandler):
-    def page(self, result="", form=None, saved=False):
+    def page(self, result="", form=None, saved=False, teach_msg=""):
         s, form = load_settings(), form or {}
         rows = "".join(f"<tr><td>{h['time']}</td><td>{html.escape(h['trip'])}</td><td class=\"n\">{h['found']}</td>"
                        f"<td class=\"n\">{h['cheapest'] or '-'}</td></tr>" for h in history) \
@@ -847,9 +1105,22 @@ class Dashboard(BaseHTTPRequestHandler):
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
             bot=esc(status["bot"]), dot="#3ddc84" if status["bot"].startswith("running") else "#f87171",
-            saved='<div class="ok">Settings saved.</div>' if saved else "", result=result, rows=rows,
+            saved='<div class="ok">Settings saved.</div><script>history.replaceState(null, "", "/")</script>' if saved else "", result=result, rows=rows,
             unknown_rows="".join(f"<tr><td>{esc(u['time'])}</td><td>{esc(u['text'])}</td><td>{esc(u['next'])}</td></tr>"
                                  for u in unknown) or '<tr><td colspan="3"><small>Nothing yet.</small></td></tr>',
+            teach_msg=teach_msg, meaning_options="".join(f'<option value="{m}">' for m in MEANINGS),
+            brain_rows="".join(
+                f"<tr><td>{esc(w)}</td><td>{esc(i.get('code') or i.get('means'))}</td><td>{esc(i.get('from', ''))}</td><td>{esc(i.get('time', ''))}</td>"
+                f'<td><form method="post" action="/forget"><input type="hidden" name="word" value="{esc(w)}">'
+                f'<button style="min-height:32px;padding:0 12px;background:#64748b">Forget</button></form></td></tr>'
+                for w, i in sorted([*BRAIN["places"].items(), *BRAIN["words"].items()], key=lambda x: x[1].get("time", ""), reverse=True))
+            or '<tr><td colspan="5"><small>Nothing learned yet.</small></td></tr>',
+            user_rows="".join(
+                f"<tr><td>{esc(p.get('name') or '-')}</td><td>{esc('@' + p['username'] if p.get('username') else '-')}</td>"
+                f"<td>{esc(p['id'])}</td><td>{esc(homes.get(str(p['id']), '-'))}</td><td>{esc(p.get('language') or '-')}</td>"
+                f"<td class=\"n\">{esc(p.get('messages', 0))}</td><td>{esc(p.get('last_seen', ''))}</td>"
+                f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in load_users())
+            or '<tr><td colspan="8"><small>No one yet.</small></td></tr>',
             f_o=esc(form.get("o", "KUL")), f_d=esc(form.get("d", "PER")),
             f_od=esc(form.get("od", "")), f_rd=esc(form.get("rd", "")),
             **{k: esc(v) for k, v in s.items()})
@@ -869,7 +1140,15 @@ class Dashboard(BaseHTTPRequestHandler):
         if not self.local_only():
             return
         path, _, query = self.path.partition("?")
-        self.page(saved=query == "saved=1") if path == "/" else self.send_error(404)
+        if path == "/":
+            return self.page(saved=query == "saved=1")
+        chat_id = urllib.parse.parse_qs(query).get("id", [""])[0]
+        if path != "/user" or not re.fullmatch(r"-?\d{1,20}", chat_id):
+            return self.send_error(404)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(user_page(chat_id).encode())
 
     def do_POST(self):
         if not self.local_only():
@@ -895,6 +1174,17 @@ class Dashboard(BaseHTTPRequestHandler):
             save_settings(s)
             self.send_response(303)
             self.send_header("Location", "/?saved=1")
+            self.end_headers()
+        elif self.path == "/teach":
+            word = learn(form.get("word"), form.get("means"), "you")
+            msg = (f'<div class="ok">Learned: {html.escape(word)} → {html.escape(form["means"])}</div>' if word else
+                   '<div class="err">Not saved: the word can\'t be a number, date or a word the bot already knows, and '
+                   '"means" must be an airport code (PER) or one of the suggestions.</div>')
+            self.page(teach_msg=msg)
+        elif self.path == "/forget":
+            forget(form.get("word", ""))
+            self.send_response(303)
+            self.send_header("Location", "/#brain")
             self.end_headers()
         elif self.path == "/search":
             s = load_settings()

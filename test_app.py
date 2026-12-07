@@ -6,6 +6,10 @@ from unittest import mock
 import app
 app.HOMES_FILE = Path(tempfile.mkdtemp()) / "homes.json"  # never the real one
 app.homes = {}
+app.gemini = lambda s: app.genai.Client(api_key=s["gemini_key"])  # no client cache, so each test can mock Client
+app.BRAIN_DIR = Path(tempfile.mkdtemp()) / "brain"  # never the real brain
+app.BRAIN = {"places": {}, "words": {}}
+app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"  # never the real customer folders
 
 assert app.parse_query("/fly kul per 2099-01-15") == ("KUL", "PER", "2099-01-15", None)
 assert app.parse_query("/fly KUL PER 2099-01-15 2099-01-22")[3] == "2099-01-22"
@@ -89,6 +93,64 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), \
     app.handle("t", {"chat": {"id": 77}, "text": "saya mahu ke 珀斯"}, s_ai)
 assert "Flying to PER. Where are you flying from" in sent[-1][1]["text"], sent[-1]
 assert app.unknown[0]["text"] == "saya mahu ke 珀斯" and app.unknown[0]["next"] == "sent to Gemini"
+
+# the brain learns: Gemini reads a new place word once, then the free brain knows it (no Gemini next time)
+pw = app.TripAI(destination="PER", depart_date="2099-02-03", learned_words=[app.WordMeaning(text="珀斯", means="PER"),
+                app.WordMeaning(text="home", means="PER"), app.WordMeaning(text="Bangkok", means="BKK")])
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=fake_gemini(pw)):
+    app.handle("t", {"chat": {"id": 80}, "text": "我想2月3号去珀斯"}, s_ai)
+assert set(app.BRAIN["places"]) == {"珀斯"} and app.BRAIN["places"]["珀斯"]["code"] == "PER", app.BRAIN
+assert app.unknown[0]["next"] == "Gemini understood · learned 珀斯 → PER"
+assert json.loads((app.BRAIN_DIR / "places.json").read_text("utf-8"))["珀斯"]["code"] == "PER", "saved in brain/"
+no_ai = mock.Mock(side_effect=AssertionError("Gemini must not be called"))
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", no_ai):
+    app.handle("t", {"chat": {"id": 81}, "text": "nak pergi 珀斯"}, s_ai)
+assert "Flying to PER" in sent[-1][1]["text"], sent[-1]
+# a known date but an unknown foreign place still goes to Gemini (it used to stop at "where to?")
+with mock.patch.object(app, "tg", side_effect=fake_tg), \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(destination="BKK", learned_words=[app.WordMeaning(text="曼谷", means="BKK")]))):
+    app.handle("t", {"chat": {"id": 82}, "text": "esok ke 曼谷"}, s_ai)
+assert app.trips[82]["dest"] == "BKK" and "曼谷" in app.BRAIN["places"]
+for word, code in (("15 jan", "PER"), ("perth", "PER"), ("xx", "ZZZ"), ("to", "PER"), ("<b>", "PER")):
+    assert app.learn(word, code, "you") is None, word
+assert app.learn("KL Sentral", "kul", "you") == "kl sentral" and app.understand("kl sentral to perth", {}, T)
+app.forget("kl sentral")
+assert "kl sentral" not in app.BRAIN["places"]
+# it learns any trip word, not only places: Gemini explains "单程/明天/回来", the free brain uses them next time
+today = app.date.today()
+tmr = (today + app.timedelta(days=1)).isoformat()
+ai = app.TripAI(destination="PER", depart_date=tmr, one_way=True, learned_words=[
+    app.WordMeaning(text="单程", means="one way"), app.WordMeaning(text="明天", means="tomorrow"),
+    app.WordMeaning(text="直飞", means="direct"),  # Gemini didn't set direct_only: disagrees, so not learned
+    app.WordMeaning(text="早上", means="lunch"),  # not a meaning we know: not learned
+    app.WordMeaning(text="去", means="ignore")])  # filler in another script: learned, so it stops calling Gemini
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=fake_gemini(ai)):
+    app.handle("t", {"chat": {"id": 84}, "text": "明天 单程 直飞 早上 去珀斯"}, s_ai)
+assert set(app.BRAIN["words"]) == {"单程", "明天", "去"}, app.BRAIN["words"]
+assert app.unknown[0]["next"] == "Gemini understood · learned 单程 → one way, 明天 → tomorrow, 去 → ignore"
+assert not app.unexplained_foreign("明天 单程 去珀斯") and app.unexplained_foreign("明天 我想 去珀斯")
+assert app.learn("please", "ignore", "you") is None
+assert json.loads((app.BRAIN_DIR / "words.json").read_text("utf-8"))["单程"]["means"] == "one way"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), \
+     mock.patch.object(app.genai, "Client", no_ai):
+    app.handle("t", {"chat": {"id": 85}, "text": "kl 明天 单程 珀斯"}, s_ai)  # all learned: no Gemini needed
+assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": True, "done": True}, app.trips[85]
+assert app.understand("nak balik 回来 5 jan", {"out": "2027-01-01"}, T) and app.learn("回来", "back", "you") == "回来"
+assert app.understand("回来 5 jan", sl := {"out": "2026-12-20", "dest": "PER"}, T) and sl["ret"] == "2027-01-05"
+assert app.learn("一周", "7 days", "you") == "一周" and app.understand("kl to perth 8 dec 一周", sl := {}, T) and sl["ret"] == "2026-12-15"
+assert app.learn("xyz", "fly me", "you") is None and app.learn("esok", "tomorrow", "you") is None
+app.forget("一周")
+assert "一周" not in app.BRAIN["words"]
+# free tier limit: a friendly message, not a raw error
+limited = mock.Mock()
+limited.models.generate_content.side_effect = app.genai_errors.ClientError(429, {"error": {"message": "quota"}})
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=limited):
+    app.handle("t", {"chat": {"id": 83}, "text": "zzz qqq"}, s_ai)
+assert "free AI limit" in sent[-1][1]["text"], sent[-1]
+limited.models.generate_content.side_effect = app.genai_errors.ServerError(503, {"error": {"message": "high demand"}})
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=limited):
+    app.handle("t", {"chat": {"id": 83}, "text": "zzz qqq"}, s_ai)
+assert "AI helper is busy" in sent[-1][1]["text"], sent[-1]
 
 # voice note: no key -> asks to type; with key -> transcribed, then the free brain searches
 with mock.patch.object(app, "tg", side_effect=fake_tg):
@@ -271,6 +333,7 @@ fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
     app.handle("t", {"chat": {"id": 501}, "text": "kl to perth 15 jan 2099 one way"}, s)
     assert app.homes["501"] == "KUL"
+    app.handle("t", {"chat": {"id": 501}, "text": "/reset"}, s)
     app.handle("t", {"chat": {"id": 501}, "text": "perth 16 jan 2099 sehala"}, s)
     assert "your usual airport" in sent[-1][1]["text"] and "489 MYR" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 502}, "text": "/home pen"}, s)
@@ -279,6 +342,35 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
     assert app.unknown[0] == {"time": app.unknown[0]["time"], "text": "blah blah", "next": "help shown"}
 assert json.loads(app.HOMES_FILE.read_text("utf-8"))["502"] == "PEN", "saved to the (test) homes file"
 
+# the bot remembers the last trip: follow-ups change it instead of starting over
+sent = []
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    msg = lambda t: app.handle("t", {"chat": {"id": 601}, "text": t, "from": {"first_name": "Ali", "username": "ali_k", "language_code": "ms"}}, s)
+    msg("kl to perth 23 jan 2099 one way")
+    msg("return back on 23 feb 2099")
+    assert app.trips[601]["ret"] == "2099-02-23" and app.trips[601]["out"] == "2099-01-23", app.trips[601]
+    assert "489 MYR" in sent[-1][1]["text"], "searched again with the return date"
+    msg("what about bangkok")
+    assert app.trips[601]["dest"] == "BKK" and app.trips[601]["ret"] == "2099-02-23"
+    msg("1 mar 2099")  # new departure: return asked again
+    assert app.trips[601]["out"] == "2099-03-01" and "ret" not in app.trips[601] and "Return trip?" in sent[-1][1]["text"]
+    msg("kul")  # repeating the origin must not make it the destination
+    assert app.trips[601]["dest"] == "BKK"
+    msg("10 mar 2099")
+    assert app.trips[601]["ret"] == "2099-03-10"
+assert u("return back on 23 feb") == {"ret": "2027-02-23"}, "a return date is never read as the departure"
+assert u("perth", "back 20 dec", "10 dec") == {"dest": "PER", "ret": "2026-12-20", "out": "2026-12-10"}
+
+# every chat gets its own folder; the dashboard lists customers and shows their chat, escaped
+p = json.loads((app.USERS_DIR / "601" / "profile.json").read_text("utf-8"))
+assert p["name"] == "Ali" and p["username"] == "ali_k" and p["language"] == "ms" and p["messages"] == 6
+chat = app.load_chat(601)
+assert chat[0] == {"time": chat[0]["time"], "who": "user", "text": "kl to perth 23 jan 2099 one way"}
+assert chat[1]["who"] == "bot" and "489 MYR" in chat[1]["text"] and "<b>" not in chat[1]["text"]
+app.log_chat(601, "user", "<img src=x>")
+assert "&lt;img" in app.user_page("601") and "<img src=x>" not in app.user_page("601") and "@ali_k" in app.user_page("601")
+
 # dashboard lists not-understood messages, escaped
 app.unknown.insert(0, {"time": "now", "text": "<script>x</script>", "next": "help shown"})
 d = app.Dashboard.__new__(app.Dashboard)
@@ -286,6 +378,8 @@ d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(
 with mock.patch.object(app, "load_settings", return_value=s):
     d.page()
 page_html = d.wfile.write.call_args[0][0].decode()
+assert "Brain: learned words" in page_html and "珀斯" in page_html
+assert "Open chat" in page_html and "ali_k" in page_html
 assert "Messages the bot didn't understand" in page_html and "&lt;script&gt;x" in page_html and "<script>x" not in page_html
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
