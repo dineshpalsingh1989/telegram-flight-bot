@@ -1,0 +1,127 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 470" width="1220" height="470" role="img" aria-label="Comic strip of what's new: 1. a robot sends easy messages to Flash-Lite and hard ones to Gemini 4, switching when one is busy. 2. A customer asks how about China and gets China's cheapest cities. 3. A calendar shows March as the cheapest month and a Batik Air sale tag. 4. A postman robot collects errors, searches and AI notes and says the report is ready.">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2f80ed"/><stop offset="1" stop-color="#9fd3ff"/>
+    </linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d5e1f2"/>
+    </linearGradient>
+    <g id="robot">
+      <line x1="0" y1="-62" x2="0" y2="-80" stroke="#1b3a6b" stroke-width="4"/>
+      <circle cx="0" cy="-84" r="7" fill="#ff5d73"/>
+      <rect x="-38" y="-62" width="76" height="58" rx="18" fill="url(#metal)" stroke="#1b3a6b" stroke-width="4"/>
+      <circle cx="-14" cy="-36" r="8" fill="#1b3a6b"/><circle cx="14" cy="-36" r="8" fill="#1b3a6b"/>
+      <circle cx="-11" cy="-39" r="3" fill="#fff"/><circle cx="17" cy="-39" r="3" fill="#fff"/>
+      <path d="M-14 -18 q14 12 28 0" fill="none" stroke="#1b3a6b" stroke-width="4" stroke-linecap="round"/>
+      <circle cx="-28" cy="-22" r="5" fill="#ffb3c0"/><circle cx="28" cy="-22" r="5" fill="#ffb3c0"/>
+      <rect x="-30" y="2" width="60" height="52" rx="14" fill="url(#metal)" stroke="#1b3a6b" stroke-width="4"/>
+      <circle cx="0" cy="26" r="8" fill="#3ddc84" stroke="#1b3a6b" stroke-width="3"/>
+    </g>
+  </defs>
+
+  <rect width="1220" height="470" rx="26" fill="url(#bg)"/>
+  <text x="610" y="48" text-anchor="middle" font-family="'Comic Sans MS','Segoe UI',sans-serif" font-size="32" font-weight="700" fill="#fff">What's new in the Flight Bot</text>
+
+  <g font-family="'Comic Sans MS','Segoe UI',sans-serif" fill="#0f172a">
+    <!-- 1. smart model picker -->
+    <g transform="translate(20 70)">
+      <rect width="282" height="380" rx="18" fill="#fffdf6" stroke="#0b2a5b" stroke-width="4"/>
+      <text x="16" y="34" font-size="20" font-weight="700">1. A smarter brain</text>
+      <rect x="160" y="62" width="110" height="44" rx="12" fill="#3ddc84" stroke="#0b2a5b" stroke-width="3"/>
+      <text x="215" y="82" text-anchor="middle" font-size="13" font-weight="700">Flash-Lite</text>
+      <text x="215" y="98" text-anchor="middle" font-size="12">easy chat</text>
+      <rect x="160" y="124" width="110" height="44" rx="12" fill="#b388ff" stroke="#0b2a5b" stroke-width="3"/>
+      <text x="215" y="144" text-anchor="middle" font-size="13" font-weight="700">Gemini 4</text>
+      <text x="215" y="160" text-anchor="middle" font-size="12">hard questions</text>
+      <path d="M110 150 C135 150 135 86 155 86" fill="none" stroke="#0b2a5b" stroke-width="3" stroke-dasharray="6 5"/>
+      <path d="M110 160 L155 148" fill="none" stroke="#0b2a5b" stroke-width="3"/>
+      <polygon points="155,80 147,91 158,92" fill="#0b2a5b"/>
+      <use href="#robot" x="70" y="230"/>
+      <path d="M118 196 h146 a12 12 0 0 1 12 12 v44 a12 12 0 0 1 -12 12 h-120 l-14 14 v-14 h-12 a12 12 0 0 1 -12 -12 v-44 a12 12 0 0 1 12 -12z" fill="#fff" stroke="#0b2a5b" stroke-width="3" transform="translate(-14 0)"/>
+      <text x="188" y="222" text-anchor="middle" font-size="14">Too busy?</text>
+      <text x="188" y="242" text-anchor="middle" font-size="14" font-weight="700">I'll switch!</text>
+      <text x="141" y="330" text-anchor="middle" font-size="14">Picks the right Gemini for</text>
+      <text x="141" y="350" text-anchor="middle" font-size="14">each message, all by itself</text>
+    </g>
+
+    <!-- 2. country -> its cheapest cities -->
+    <g transform="translate(320 70)">
+      <rect width="282" height="380" rx="18" fill="#fffdf6" stroke="#0b2a5b" stroke-width="4"/>
+      <text x="16" y="34" font-size="20" font-weight="700">2. "How about China?"</text>
+      <rect x="120" y="52" width="146" height="36" rx="16" fill="#e1fec6" stroke="#0b2a5b" stroke-width="3"/>
+      <text x="193" y="76" text-anchor="middle" font-size="15">how about china?</text>
+      <rect x="18" y="102" width="246" height="164" rx="14" fill="#fff" stroke="#0b2a5b" stroke-width="3"/>
+      <rect x="18" y="102" width="246" height="34" rx="14" fill="#e2557a"/>
+      <rect x="18" y="122" width="246" height="14" fill="#e2557a"/>
+      <text x="141" y="125" text-anchor="middle" font-size="15" font-weight="700" fill="#fff">Cheapest in China</text>
+      <g font-size="15">
+        <text x="34" y="162">Guilin</text><text x="248" y="162" text-anchor="end" font-weight="700">751</text>
+        <text x="34" y="190">Shanghai</text><text x="248" y="190" text-anchor="end" font-weight="700">822</text>
+        <text x="34" y="218">Guangzhou</text><text x="248" y="218" text-anchor="end" font-weight="700">826</text>
+        <text x="34" y="246">Shenzhen</text><text x="248" y="246" text-anchor="end" font-weight="700">831</text>
+      </g>
+      <!-- lantern -->
+      <line x1="56" y1="60" x2="56" y2="70" stroke="#0b2a5b" stroke-width="2"/>
+      <ellipse cx="56" cy="84" rx="18" ry="14" fill="#ff3b30" stroke="#0b2a5b" stroke-width="2"/>
+      <rect x="50" y="96" width="12" height="5" fill="#ffd54a"/>
+      <text x="141" y="300" text-anchor="middle" font-size="14">Name a country and it shows</text>
+      <text x="141" y="320" text-anchor="middle" font-size="14">its cheapest cities, each with</text>
+      <text x="141" y="340" text-anchor="middle" font-size="14">a button to see the flights</text>
+    </g>
+
+    <!-- 3. cheapest month + airline sales -->
+    <g transform="translate(620 70)">
+      <rect width="282" height="380" rx="18" fill="#fffdf6" stroke="#0b2a5b" stroke-width="4"/>
+      <text x="16" y="34" font-size="20" font-weight="700">3. Cheapest month</text>
+      <line x1="30" y1="236" x2="260" y2="236" stroke="#0b2a5b" stroke-width="3"/>
+      <g stroke="#0b2a5b" stroke-width="3">
+        <rect x="38" y="110" width="28" height="126" rx="6" fill="#9fd3ff"/>
+        <rect x="74" y="96" width="28" height="140" rx="6" fill="#9fd3ff"/>
+        <rect x="110" y="120" width="28" height="116" rx="6" fill="#9fd3ff"/>
+        <rect x="146" y="170" width="28" height="66" rx="6" fill="#3ddc84"/>
+        <rect x="182" y="116" width="28" height="120" rx="6" fill="#9fd3ff"/>
+        <rect x="218" y="104" width="28" height="132" rx="6" fill="#9fd3ff"/>
+      </g>
+      <g font-size="13" text-anchor="middle">
+        <text x="52" y="254">Dec</text><text x="88" y="254">Jan</text><text x="124" y="254">Feb</text>
+        <text x="160" y="254" font-weight="700">Mar</text><text x="196" y="254">Apr</text><text x="232" y="254">May</text>
+      </g>
+      <polygon points="160,128 166,142 181,142 169,151 174,166 160,157 146,166 151,151 139,142 154,142" fill="#ffd54a" stroke="#0b2a5b" stroke-width="2"/>
+      <g transform="rotate(-8 205 70)">
+        <rect x="150" y="54" width="118" height="34" rx="8" fill="#ff5d73" stroke="#0b2a5b" stroke-width="3"/>
+        <text x="209" y="77" text-anchor="middle" font-size="14" font-weight="700" fill="#fff">Batik Air SALE</text>
+      </g>
+      <text x="141" y="300" text-anchor="middle" font-size="14">"Promo to Perth" compares</text>
+      <text x="141" y="320" text-anchor="middle" font-size="14">6 months and names the</text>
+      <text x="141" y="340" text-anchor="middle" font-size="14">airlines having sales</text>
+    </g>
+
+    <!-- 4. postman monitor -->
+    <g transform="translate(920 70)">
+      <rect width="282" height="380" rx="18" fill="#fffdf6" stroke="#0b2a5b" stroke-width="4"/>
+      <text x="16" y="34" font-size="20" font-weight="700">4. The postman agent</text>
+      <use href="#robot" x="92" y="196"/>
+      <!-- cap -->
+      <path d="M54 134 q38 -26 76 0 z" fill="#0b2a5b"/>
+      <rect x="50" y="130" width="84" height="8" rx="4" fill="#0b2a5b"/>
+      <!-- bag with letters -->
+      <rect x="118" y="196" width="62" height="50" rx="10" fill="#c58b4b" stroke="#0b2a5b" stroke-width="3"/>
+      <g stroke="#0b2a5b" stroke-width="2">
+        <rect x="124" y="176" width="40" height="26" fill="#fff" transform="rotate(-12 144 189)"/>
+        <rect x="140" y="170" width="40" height="26" fill="#ffe8a3" transform="rotate(10 160 183)"/>
+      </g>
+      <g font-size="12" font-weight="700">
+        <rect x="190" y="110" width="74" height="24" rx="6" fill="#ff5d73"/><text x="227" y="127" text-anchor="middle" fill="#fff">errors</text>
+        <rect x="190" y="140" width="74" height="24" rx="6" fill="#2f80ed"/><text x="227" y="157" text-anchor="middle" fill="#fff">searches</text>
+        <rect x="190" y="170" width="74" height="24" rx="6" fill="#b388ff"/><text x="227" y="187" text-anchor="middle" fill="#fff">AI notes</text>
+      </g>
+      <rect x="150" y="56" width="118" height="40" rx="14" fill="#fff" stroke="#0b2a5b" stroke-width="3"/>
+      <path d="M170 96 l-8 14 l20 -14" fill="#fff" stroke="#0b2a5b" stroke-width="3"/>
+      <rect x="166" y="92" width="22" height="6" fill="#fff"/>
+      <text x="209" y="81" text-anchor="middle" font-size="14" font-weight="700">Report ready!</text>
+      <text x="141" y="300" text-anchor="middle" font-size="14">Collects every error, search</text>
+      <text x="141" y="320" text-anchor="middle" font-size="14">and AI note. Ask Claude to</text>
+      <text x="141" y="340" text-anchor="middle" font-size="14">"check the agent" any time</text>
+    </g>
+  </g>
+</svg>

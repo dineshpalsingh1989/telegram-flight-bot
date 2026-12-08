@@ -9,20 +9,30 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 </p>
 <p align="center"><sub>A real conversation with the bot's own code, using demo flight data.</sub></p>
 
+## What's new
+
+![Comic strip: 1. a robot picks Flash-Lite for easy chat and Gemini 4 for hard questions and switches when one is busy. 2. "How about China?" gets China's cheapest cities. 3. A bar chart shows March as the cheapest month, with a Batik Air sale tag. 4. A postman robot collects errors, searches and AI notes into a report.](assets/whats-new.svg)
+
+1. **Gemini picks itself.** The new **Auto** model sends easy messages to Flash-Lite and hard ones to Gemini 4. When a model is busy, slow or out of free quota, the next one answers, so customers don't see "AI limit" while another model still has quota. Replies sound like a friendly local travel agent, in the customer's own language and style. A new switch, **Gemini reads every message**, lets Gemini read all chats instead of only the hard ones.
+2. **Countries, not just airports.** "How about China?", "around Japan" or "jepun" shows that country's cheapest cities (Guilin, Shanghai, Guangzhou...), each with a button to see its flights. With a date ("KL to China 20 Jan") it still searches the main airport.
+3. **Cheapest month and airline sales.** "Promo to Perth" now looks 6 months ahead, shows the cheapest fare in each month with a ⭐ on the cheapest, and names the airline having each sale.
+4. **The postman agent.** The bot logs every error, SerpApi search, Gemini failure and message it didn't understand. `python app.py report` sums it up, or just ask Claude to "check the agent". The dashboard also shows which Gemini model answered and how many tokens it used.
+
 ## What it does
 
 - **Talk normally.** No `/` commands needed. "KL to Bangkok next Friday for 5 days", "dari kl ke perth 2-5 jan" and "我想明天单程去珀斯" all work.
 - **Friendly welcome.** On /start it greets people by name and asks which city they fly from, once.
 - **Free understanding first.** A rule-based brain handles cities, dates, ranges, weekdays, trip length, Malay words, typos ("bangkock") and about 4,800 world cities. It costs nothing.
-- **Gemini only when it's needed.** Hard messages, replies the free brain can't move forward (it would ask the same question again), and **voice notes** go to Gemini Flash-Lite, which reads the last few messages of the chat to know what the customer is answering. It has the best free tier (15 requests a minute, 500 a day). Without a Gemini key the bot still works.
+- **Gemini when it's needed, or always.** Hard messages, replies the free brain can't move forward (it would ask the same question again), and **voice notes** go to Gemini, which reads the last few messages of the chat to know what the customer is answering. **Auto** picks the model for each message (see [Gemini Auto](#gemini-auto)). Turn on **Gemini reads every message** for a more human chat. Without a Gemini key the bot still works.
 - **A brain that learns.** Gemini teaches it Malay slang, Chinese and Tamil up front, and explains new words customers write, so next time no Gemini is needed (see [The brain](#the-brain)).
 - **Cheapest day.** "cheapest day KL to Perth in January" or "bila paling murah ke Perth" compares every day of the month in one search and shows the 5 cheapest, with a button per day.
-- **Promos and deals.** "promo to Bangkok" or "tawaran" shows the cheapest real fares for the next 30 days, plus airline sales found on the web. Gemini keeps the real ones; every link comes from the search, never from Gemini.
+- **Promos and deals.** "promo to Bangkok" or "tawaran" shows the cheapest real fares for the next 6 months, which month is cheapest, and which airlines have sales on the web (3 SerpApi calendar searches + 1 web search). With no place in mind ("promo", "other countries", "where can I go cheap"), it shows the cheapest places to fly from your city (Google travel explore), each with a button to see its flights. Name a country ("how about China") and it shows that country's cheapest cities. Gemini keeps the real ones; every link comes from the search, never from Gemini.
 - **Cheaper days and full flights.** Every search also checks the 3 days either side, at the same time: "💡 save 180 MYR on Sunday", "⚠️ this day is much pricier, seats may be selling out", or "😕 no flights left, it may be full" with buttons for days that still have seats.
 - **Remembers the conversation.** After a search you can just say "back on 23 Feb" or "what about Bangkok?" and it searches again.
 - **Buttons for details.** Tap an option to see each leg, layover times, overnight stops and a "Book on Google Flights" link.
 - **Many customers at once.** Up to 32 chats are served side by side; each customer's own messages are answered in order.
-- **Local dashboard.** Settings, a test search, recent searches, every customer with their full chat, the brain, and the messages it didn't understand.
+- **Local dashboard.** Settings, which Gemini model answered and its tokens, a test search, recent searches, every customer with their full chat, the brain, and the messages it didn't understand.
+- **A monitor built in.** Errors, searches and AI failures are logged, and `python app.py report` sums them up (see [The postman agent](#the-postman-agent)).
 
 ## How it works
 
@@ -33,7 +43,7 @@ flowchart TD
     V --> FB
     B --> FB{Free brain<br/>rules + learned words}
     FB -->|understood| T[Trip details]
-    FB -->|"can't read it"| G[Gemini reads the message]
+    FB -->|"can't read it,<br/>or 'every message' is on"| G[Gemini Auto reads it<br/>with the chat so far]
     G --> T
     G -->|new words it explained| BR[(brain/)]
     S[Gemini study:<br/>whole languages up front] --> BR
@@ -43,15 +53,38 @@ flowchart TD
     T -->|one date| F[SerpApi: Google Flights]
     T -->|one date| C[SerpApi: nearby days calendar]
     T -->|cheapest day| C
-    T -->|promo| C
-    T -->|promo| W[SerpApi: web search] --> GP[Gemini keeps the real sales]
+    T -->|promo to a place| C6[SerpApi: calendar x3<br/>6 months, cheapest month]
+    T -->|a country| X[SerpApi: travel explore<br/>that country's cities]
+    T -->|promo| W[SerpApi: web search] --> GP[Gemini keeps the real sales<br/>and names the airline]
     F --> R[Reply with prices, medals, buttons]
     C --> R
+    C6 --> R
+    X --> R
     GP --> R
     R --> U
+    B -.->|errors, searches,<br/>AI failures| L[(logs/ + ai_usage.json)]
+    L -.-> RP[python app.py report<br/>the postman agent]
 ```
 
 Searches that don't depend on each other (the flights and the nearby days, or the fares and the web sales) run at the same time, so the reply is as fast as the slowest one.
+
+## Gemini Auto
+
+```mermaid
+flowchart LR
+    M[Message for Gemini] --> H{Hard?<br/>long, about results,<br/>or the brain got stuck}
+    H -->|no| L1[Flash-Lite 3.5] -->|busy or limit| L2[Flash-Lite 3.1] -->|busy or limit| L3[Flash-Lite 2.5] --> SM[the smart models]
+    H -->|yes| G4[Gemini 4 Hydrogen] -->|busy or limit| L1
+    L1 & L2 & L3 & G4 -->|answered| OK([Reply])
+```
+
+| Model | Free a day | Used for |
+|---|---|---|
+| Flash-Lite 3.5, 3.1 | 500 each | Most messages, voice notes, picking web sales |
+| Flash-Lite 2.5 | 20 | Backup |
+| Gemini 4 Hydrogen, Flash 3.8, Flash 3.6 | 20 each | Hard messages, studying a language |
+
+A model that says it's out of free quota rests for 10 minutes, a busy or slow one for 5, and one that no longer exists for a day. Meanwhile the next one answers. The smart models are often busy at Google's end, so a hard message tries one smart model and then goes straight to Flash-Lite. You can still pick one fixed model on the dashboard.
 
 ## Quick start
 
@@ -81,7 +114,7 @@ Just type, or send a voice note (needs a Gemini key). Some things to try:
 |---|---|
 | `KL to Perth 20 Jan for 5 days, direct` | Flights, cheapest first, plus cheaper days nearby |
 | `cheapest day to Bangkok in March` | The 5 cheapest days of the month |
-| `promo to Bali` | Cheapest fares for 30 days + sales on the web |
+| `promo to Bali` | Cheapest fares and cheapest month (6 months) + airline sales on the web |
 | `back on 23 Feb` (after a search) | The same trip with a new return date |
 
 | Command | Does |
@@ -119,10 +152,33 @@ Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @
 |---|---|---|
 | A normal search | 2 (1 if "check cheaper days nearby" is off) | 0 |
 | Cheapest day | 1 | 0 |
-| Promo | 2 | 1 |
-| A message the free brain can't read | 0 | 1 |
+| Promo to a place (6 months) | 4 | 1 |
+| Promo with no place / "other countries" | 2 | 1 |
+| A country ("how about China") | 2 | 1 |
+| A message the free brain can't read, or a sentence of 4+ words about results already shown | 0 | 1 |
 | A voice note | 0 | 1 (+1 if it can't read the words) |
 | Study one language (dashboard) | 0 | 1 |
+| Any message, with **Gemini reads every message** on | | +1 |
+
+## The postman agent
+
+The bot keeps a log of what happens in `logs/events.jsonl`: every error with the full traceback, every SerpApi search (by type, never the key), every Gemini failure, problems customers saw and messages it didn't understand. One command sums it up:
+
+```bash
+python app.py report        # the last 24 hours
+python app.py report 72     # the last 3 days
+```
+
+```text
+=== Flight bot report · last 24 h · 2026-12-08 17:26 ===
+Bot started: 12-08 17:26
+Customers: 1 active · 36 messages in · 36 replies
+SerpApi searches: 14 (google_flights 6, google_flights_calendar 6, google_travel_explore 2)
+Gemini 2026-12-08: gemini-3.1-flash-lite 3 req, 3,566 tokens, 0 failed; ...
+Errors (bugs): 0
+```
+
+Errors are grouped ("3x KeyError ... @ app.py:1234 handle()") with the newest one in full. It works while the bot is running. With Claude Code, just say **"check the agent"**: Claude reads the report, explains it and proposes fixes. The bot never changes its own code; you approve every fix.
 
 ## Limits
 
@@ -144,7 +200,7 @@ A test agent pushed the bot to its limits with the scripts in [`tests/limits/`](
 - 8 workers became 32, so 200 customers take 14 s instead of 51 s.
 
 **Known limits:**
-- **Free plans.** A typical customer (3 searches and a cheapest-day check) uses about 7 SerpApi searches. Check your SerpApi plan; turning off "check cheaper days nearby" saves about 40%. Gemini's free tier allows 15 requests a minute, so a burst of hard messages gets "try again in a minute".
+- **Free plans.** A typical customer (3 searches and a cheapest-day check) uses about 7 SerpApi searches, and a promo to a place uses 4. Check your SerpApi plan; turning off "check cheaper days nearby" saves about 40%. Gemini Auto spreads messages over about 1,000 free requests a day, but if every model is busy or used up, customers get "try again in a minute".
 - **Brain size.** Reading a message takes about 20 ms with 1,000 learned words, 125 ms with 5,000 and 490 ms with 20,000. Studying one language adds about 80 words.
 - **Memory.** Each chat keeps its last 5 searches in memory, about 96 KB, until the bot restarts.
 - **Dashboard with many customers.** The customer list reads every `profile.json`: about 0.1 s for 1,000 customers and 1.3 s for 10,000.
@@ -161,7 +217,7 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 
 `tests/limits/` holds the load and limit probes described above; they measure rather than pass or fail.
 
-`python tools/make_screenshots.py` rebuilds the two pictures above from the real code with demo data (needs Microsoft Edge).
+`python tools/make_screenshots.py` rebuilds the chat and dashboard pictures above from the real code with demo data (needs Microsoft Edge).
 
 ## Files
 
@@ -173,10 +229,12 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `make_airports.py` | Rebuilds `airports.json` from OurAirports |
 | `tests/limits/` | Load and limit probes |
 | `tools/make_screenshots.py` | Rebuilds the README pictures |
+| `logs/events.jsonl` | The postman agent's log (created when the bot runs) |
+| `ai_usage.json` | Gemini requests and tokens per model, per day |
 
 ## Security
 
-- Your keys live in `settings.json`, users' home airports in `homes.json`, customers' chats in `users/` and learned words in `brain/`. All stay on your machine and are git-ignored.
+- Your keys live in `settings.json`, users' home airports in `homes.json`, customers' chats in `users/`, learned words in `brain/`, and the monitor's log (which includes messages it didn't understand) in `logs/`. All stay on your machine and are git-ignored.
 - Customer chats are personal data: tell your users their messages are saved.
 - The dashboard only listens on `127.0.0.1` and rejects other hosts and cross-site posts.
 - Put your own chat ID in **Allowed chat IDs**, or anyone who finds your bot can spend your SerpApi searches.

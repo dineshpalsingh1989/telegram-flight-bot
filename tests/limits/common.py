@@ -14,6 +14,8 @@ app.homes = {}
 app.BRAIN_DIR = TMP / "brain"
 app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = TMP / "users"
+app.USAGE_FILE, app.ai_usage = TMP / "ai_usage.json", {}
+app.LOG_FILE = TMP / "logs" / "events.jsonl"  # never the real monitor log
 app.SETTINGS_FILE = TMP / "settings.json"
 app.gemini = lambda s: app.genai.Client(api_key=s["gemini_key"])
 

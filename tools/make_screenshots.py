@@ -14,6 +14,13 @@ tmp = Path(tempfile.mkdtemp())
 app.SETTINGS_FILE = tmp / "settings.json"
 app.SETTINGS_FILE.write_text(json.dumps({"bot_token": "demo", "serpapi_key": "demo", "gemini_key": "demo"}), "utf-8")
 app.HOMES_FILE, app.USERS_DIR, app.BRAIN_DIR = tmp / "homes.json", tmp / "users", tmp / "brain"
+app.USAGE_FILE, app.ai_usage = tmp / "ai_usage.json", {}
+app.LOG_FILE = tmp / "logs" / "events.jsonl"  # never the real monitor log
+from datetime import date as _d
+app.ai_usage = {_d.today().isoformat(): {  # demo numbers for the dashboard's "Gemini use today"
+    "gemini-3.5-flash-lite": {"calls": 42, "tokens": 18230, "failed": 0, "last_used": "14:05"},
+    "gemini-4-hydrogen": {"calls": 3, "tokens": 4100, "failed": 1, "last_used": "13:50", "last_error": "503 at 12:10"},
+    "gemini-3.1-flash-lite": {"calls": 5, "tokens": 2210, "failed": 0, "last_used": "12:11"}}}
 app.homes, app.BRAIN = {}, {"places": {}, "words": {}}
 app.PORT = 8765
 app.status["bot"] = "running as @your_flight_bot"
@@ -32,10 +39,29 @@ cal = {"prices": [{"outbound_date": f"2027-01-{d:02d}", "price": p} for d, p in
                   ((17, 380), (18, 455), (19, 431), (20, 404), (21, 399), (22, 520), (23, 610))]}
 web = {"organic_results": [{"title": "Batik Air Year End Sale", "link": "https://example.com/sale",
                             "snippet": "KL to Perth from RM399 one way, travel Jan to Mar", "date": "2 days ago"}]}
-promos = app.Promos(items=[app.Promo(index=0, line="Batik Air Year End Sale: KL → Perth from RM399, travel Jan to Mar")])
+promos = app.Promos(items=[app.Promo(index=0, airline="Batik Air", line="Year End Sale: KL → Perth from RM399, travel Jan to Mar")])
+china_promos = app.Promos(items=[app.Promo(index=0, airline="AirAsia", line="Big Sale: KL → Guilin from RM299, book by 15 Dec")])
 ai = mock.Mock()
-ai.models.generate_content.return_value = mock.Mock(parsed=promos, text=None)
-route = lambda url, *a, **k: cal if "calendar" in url else web if "engine=google&" in url else flights
+ai.models.generate_content.side_effect = lambda **kw: mock.Mock(
+    parsed=china_promos if "China" in kw["config"].system_instruction else promos, text=None)
+china = {"destinations": [{"name": n, "country": "China", "destination_airport": {"code": c}, "start_date": o, "end_date": r,
+                           "flight_price": p, "number_of_stops": 0} for n, c, o, r, p in (
+    ("Guilin", "KWL", "2027-01-09", "2027-01-16", 751), ("Shanghai", "PVG", "2027-03-02", "2027-03-11", 822),
+    ("Guangzhou", "CAN", "2027-01-07", "2027-01-15", 826), ("Chengdu", "TFU", "2027-04-25", "2027-05-04", 1032))]}
+
+
+def route(url, *a, **k):
+    if "travel_explore" in url:
+        return china
+    if "calendar" not in url:
+        return web if "engine=google&" in url else flights
+    start = app.urllib.parse.parse_qs(app.urllib.parse.urlparse(url).query)["date_range_start"][0]
+    if start == "2027-01-17":  # the nearby-days check around 20 Jan
+        return cal
+    d = app.date.fromisoformat(start)  # promo: 3 parts of 2 months, a few prices in each (March is cheapest)
+    return {"prices": [{"outbound_date": (d + app.timedelta(days=x)).isoformat(),
+                        "price": 420 + (x * 7 % 90) - (150 if (d + app.timedelta(days=x)).month == 3 else 0)}
+                       for x in (5, 20, 35, 50)]}
 
 chat, sent = [], []
 fake_tg = lambda token, method, **kw: (sent.append(kw), chat.append(("bot", kw))) if method == "sendMessage" else {}
@@ -43,7 +69,7 @@ s = dict(app.load_settings(), nearby_days=True)
 who = {"first_name": "Aisyah", "username": "aisyah", "language_code": "ms"}
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=route), \
      mock.patch.object(app.genai, "Client", return_value=ai):
-    for text in ("/start", "KL", "nak pergi Perth 20 jan sehala", "promo to perth"):
+    for text in ("/start", "KL", "nak pergi Perth 20 jan sehala", "promo to perth", "how about china?"):
         chat.append(("user", {"text": text}))
         app.handle("t", {"chat": {"id": 1001}, "text": text, "from": who}, s)
     for i, (name, user) in enumerate((("Wei Ming", "weiming"), ("Kumar", ""), ("Sarah Lee", "sarahl"))):
@@ -82,8 +108,8 @@ a{color:#2b7bd6;text-decoration:none}
 server = app.ThreadingHTTPServer(("127.0.0.1", app.PORT), app.Dashboard)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-for name, url, size in (("chat.png", (tmp / "chat.html").as_uri(), "520,1690"),
-                        ("dashboard.png", f"http://127.0.0.1:{app.PORT}/", "1280,1950")):
+for name, url, size in (("chat.png", (tmp / "chat.html").as_uri(), "520,2490"),
+                        ("dashboard.png", f"http://127.0.0.1:{app.PORT}/", "1280,2250")):
     subprocess.run([edge, "--headless=new", "--disable-gpu", "--hide-scrollbars", f"--window-size={size}",
                     f"--screenshot={OUT / name}", url], check=True, timeout=60, capture_output=True)
     print("wrote", OUT / name)

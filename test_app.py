@@ -10,6 +10,8 @@ app.gemini = lambda s: app.genai.Client(api_key=s["gemini_key"])  # no client ca
 app.BRAIN_DIR = Path(tempfile.mkdtemp()) / "brain"  # never the real brain
 app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"  # never the real customer folders
+app.USAGE_FILE, app.ai_usage = Path(tempfile.mkdtemp()) / "ai_usage.json", {}
+app.LOG_FILE = Path(tempfile.mkdtemp()) / "logs" / "events.jsonl"  # never the real monitor log
 
 assert app.parse_query("/fly kul per 2099-01-15") == ("KUL", "PER", "2099-01-15", None)
 assert app.parse_query("/fly KUL PER 2099-01-15 2099-01-22")[3] == "2099-01-22"
@@ -155,6 +157,45 @@ limited.models.generate_content.side_effect = app.genai_errors.ServerError(503, 
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=limited):
     app.handle("t", {"chat": {"id": 83}, "text": "zzz qqq"}, s_ai)
 assert "AI helper is busy" in sent[-1][1]["text"], sent[-1]
+app._resting.clear()
+
+# auto model: hard -> smart model first; a model out of quota hands over to the next and rests
+tried = []
+def quota_first(model, **kw):
+    tried.append(model)
+    if len(tried) == 1:
+        raise app.genai_errors.ClientError(429, {"error": {"message": "quota"}})
+    return mock.Mock(parsed=app.TripAI(reply="hi"), text=None)
+auto_client = mock.Mock()
+auto_client.models.generate_content.side_effect = quota_first
+with mock.patch.object(app.genai, "Client", return_value=auto_client):
+    app.generate(s_ai, hard=True, contents="x")
+    assert tried == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], "one smart try, then Flash-Lite"
+    tried[:] = ["skip the 429"]
+    app.generate(s_ai, hard=True, contents="x")
+    assert tried[-1] == "gemini-3.8-flash", "hydrogen is resting: the next smart model"
+    tried.clear()
+    app.generate(s_ai, contents="x")  # easy: Flash-Lite first
+    assert tried[0] == "gemini-3.5-flash-lite", tried
+app._resting.clear()
+# the dashboard shows which model answered, its tokens and its failures
+app.ai_usage.clear()
+app.count_ai("gemini-3.5-flash-lite", mock.Mock(usage_metadata=mock.Mock(total_token_count=1234)))
+app.count_ai("gemini-4-hydrogen", error=app.genai_errors.ClientError(429, {"error": {"message": "quota"}}))
+assert json.loads(app.USAGE_FILE.read_text("utf-8")) == app.ai_usage
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert "gemini-3.5-flash-lite</td><td class=\"n\">1 / 500</td><td class=\"n\">1,234" in dash, dash[:3000]
+assert "error 429" in dash and "Last 7 days · " in dash
+# every message to Gemini: the free brain already read it, so a Gemini limit doesn't stop the search
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), \
+     mock.patch.object(app.genai, "Client", return_value=limited):
+    app.handle("t", {"chat": {"id": 84}, "text": "kl to perth 15 jan 2099 one way"}, dict(s_ai, ai_always=True))
+assert "busy" not in sent[-1][1]["text"] and limited.models.generate_content.called
+app._resting.clear()
 
 # voice note: no key -> asks to type; with key -> transcribed, then the free brain searches
 with mock.patch.object(app, "tg", side_effect=fake_tg):
@@ -466,6 +507,21 @@ msg = sent[-1][1]
 assert "🎁 <b>Deals KUL → PER</b>" in msg["text"] and "Wed 14 Jan · <b>300 MYR</b>" in msg["text"], msg["text"]
 assert 'Batik Air: KL → Perth from RM299 &lt;b&gt; <a href="https://batikair.example/promo">open</a>' in msg["text"]
 assert "made up" not in msg["text"] and "javascript" not in msg["text"] and msg["reply_markup"]["inline_keyboard"]
+# which airline has the sale, and which month is cheapest (6 months = 3 calendar calls)
+months = {"prices": [{"outbound_date": "2099-01-20", "price": 400}, {"outbound_date": "2099-03-02", "price": 250},
+                     {"outbound_date": "2099-03-09", "price": 900}]}
+cal_urls = []
+def by_engine4(url, *a, **k):
+    cal_urls.append(url)
+    return months if "google_flights_calendar" in url else web
+picked = app.Promos(items=[app.Promo(index=0, airline="Batik Air", line="KL → Perth from RM299")])
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine4), \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(picked)):
+    app.handle("t", {"chat": {"id": 807}, "text": "any promo kl to perth?"}, s_ai)
+text = sent[-1][1]["text"]
+assert "✈️ Batik Air · KL → Perth from RM299" in text and "Which month is cheapest" in text, text
+assert "Jan 2099 · from 400 MYR\n" in text and "Mar 2099 · from 250 MYR  ⭐" in text, text
+assert sum("google_flights_calendar" in u for u in cal_urls) == 3
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine3):
     app.handle("t", {"chat": {"id": 806}, "text": "tawaran"}, s)  # no Gemini, no home yet: asks where from
     assert "Which city do you fly from" in sent[-1][1]["text"]
@@ -644,13 +700,13 @@ assert "Messages the bot didn't understand" in page_html and "&lt;script&gt;x" i
 app.homes["960"] = "KUL"
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=route_rt):
     app.handle("t", {"chat": {"id": 960}, "text": "both ways"}, s)
-    app.handle("t", {"chat": {"id": 960}, "text": "promo to  japan"}, s)
+    app.handle("t", {"chat": {"id": 960}, "text": "promo to  tokyo"}, s)
     assert "How many days will you stay?" in sent[-1][1]["text"]
     app.trips.clear()  # the restart
     app.handle("t", {"chat": {"id": 960}, "text": "5 days"}, s)
     assert "Deals KUL → NRT" in sent[-1][1]["text"] and "(return, 5 days)" in sent[-1][1]["text"], sent[-1][1]["text"]
 # Gemini reads the recent chat from the customer's folder, not only the last bot message
-assert "Customer: promo to  japan\nBot: Return trip 👍" in app.recent_chat(960)
+assert "Customer: promo to  tokyo\nBot: Return trip 👍" in app.recent_chat(960)
 # full English words
 assert u("two adults and one child to tokyo") == {"dest": "NRT", "adults": 2, "children": 1}
 assert u("to osaka on the twentieth of january")["out"].endswith("-01-20")
@@ -722,6 +778,74 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
 assert "return_date=2099-01-13" in hj.call_args[0][0], "Gemini's same-day answer was used"
 assert "Customer: kl to kuching 13 jan 2099" in str(ai.return_value.models.generate_content.call_args), "Gemini saw the chat"
 
+# real chat: "show me promo other places other contry" after Japan deals kept showing Japan
+explore_data = {"destinations": [
+    {"name": "Tokyo", "country": "Japan", "destination_airport": {"code": "NRT"}, "start_date": "2099-02-25", "end_date": "2099-03-04", "flight_price": 1389, "number_of_stops": 1},
+    {"name": "Langkawi", "country": "Malaysia", "destination_airport": {"code": "LGK"}, "start_date": "2099-01-10", "end_date": "2099-01-15", "flight_price": 150, "number_of_stops": 0},
+    {"name": "Hanoi", "country": "Vietnam", "destination_airport": {"code": "HAN"}, "start_date": "2098-12-31", "end_date": "2099-01-06", "flight_price": 866, "number_of_stops": 0},
+    {"name": "Bad", "destination_airport": {"code": "x"}, "flight_price": "?"}]}
+explored = []
+def by_engine4(url, *a, **k):
+    explored.append("travel_explore" in url)
+    return explore_data if "travel_explore" in url else {"prices": []} if "calendar" in url else {"organic_results": []}
+app.homes["990"] = "KUL"
+app.trips[990] = {"origin": "KUL", "dest": "NRT", "roundtrip": True, "days": 8, "mode": "promo", "done": True}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine4):
+    app.handle("t", {"chat": {"id": 990}, "text": "show me promo other places other contry"}, s)
+msg = sent[-1][1]
+assert "Cheapest places to fly abroad" in msg["text"] and "Hanoi, Vietnam" in msg["text"] and "866 MYR" in msg["text"], msg["text"]
+assert "Tokyo" not in msg["text"] and "Langkawi" not in msg["text"], "not the place we just showed, and not at home"
+assert msg["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fKULHAN2098-12-312099-01-06"
+assert "dest" not in app.trips[990] and "abroad" not in app.trips[990] and "skip" not in app.trips[990]
+assert "dest" in u("where is the cheapest flight to bali"), "a place named = that place, not anywhere"
+# Gemini works out "anywhere" first, then the search runs
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine4), \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(anywhere=True, abroad=False))):
+    app.handle("t", {"chat": {"id": 990}, "text": "hmm jepun mahal la, cari yg lagi murah"}, s_ai)
+assert "Cheapest places to fly</b>" in sent[-1][1]["text"] and "Langkawi" in sent[-1][1]["text"], sent[-1][1]["text"]
+
+# real chat: "how about china" after a KL trip = China's cheapest cities (Google's China id), not only Beijing
+china = {"destinations": [{"name": "Guilin", "country": "China", "destination_airport": {"code": "KWL"},
+                           "start_date": "2098-12-31", "end_date": "2099-01-09", "flight_price": 751, "number_of_stops": 0}]}
+urls = []
+def by_engine5(url, *a, **k):
+    urls.append(url)
+    return china if "google_travel_explore" in url else web
+app.trips[991] = {"origin": "KUL", "dest": "SIN", "out": "2099-01-14", "ret": "2099-01-20", "done": True}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+    app.handle("t", {"chat": {"id": 991}, "text": "how about china"}, s)
+text = sent[-1][1]["text"]
+assert "Deals KUL → China" in text and "Cheapest places to fly in China" in text and "Guilin" in text, text
+assert any("arrival_area_id=%2Fm%2F0d05w3" in x for x in urls) and app.trips[991]["out"] == "2099-01-14"
+# Gemini reads "give me around china" as a country, and Malay "jepun" shows as Japan
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5), \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(anywhere=True, country="China"))):
+    app.handle("t", {"chat": {"id": 991}, "text": "give me around there pls lah"}, s_ai)
+assert "Cheapest places to fly in China" in sent[-1][1]["text"], sent[-1][1]["text"]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+    app.handle("t", {"chat": {"id": 991}, "text": "jepun"}, s)
+assert "Deals KUL → Japan" in sent[-1][1]["text"], sent[-1][1]["text"]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+    app.handle("t", {"chat": {"id": 991}, "text": "kl to china 20 jan"}, s)  # a date: the trip, not the country list
+assert "Cheapest places to fly in" not in sent[-1][1]["text"], sent[-1][1]["text"]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
+
+# the monitor: errors, SerpApi use, AI failures and odd messages land in the log, and the report sums them up
+app.record("start", "bot started")
+try:
+    {}["price"]
+except KeyError:
+    app.log_error()
+with mock.patch.object(app.urllib.request, "urlopen", side_effect=OSError("offline")):
+    try:
+        app.http_json("https://serpapi.com/search.json?engine=google_flights&api_key=SECRET")
+    except OSError:
+        pass
+rep = app.report(1)
+assert "Bot started:" in rep and "SerpApi searches: 1 (google_flights 1)" in rep, rep
+assert "KeyError: 'price'" in rep and "Newest error in full:" in rep and "SECRET" not in app.LOG_FILE.read_text("utf-8"), rep
+assert "Not understood:" in rep and "Gemini failures:" in rep, rep
+print("report OK")
