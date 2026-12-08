@@ -3,6 +3,8 @@ settings.json
 homes.json
 users/
 brain/
+ai_usage.json
+logs/
 
 __pycache__/
 *.pyc

@@ -30,7 +30,7 @@ def vgen(**kw):
     return mock.Mock(parsed=None, text="kl to perth 15 jan 2099 one way") if isinstance(kw["contents"], list) else mock.Mock(parsed=app.TripAI(), text=None)
 vc.models.generate_content.side_effect = vgen
 run("voice note (clear trip)", [{"voice": {"file_id": "f", "duration": 5}}], dict(sg, nearby_days=True), gem=vc)
-# Gemini 503 retry: 2 calls
+# Gemini 503: auto mode tries each model once
 busy = mock.MagicMock(); busy.models.generate_content.side_effect = lambda **kw: (calls.update(["gemini"]), (_ for _ in ()).throw(app.genai_errors.ServerError(503, {"error": {"message": "busy"}})))[1]
 run("unreadable msg while Gemini busy (503)", ["zzqq blorp"], sg, gem=busy)
 print("voice reply was:", [kw.get("text", "")[:120] for _, m, kw in sent if m == "sendMessage"])

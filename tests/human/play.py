@@ -14,6 +14,8 @@ app.homes = {}
 app.BRAIN_DIR = Path(tempfile.mkdtemp()) / "brain"
 app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"
+app.USAGE_FILE, app.ai_usage = Path(tempfile.mkdtemp()) / "ai_usage.json", {}
+app.LOG_FILE = Path(tempfile.mkdtemp()) / "logs" / "events.jsonl"  # never the real monitor log
 app.trips.clear()
 
 leg = lambda a, n, d, dt, ar, at: {"airline": a, "flight_number": n,
