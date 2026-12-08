@@ -138,6 +138,10 @@ assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": T
 assert app.understand("nak balik 回来 5 jan", {"out": "2027-01-01"}, T) and app.learn("回来", "back", "you") == "回来"
 assert app.understand("回来 5 jan", sl := {"out": "2026-12-20", "dest": "PER"}, T) and sl["ret"] == "2027-01-05"
 assert app.learn("一周", "7 days", "you") == "一周" and app.understand("kl to perth 8 dec 一周", sl := {}, T) and sl["ret"] == "2026-12-15"
+assert app.learn("ദുபாய்", "DXB", "you") is None, "two scripts mixed: a typo"
+assert app.learn("行きたい", "ignore", "you") == "行きたい", "Japanese mixes kana and kanji: fine"
+app.forget("行きたい")
+assert app.learn("???????", "KUL", "you") is None, "letters lost in transit"
 assert app.learn("xyz", "fly me", "you") is None and app.learn("esok", "tomorrow", "you") is None
 app.forget("一周")
 assert "一周" not in app.BRAIN["words"]
@@ -495,10 +499,10 @@ with mock.patch.object(app.genai, "Client", return_value=fake_gemini(lesson)):
 assert app.BRAIN["places"]["吉隆坡"]["from"] == "Gemini study: Chinese" and app.BRAIN["words"]["後天"]["means"] == "lusa"
 assert app.understand("吉隆坡 to 珀斯 後天", sl := {}, T) and sl["origin"] == "KUL" and sl["out"] == "2026-12-09"
 with mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.Lesson(words=[app.WordMeaning(text="กรุงเทพ", means="BKK")]))):
-    app.run_study(["Thai", "Korean"], s_ai)
+    app.run_study(["Tamil", "Chinese"], s_ai)
 assert "กรุงเทพ" in app.BRAIN["places"] and app.study["state"].startswith("Done: learned 1 new words") and not app.study["running"]
 with mock.patch.object(app.genai, "Client", return_value=limited):
-    app.run_study(["Thai"], s_ai)
+    app.run_study(["Tamil"], s_ai)
 assert "Stopped after 0 words" in app.study["state"], app.study
 
 # limits found by the test agent (tests/limits/): Telegram errors, long text, odd messages, broken files
@@ -570,6 +574,55 @@ t0 = app.time.time()
 app.understand("to qwertyuiop " * 300, {}, T)
 assert app.time.time() - t0 < 1, "a long message of unknown words stays fast"
 
+# follow-ups after deals / cheapest days (real chat: "promo to bangkok" then "if both ways" got the whole help)
+cal_rt = {"prices": [{"outbound_date": "2099-01-05", "return_date": "2099-01-10", "price": 520}]}
+seen = []
+def route_rt(url, *a, **k):
+    seen.append(url)
+    return (cal_rt if "round_trip_days" in url else near) if "calendar" in url else web
+sent = []
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
+app.homes["950"] = "KUL"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=route_rt):
+    app.handle("t", {"chat": {"id": 950}, "text": "promo to bangkok"}, s)
+    assert "(one way)" in sent[-1][1]["text"] and "Want it both ways?" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 950}, "text": "if both ways"}, s)  # free brain, no Gemini needed
+    assert "How many days will you stay?" in sent[-1][1]["text"], sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 950}, "text": "5 days"}, s)
+    assert "round_trip_days=5" in [u for u in seen if "calendar" in u][-1]
+    assert "(return, 5 days)" in sent[-1][1]["text"] and "Mon 5 Jan → Sat 10 Jan" in sent[-1][1]["text"], sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 950}, "text": "what about bali"}, s)
+    assert "Deals KUL → DPS" in sent[-1][1]["text"] and "(return, 5 days)" in sent[-1][1]["text"], sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 951}, "text": "cheapest day kl to perth in january"}, s)
+    app.handle("t", {"chat": {"id": 951}, "text": "pergi balik seminggu"}, s)
+    assert "round_trip_days=7" in [u for u in seen if "calendar" in u][-1] and "Cheapest days KUL → PER" in sent[-1][1]["text"]
+assert u("kl to perth 8 dec one way", "both ways")["roundtrip"] and "oneway" not in u("kl to perth 8 dec one way", "both ways")
+# Gemini gets the bot's last words, and its round_trip / trip_days answers fill the trip
+ai = app.TripAI(round_trip=True, trip_days=4)
+slots = {"origin": "KUL", "dest": "BKK", "oneway": True, "done": True, "mode": "promo"}
+client = fake_gemini(ai)
+with mock.patch.object(app.genai, "Client", return_value=client):
+    app.ai_understand("kalau pergi balik 4 hari?", slots, s_ai, context="🎁 Deals KUL → BKK ... (one way)")
+assert slots["roundtrip"] and slots["days"] == 4 and "oneway" not in slots
+assert "Deals KUL → BKK" in client.models.generate_content.call_args[1]["config"].system_instruction
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI())):
+    app.trips[952] = {"origin": "KUL", "dest": "PER", "done": True}
+    app.handle("t", {"chat": {"id": 952}, "text": "hmm zzz"}, s_ai)
+assert "\"both ways, 5 days\"" in sent[-1][1]["text"] and "/reset" not in sent[-1][1]["text"], "a short hint, not the whole help"
+
+# English and Manglish short forms (free brain rules, no Gemini): today = Monday 7 Dec 2026
+for msg, want in (("to perth tmr", {"out": "2026-12-08"}), ("to perth tmrw", {"out": "2026-12-08"}),
+                  ("to perth day after tomorrow", {"out": "2026-12-09"}), ("to perth 1 way", {"oneway": True}),
+                  ("to perth go and back", {"roundtrip": True}), ("to perth no stop", {"direct": True}),
+                  ("fly to sg", {"dest": "SIN"}), ("to hk", {"dest": "HKG"}), ("to oz", {"dest": "SYD"}),
+                  ("umrah flight", {"dest": "JED"}), ("to perth fri", {"out": "2026-12-11"}),
+                  ("to perth jumaat", {"out": "2026-12-11"}), ("perth tonight", {"out": "2026-12-07", "time": "evening"}),
+                  ("from pg to perth", {"origin": "PEN"}), ("perth Sun 17 Jan", {"out": "2027-01-17"}),
+                  ("lowest price to perth", {"flex_from": "2026-12-08"})):
+    got = u(msg)
+    assert all(got.get(k) == v for k, v in want.items()), (msg, got)
+assert "ret" not in u("perth Sun 17 Jan"), "a copied 'Sun 17 Jan' is one date, not two"
+
 # dashboard lists not-understood messages, escaped
 app.unknown.insert(0, {"time": "now", "text": "<script>x</script>", "next": "help shown"})
 d = app.Dashboard.__new__(app.Dashboard)
@@ -577,9 +630,97 @@ d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(
 with mock.patch.object(app, "load_settings", return_value=s):
     d.page()
 page_html = d.wfile.write.call_args[0][0].decode()
+assert "🌐 Chinese (Gemini study)" in page_html and "💬 Learned from customers (Gemini explained)" in page_html
+assert "Forget this whole folder" in page_html and 'value="Gemini study: Chinese"' in page_html
+before = len(app.BRAIN["places"]) + len(app.BRAIN["words"])
+app.forget_folder("Gemini study: Tamil")
+assert "กรุงเทพ" not in app.BRAIN["places"] and len(app.BRAIN["places"]) + len(app.BRAIN["words"]) == before - 1
+assert not any(i.get("from") == "Gemini study: Tamil" for i in json.loads((app.BRAIN_DIR / "places.json").read_text("utf-8")).values())
 assert "Brain: learned words" in page_html and "Study with Gemini" in page_html and "Stopped after 0 words" in page_html and "珀斯" in page_html
 assert "Open chat" in page_html and "ali_k" in page_html
 assert "Messages the bot didn't understand" in page_html and "&lt;script&gt;x" in page_html and "<script>x" not in page_html
+
+# real chat: the bot restarted between "promo to japan" and "5 days", and forgot Japan
+app.homes["960"] = "KUL"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=route_rt):
+    app.handle("t", {"chat": {"id": 960}, "text": "both ways"}, s)
+    app.handle("t", {"chat": {"id": 960}, "text": "promo to  japan"}, s)
+    assert "How many days will you stay?" in sent[-1][1]["text"]
+    app.trips.clear()  # the restart
+    app.handle("t", {"chat": {"id": 960}, "text": "5 days"}, s)
+    assert "Deals KUL → NRT" in sent[-1][1]["text"] and "(return, 5 days)" in sent[-1][1]["text"], sent[-1][1]["text"]
+# Gemini reads the recent chat from the customer's folder, not only the last bot message
+assert "Customer: promo to  japan\nBot: Return trip 👍" in app.recent_chat(960)
+# full English words
+assert u("two adults and one child to tokyo") == {"dest": "NRT", "adults": 2, "children": 1}
+assert u("to osaka on the twentieth of january")["out"].endswith("-01-20")
+assert u("fly to bangkok on january fifth")["out"].endswith("-01-05") and u("5th of january to perth")["out"].endswith("-01-05")
+assert "out" not in u("first class to tokyo"), "an ordinal only counts next to a month"
+assert u("kl to seoul south korea") == {"origin": "KUL", "dest": "ICN"}, "korea inside south korea is one place"
+assert u("to the philippines")["dest"] == "MNL" and u("uk")["dest"] == "LHR" and u("maldives")["dest"] == "MLE"
+
+# what the human-style tester found (tests/human/play.py); today in u() = Mon 7 Dec 2026
+done = lambda d: dict(d, done=True)
+assert u("kl to sabah 20 dec")["dest"] == "BKI" and u("kl to sarawak")["dest"] == "KCH" and u("klia2 to penang")["origin"] == "KUL"
+assert u("kl to perth 15 jan", "no")["oneway"] and u("kl to perth 15 jan", "pergi je")["oneway"]
+assert u("kl to perth 15 jan", "yes")["roundtrip"] and "oneway" not in u("kl to perth 15 jan", "yes")
+assert u("kl to perth 15 jan", "sorry i mean 16 jan")["out"] == "2027-01-16" and "ret" not in u("kl to perth 15 jan", "sorry i mean 16 jan")
+sl = done(u("kl to perth 15 jan back 20 jan")); app.understand("make it 16 jan", sl, T)
+assert sl["out"] == "2027-01-16" and sl["ret"] == "2027-01-20", "a new departure keeps the return"
+sl = done(u("kl to perth 15 jan back 20 jan")); app.understand("make it 25 jan", sl, T)
+assert "ret" not in sl, "unless the return is now before it"
+assert [u(f"kl to perth {x}")["out"] for x in ("20hb", "20 haribulan", "on the 20th", "20dec", "20-12")] == ["2026-12-20"] * 5
+assert u("kl to perth 5hb")["out"] == "2027-01-05", "a day already past this month = next month"
+assert "out" not in u("1st class to perth") and "out" not in u("at 10.12")
+assert u("kl to perth 2027-01-05")["out"] == "2027-01-05" and u("10-12 jan") == {"out": "2027-01-10", "ret": "2027-01-12"}
+assert u("kl to perth in 2 weeks")["out"] == "2026-12-21" and "days" not in u("kl to perth in 2 weeks")
+assert (u("kl to perth next week")["flex_from"], u("kl to perth next week")["flex_to"]) == ("2026-12-14", "2026-12-20")
+assert u("nak pergi jepun bulan depan")["flex_from"] == "2027-01-01" and u("nak pergi jepun bulan depan")["dest"] == "NRT"
+assert u("kl to perth jan 2027")["flex_to"] == "2027-01-31" and "flex_from" not in u("i may go to perth")
+assert u("kl to bali next weekend")["out"] == "2026-12-18" and u("kl to bali this weekend")["out"] == "2026-12-11"
+assert u("me and my wife")["adults"] == 2 and u("berdua")["adults"] == 2 and u("family of 4")["adults"] == 4
+assert u("3 tickets")["adults"] == 3 and u("2 dewasa 1 kanak")["children"] == 1
+assert u("bajet rm500")["max_price"] == 500 and u("my budget is 400")["max_price"] == 400 and u("rm300 je")["max_price"] == 300
+assert u("i'm in penang, want to go hatyai on 20 dec")["origin"] == "PEN" and u("i'm in penang, want to go hatyai")["dest"] == "HDY"
+assert app.next_question(u("kl to perth 15 jan", "both ways")).startswith("Return trip 👍 How many days")
+sent, calls = [], []
+def count_calls(url, *a, **k):
+    calls.append(url)
+    return fake if "calendar" not in url else {"prices": []}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=count_calls):
+    app.handle("t", {"chat": {"id": 970}, "text": "kl to perth 15 jan 2099 one way"}, s)
+    n = len(calls)
+    for said in ("thanks", "ok", "zzz qqq"):
+        app.handle("t", {"chat": {"id": 970}, "text": said}, s)
+    assert len(calls) == n, "chit-chat after a search must not run the paid search again"
+    said = [kw["text"] for method, kw in sent if method == "sendMessage"]
+    assert "You're welcome" in said[-2] and "didn't get that" in said[-1], said[-3:]
+    app.handle("t", {"chat": {"id": 971}, "text": "kl to xanadoo 20 dec"}, s)
+    assert "I don't know \"xanadoo\" yet" in sent[-1][1]["text"], sent[-1][1]["text"]
+app.homes.pop("972", None)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine3):
+    app.handle("t", {"chat": {"id": 972}, "text": "promo"}, s)
+    app.handle("t", {"chat": {"id": 972}, "text": "kl"}, s)
+assert "Deals KUL" in sent[-1][1]["text"], "asked for deals, then said their city: show the deals"
+
+# real chat: "both ways, come back on the same day" after cheapest days in January
+sd = u("cheapest day kl to kuching in january", "make it both ways return come back on the same day")
+assert sd["roundtrip"] and sd["days"] == 0 and "oneway" not in sd and app.next_question(sd) is None
+assert u("kl to kuching 13 jan", "same day") == {"origin": "KUL", "dest": "KCH", "out": "2027-01-13", "ret": "2027-01-13",
+                                                 "roundtrip": True, "days": 0}
+assert app.calendar_buttons("KUL", "KCH", [("2099-01-13", None, 207)], 0)["inline_keyboard"][0][0]["callback_data"] \
+    == "fKULKCH2099-01-132099-01-13", "the date buttons search the same-day return"
+assert "same-day return" in app.calendar_text("KUL", "KCH", "2099-01-01", "2099-01-31", [("2099-01-13", None, 207)], 0, {}, "MYR")
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake) as hj:
+    app.handle_button("t", {"id": "q", "data": "fKULKCH2099-01-132099-01-13", "message": {"chat": {"id": 980}}}, s)
+assert "outbound_date=2099-01-13" in hj.call_args[0][0] and "return_date=2099-01-13" in hj.call_args[0][0]
+# the free brain read a word but nothing moved on (the same question again): Gemini reads the chat and helps
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake) as hj, \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(round_trip=True, trip_days=0))) as ai:
+    app.handle("t", {"chat": {"id": 981}, "text": "kl to kuching 13 jan 2099"}, s_ai)
+    app.handle("t", {"chat": {"id": 981}, "text": "direct pls, and i come home before dinner"}, s_ai)
+assert "return_date=2099-01-13" in hj.call_args[0][0], "Gemini's same-day answer was used"
+assert "Customer: kl to kuching 13 jan 2099" in str(ai.return_value.models.generate_content.call_args), "Gemini saw the chat"
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

@@ -14,8 +14,8 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 - **Talk normally.** No `/` commands needed. "KL to Bangkok next Friday for 5 days", "dari kl ke perth 2-5 jan" and "我想明天单程去珀斯" all work.
 - **Friendly welcome.** On /start it greets people by name and asks which city they fly from, once.
 - **Free understanding first.** A rule-based brain handles cities, dates, ranges, weekdays, trip length, Malay words, typos ("bangkock") and about 4,800 world cities. It costs nothing.
-- **Gemini only when it's needed.** Hard messages and **voice notes** go to Gemini Flash-Lite, which has the best free tier (15 requests a minute, 500 a day). Without a Gemini key the bot still works.
-- **A brain that learns.** Gemini teaches it whole languages up front, and explains new words customers write, so next time no Gemini is needed (see [The brain](#the-brain)).
+- **Gemini only when it's needed.** Hard messages, replies the free brain can't move forward (it would ask the same question again), and **voice notes** go to Gemini Flash-Lite, which reads the last few messages of the chat to know what the customer is answering. It has the best free tier (15 requests a minute, 500 a day). Without a Gemini key the bot still works.
+- **A brain that learns.** Gemini teaches it Malay slang, Chinese and Tamil up front, and explains new words customers write, so next time no Gemini is needed (see [The brain](#the-brain)).
 - **Cheapest day.** "cheapest day KL to Perth in January" or "bila paling murah ke Perth" compares every day of the month in one search and shows the 5 cheapest, with a button per day.
 - **Promos and deals.** "promo to Bangkok" or "tawaran" shows the cheapest real fares for the next 30 days, plus airline sales found on the web. Gemini keeps the real ones; every link comes from the search, never from Gemini.
 - **Cheaper days and full flights.** Every search also checks the 3 days either side, at the same time: "💡 save 180 MYR on Sunday", "⚠️ this day is much pricier, seats may be selling out", or "😕 no flights left, it may be full" with buttons for days that still have seats.
@@ -95,7 +95,7 @@ Just type, or send a voice note (needs a Gemini key). Some things to try:
 
 The free brain reads messages with rules. On top of that it keeps a list of learned words in `brain/places.json` and `brain/words.json`, which it swaps for words it knows before reading a message. It gets them three ways:
 
-1. **Gemini study (up front).** On the dashboard, pick a language and click **Study with Gemini**. In one request Gemini writes the city names and trip words people type in that language. A real run for Chinese learned 82 words in 5 seconds, after which `我想后天从吉隆坡去曼谷单程` was read as KUL → BKK, the day after tomorrow, one way, with no Gemini call.
+1. **Gemini study (up front).** On the dashboard, pick one of Malaysia's main languages (Malay slang, Chinese, Tamil) and click **Study with Gemini**. In one request Gemini writes the city names and trip words people type in that language. A real run for Chinese learned 82 words in 5 seconds, after which `我想后天从吉隆坡去曼谷单程` was read as KUL → BKK, the day after tomorrow, one way, with no Gemini call.
 2. **From conversations.** When a customer writes something the free brain can't read, Gemini explains it, and each word is saved only if Gemini's own reading of the message agrees with it.
 3. **From you.** **Teach** a word yourself (e.g. `kl sentral` → `KUL`), or **Forget** a wrong one.
 
@@ -111,7 +111,7 @@ It can learn place names, one way, direct, back (return), to, from, today, tomor
 
 ## Customers
 
-Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @username, language, first and last seen, message count) and `chat.jsonl` (every message both ways, and which flights they tapped). The dashboard's **Customers** table lists them, and **Open chat** shows a whole conversation. Telegram doesn't give bots a user's country, so it shows the airport they fly from and their app language instead.
+Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @username, language, first and last seen, message count) and `chat.jsonl` (every message both ways, and which flights they tapped) and `trip.json` (the trip being planned, so a restart never makes the bot forget it). When Gemini helps, it reads the last few messages of `chat.jsonl` so it knows what "5 days" or "both ways" is answering. The dashboard's **Customers** table lists them, and **Open chat** shows a whole conversation. Telegram doesn't give bots a user's country, so it shows the airport they fly from and their app language instead.
 
 ## Cost per message
 
@@ -157,7 +157,7 @@ A test agent pushed the bot to its limits with the scripts in [`tests/limits/`](
 python test_app.py
 ```
 
-The tests mock every network call, so no keys are needed. On Windows, set `PYTHONIOENCODING=utf-8` first. They cover the brain in English, Malay and Chinese, Gemini's answers being checked, learning and study, cheapest days, promos, nearby days, the welcome, many chats at once, the dashboard, and every bug found by the test agents.
+The tests mock every network call, so no keys are needed. On Windows, set `PYTHONIOENCODING=utf-8` first. They cover the brain in English, Malay and Chinese, Gemini's answers being checked, learning and study, cheapest days, promos, nearby days, the welcome, many chats at once, the dashboard, and every bug found by the test agents. `tests/human/play.py` replays about 90 customer-style conversations (English, Manglish, Malay) offline, to read the bot's answers like a customer would.
 
 `tests/limits/` holds the load and limit probes described above; they measure rather than pass or fail.
 

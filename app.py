@@ -6,7 +6,7 @@ Telegram:  chat normally ("cheapest flight KL to Perth next Friday") - a Gemini 
            /reset                                forget the conversation
 Data: SerpApi Google Flights (https://serpapi.com/google-flights-api). AI: Gemini API (pip install google-genai).
 """
-import difflib, html, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import difflib, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -149,7 +149,7 @@ def calendar(origin, dest, start, end, s, prefs=None, days=None):
 def calendar_text(origin, dest, start, end, found, days, prefs, currency):
     """Telegram (HTML): the 5 cheapest days, and what most days cost."""
     e = html.escape
-    kind = f"return, {days} days" if days else "one way"
+    kind = "same-day return" if days == 0 else f"return, {days} days" if days else "one way"
     wanted = prefs_txt(prefs, currency)
     head = (f"📅 <b>Cheapest days {origin} → {dest}</b>\n{nice_date(start)[:-5]} – {nice_date(end)} · {kind}"
             + (f" · {e(wanted)}" if wanted else ""))
@@ -164,13 +164,16 @@ def calendar_text(origin, dest, start, end, found, days, prefs, currency):
     lines += ["", f"Most days cost {mid[0]:,}–{mid[-1]:,} {e(currency)}"
               + (f". The cheapest day saves you up to {mid[-1] - prices[0]:,}." if mid[-1] > prices[0] else "."),
               "Tap a date to see its flights. Prices can change."]
-    if not days:
+    if days == 0:  # Google's calendar has no same-day returns: one-way prices, the buttons search the return
+        lines.append("One-way prices: tap a date to see the same-day return fares.")
+    elif not days:
         lines.append("One-way prices. Say e.g. \"for 5 days\" to see return trips.")
     return "\n".join(lines)
 
 
-def calendar_buttons(origin, dest, found):
-    keys = [{"text": f"{nice_date(out)[:-5]} · {price:,}", "callback_data": f"f{origin}{dest}{out}{ret or ''}"}
+def calendar_buttons(origin, dest, found, days=None):
+    keys = [{"text": f"{nice_date(out)[:-5]} · {price:,}",
+             "callback_data": f"f{origin}{dest}{out}{ret or (out if days == 0 else '')}"}
             for out, ret, price in found[:5]]
     return {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
 
@@ -386,6 +389,20 @@ def option_buttons(options, currency, sid):
 CITIES = {  # name people type -> airport code; checked first, matched anywhere in a message
     # short codes that are also everyday words (per, sin, mel, pen) are left out: type them in CAPITALS
     "kuala lumpur": "KUL", "kl": "KUL", "klia": "KUL", "kul": "KUL", "perth": "PER",
+    "sg": "SIN", "hk": "HKG", "nz": "AKL", "pg": "PEN", "aus": "SYD", "oz": "SYD", "melb": "MEL", "umrah": "JED",
+    # countries typed in full English: their main airport
+    "japan": "NRT", "korea": "ICN", "south korea": "ICN", "thailand": "BKK", "vietnam": "SGN", "indonesia": "CGK",
+    "philippines": "MNL", "cambodia": "PNH", "myanmar": "RGN", "brunei": "BWN", "laos": "VTE", "taiwan": "TPE",
+    "china": "PEK", "india": "DEL", "sri lanka": "CMB", "nepal": "KTM", "maldives": "MLE", "australia": "SYD",
+    "new zealand": "AKL", "united kingdom": "LHR", "uk": "LHR", "england": "LHR", "britain": "LHR",
+    "france": "CDG", "germany": "FRA", "italy": "FCO", "spain": "MAD", "netherlands": "AMS", "holland": "AMS",
+    "switzerland": "ZRH", "turkey": "IST", "egypt": "CAI", "saudi arabia": "JED", "saudi": "JED", "makkah": "JED",
+    "madinah": "MED", "uae": "DXB", "qatar": "DOH", "usa": "JFK", "america": "JFK", "united states": "JFK",
+    "canada": "YYZ",
+    "jepun": "NRT", "korea selatan": "ICN", "arab saudi": "JED", "mekah": "JED", "turki": "IST", "mesir": "CAI",
+    "filipina": "MNL", "kemboja": "PNH", "sabah": "BKI", "sarawak": "KCH", "klia2": "KUL", "hatyai": "HDY",
+    "hat yai": "HDY", "hokkaido": "CTS", "sapporo": "CTS", "lombok": "LOP", "jogja": "YIA", "yogyakarta": "YIA",
+    "bandung": "BDO", "da nang": "DAD", "danang": "DAD",
     "penang": "PEN", "pulau pinang": "PEN", "langkawi": "LGK", "kota kinabalu": "BKI", "kk": "BKI",
     "kuching": "KCH", "johor bahru": "JHB", "jb": "JHB", "singapore": "SIN", "alor setar": "AOR",
     "kota bharu": "KBR", "kuala terengganu": "TGG", "kuantan": "KUA", "ipoh": "IPH", "miri": "MYY",
@@ -413,6 +430,11 @@ _CAPS_WORDS = set("""JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC MON TUE WED
 MONTHS = {"jan": 1, "feb": 2, "mar": 3, "mac": 3, "apr": 4, "may": 5, "mei": 5, "jun": 6, "jul": 7,
           "aug": 8, "ogos": 8, "sep": 9, "oct": 10, "okt": 10, "nov": 11, "dec": 12, "dis": 12}
 DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+DAY_ALIASES = {"mon": 0, "isnin": 0, "tue": 1, "tues": 1, "selasa": 1, "wed": 2, "rabu": 2, "thu": 3, "thur": 3,
+               "thurs": 3, "khamis": 3, "fri": 4, "jumaat": 4, "jumat": 4, "sat": 5, "sabtu": 5, "sun": 6, "ahad": 6}
+REL_DAYS = {"today": 0, "hari ini": 0, "tonight": 0, "malam ni": 0, "malam ini": 0, "day after tomorrow": 2,
+            "lusa": 2, "esok": 1, "besok": 1, "tomorrow": 1, "tmr": 1, "tmrw": 1, "tmro": 1, "tomoro": 1,
+            "tomorow": 1, "tommorow": 1, "tommorrow": 1}  # Manglish texting short forms too
 
 
 def _names_re(names):
@@ -424,7 +446,10 @@ _WORLD_RE = _names_re(n for n in WORLD["cities"] if n not in CITIES) if WORLD["c
 # words that follow "to"/"from" but are not places, so the typo fixer leaves them alone
 _NOT_PLACES = {"book", "find", "check", "travel", "visit", "know", "make", "help", "home", "there", "where",
                "fly", "flight", "flights", "ticket", "tickets", "the", "my", "go", "see", "back", "balik",
-               "pergi", "cari", "beli", "tiket", "next", "this", "that", "come"}
+               "pergi", "cari", "beli", "tiket", "next", "this", "that", "come", "somewhere", "anywhere",
+               "everywhere", "where", "there", "here", "have", "with", "your", "ask", "buy", "know", "bercuti",
+               "holiday", "vacation", "jalan", "melancong", "honeymoon", "overseas", "oversea", "airport", "work",
+               "office", "school", "kampung", "rumah", "bandar", "town", "city", "abroad", "luar", "negara"}
 _FUZZY_NAMES = [n for n in list(CITIES) + list(WORLD["cities"]) if len(n) >= 4]
 # whole month words only, so "2 separate" or "1 decent" are not dates
 _MON = (r"(january|february|march|april|may|june|july|august|september|october|november|december"
@@ -435,10 +460,75 @@ _DATE_RE = re.compile(
     r"|\b(?P<r1>\d{1,2})\s*(?:-|–|to|until|hingga|sampai)\s*(?P<r2>\d{1,2})(?:st|nd|rd|th)?\s+"
     + _MON.replace("(", "(?P<m4>", 1) + r"(?:\s+(?P<y4>\d{4}))?"
     r"|\b(?P<d1>\d{1,2})/(?P<m1>\d{1,2})(?:/(?P<y1>\d{2,4}))?\b"
-    r"|\b(?P<d2>\d{1,2})(?:st|nd|rd|th)?\s+" + _MON.replace("(", "(?P<m2>", 1) + r"(?:\s+(?P<y2>\d{4}))?"
-    r"|\b" + _MON.replace("(", "(?P<m3>", 1) + r"\s+(?P<d3>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y3>\d{4}))?"
-    r"|\b(?P<rel>today|tomorrow|esok|hari ini|lusa)\b"
-    r"|\b(?P<wd>" + "|".join(DAYS) + r")\b")
+    r"|\b(?P<d2>\d{1,2})(?:st|nd|rd|th)?\s+(?:of\s+)?" + _MON.replace("(", "(?P<m2>", 1) + r"(?:\s+(?P<y2>\d{4}))?"
+    r"|\b" + _MON.replace("(", "(?P<m3>", 1) + r"\s+(?:the\s+)?(?P<d3>\d{1,2})(?:st|nd|rd|th)?\b(?:,?\s+(?P<y3>\d{4}))?"
+    r"|\b(?P<rel>" + "|".join(sorted(REL_DAYS, key=len, reverse=True)) + r")\b"
+    r"|\b(?P<wd>" + "|".join(DAYS + sorted(DAY_ALIASES, key=len, reverse=True)) + r")\b")
+_ORDINALS = {w: i + 1 for i, w in enumerate(
+    "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth "
+    "fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split())}
+_ORDINALS.update({f"twenty{sep}{w}": 20 + n for w, n in list(_ORDINALS.items())[:9] for sep in ("-", " ")})
+_ORDINALS.update({"thirtieth": 30, "thirty-first": 31, "thirty first": 31})
+_ORD = "(" + "|".join(sorted(_ORDINALS, key=len, reverse=True)) + ")"
+# "fifth of january", "january the fifth": the number, only next to a month so "first class" stays a word
+_ORD_BEFORE = re.compile(rf"\b{_ORD}(?=\s+(?:of\s+)?{_MON})")
+_ORD_AFTER = re.compile(rf"(\b{_MON}\s+(?:the\s+)?){_ORD}\b")
+
+
+def _ordinals(low):
+    low = _ORD_BEFORE.sub(lambda m: str(_ORDINALS[m[1]]), low)
+    return _ORD_AFTER.sub(lambda m: m[1] + str(_ORDINALS[m[3]]), low)
+
+
+_MON_SHORT = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+_FULL_MON = (r"(january|february|march|april|june|july|august|september|october|november|december"
+             r"|januari|februari|julai|ogos|oktober|disember)")
+
+
+def _day_this_or_next_month(m, today):
+    day = int(m[1])
+    if not 1 <= day <= 31:
+        return m[0]
+    month = today.month if day >= today.day else today.month % 12 + 1
+    return f"{day} {_MON_SHORT[month - 1]}"
+
+
+def _normalize_dates(low, today):
+    """Write odd date forms the way _DATE_RE reads them: "fifth of jan", "20dec", "20-12", "20hb", "the 20th"."""
+    low = _ordinals(low)
+    low = re.sub(r"\b(\d{1,2})(?=" + _MON + ")", r"\1 ", low)  # "20dec"
+    low = re.sub(r"(?<!rm)(?<!rm )(?<![$.\d/-])\b(\d{2})-(\d{2})\b(?![./-]?\d)(?!\s+(?:of\s+)?" + _MON + ")",
+                 lambda m: f"{m[1]}/{m[2]}" if 0 < int(m[1]) <= 31 and 0 < int(m[2]) <= 12 else m[0], low)  # "20-12"
+    low = re.sub(r"\b(\d{1,2})\s*(?:hb|haribulan|hari bulan)\b", lambda m: _day_this_or_next_month(m, today), low)
+    return re.sub(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b(?!\s+(?:of\s+)?" + _MON +
+                  r"|\s+(?:week|day|time|floor|night|class|row|seat|choice|flight|option))", lambda m: _day_this_or_next_month(m, today), low)  # "the 20th"
+
+
+def _period(low, today):
+    """"next week", "bulan depan", "end of month", "in january": the days to compare, or None."""
+    if re.search(r"weekend|hujung minggu", low):
+        return None
+    first_next = (today.replace(day=1) + timedelta(days=32)).replace(day=1)
+    if re.search(r"\b(next week|minggu depan)\b", low):
+        monday = today + timedelta(days=7 - today.weekday())
+        return monday, monday + timedelta(days=6)
+    if re.search(r"\b(next month|bulan depan)\b", low):
+        return first_next, (first_next + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    if re.search(r"\b(end of (?:the |this )?month|hujung bulan|akhir bulan)\b", low):
+        return first_next - timedelta(days=7), first_next - timedelta(days=1)
+    if re.search(r"\b(this month|bulan ni|bulan ini)\b", low):
+        return today + timedelta(days=1), first_next - timedelta(days=1)
+    m = (re.search(r"\b" + _FULL_MON + r"\b(?:\s+(\d{4}))?", low)
+         or re.search(r"\b(?:in|bulan)\s+" + _MON + r"(?:\s+(\d{4}))?", low)
+         or re.search(r"\b" + _MON + r"\s+(\d{4})\b", low))  # "jan 2027"; "may" alone is just a word
+    if m:
+        month = _month(m[1])
+        year = int(m[2]) if m[2] else today.year + (month < today.month)
+        start = date(year, month, 1)
+        return start, (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
+    return None
+
+
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "satu": 1, "dua": 2, "tiga": 3,
         "empat": 4, "lima": 5}
 _LENGTH_RE = re.compile(r"\b(?:for\s+|selama\s+)?(\d{1,2}|a|an|one|two|three|four|five|satu|dua|tiga|empat|lima)\s*"
@@ -456,7 +546,8 @@ def _month(name):
 
 
 def _next_weekday(name, after):
-    return after + timedelta(days=(DAYS.index(name) - after.weekday() - 1) % 7 + 1)  # never the same day
+    day = DAYS.index(name) if name in DAYS else DAY_ALIASES[name]  # "friday", "fri", "jumaat"
+    return after + timedelta(days=(day - after.weekday() - 1) % 7 + 1)  # never the same day
 
 
 def _dates_from(m, today):
@@ -468,7 +559,7 @@ def _dates_from(m, today):
         month = _month(g["m4"])
         return [_day(int(g["r1"]), month, g["y4"], today), _day(int(g["r2"]), month, g["y4"], today)]
     if g["rel"]:
-        return [today + timedelta(days={"today": 0, "hari ini": 0, "tomorrow": 1, "esok": 1, "lusa": 2}[g["rel"]])]
+        return [today + timedelta(days=REL_DAYS[g["rel"]])]
     if g["wd"]:
         return [_next_weekday(g["wd"], today)]
     month = int(g["m1"]) if g["m1"] else _month(g["m2"] or g["m3"])
@@ -476,8 +567,8 @@ def _dates_from(m, today):
 
 
 def _cue(low, start, end):
-    before, after = low[max(0, start - 6):start], low[end:end + 6]
-    if re.search(r"\b(from|dari)\s*$", before):
+    before, after = low[max(0, start - 14):start], low[end:end + 6]
+    if re.search(r"\b(from|dari|i'?m in|i am in|im in|i'?m at|staying in|tinggal di|duduk|saya kat|i'?m from)\s*$", before):
         return "origin"
     if re.search(r"(\bto|\bke|->|→|-)\s*$", before):
         return "dest"
@@ -515,26 +606,43 @@ def _places(text, low):
             if close:
                 found[m.start(1)] = (CITIES.get(close[0]) or WORLD["cities"][close[0]], end)
                 break
-    return [(pos, found[pos][0], _cue(low, pos, found[pos][1])) for pos in sorted(found)]
+    kept, reach = [], -1
+    for pos in sorted(found):
+        if pos >= reach:  # "korea" inside "south korea" is the same place, not a second one
+            kept.append((pos, found[pos][0], _cue(low, pos, found[pos][1])))
+            reach = found[pos][1]
+    return kept
 
 
 def _prefs(low, slots):
     """Passengers, direct only, budget, time of day. Returns True if any were found."""
     got = False
-    if re.search(r"\b(direct|non-?stop|terus|no transit|tanpa transit|tak nak transit)\b", low):
+    if re.search(r"\b(direct|non-?stop|no stops?|terus|no transit|tanpa transit|tak nak transit)\b", low):
         slots["direct"] = got = True
-    for key, pattern, top in (("adults", r"\b(\d)\s*(adults?|pax|people|persons?|dewasa|orang)\b", 9),
-                              ("children", r"\b(\d)\s*(child|children|kids?|kanak-kanak|budak|anak)\b", 8)):
+    n = r"\b(\d|" + "|".join(_NUM) + r")\s*"  # "2 adults", "two adults", "a child"
+    for key, pattern, top in (("adults", n + r"(adults?|pax|people|persons?|dewasa|orang)\b", 9),
+                              ("children", n + r"(child|children|kids?|kanak-kanak|kanak|budak|anak)\b", 8)):
         m = re.search(pattern, low)
-        if m and 0 < int(m[1]) <= top:
-            slots[key], got = int(m[1]), True
-    m = re.search(r"\b(?:under|below|max|maximum|budget|bawah|kurang dari|tak lebih)\s*(?:rm|myr|\$|usd|aud|sgd)?\s*"
-                  r"(\d[\d,]*)\s*(k\b)?", low)
+        count = m and (_NUM.get(m[1]) or int(m[1]))
+        if m and 0 < count <= top:
+            slots[key], got = count, True
+    if "adults" not in slots or not re.search(n + r"(adults?|pax|people|persons?|dewasa|orang)\b", low):
+        group = re.search(r"\b(?:family of|group of)\s+(\d)\b|\b(\d|two|three|four|five|dua|tiga|empat|lima)\s*"
+                          r"(?:tickets?|tiket|seats?)\b", low)
+        words = re.search(r"\b(berdua|bertiga|berempat|berlima|me and my \w+|i and my \w+|saya dan \w+)\b", low)
+        count = (int(group[1]) if group and group[1] else _NUM[group[2]] if group and group[2] in _NUM
+                 else int(group[2]) if group else None)
+        count = count or (words and {"berdua": 2, "bertiga": 3, "berempat": 4, "berlima": 5}.get(words[1], 2))
+        if count and 0 < count <= 9:
+            slots["adults"], got = count, True
+    m = (re.search(r"\b(?:under|below|max|maximum|budget|bajet|bawah|kurang dari|tak lebih|less than|not more than)"
+                   r"(?:\s+(?:is|of|around|dalam|sekitar))?\s*:?\s*(?:rm|myr|\$|usd|aud|sgd)?\s*(\d[\d,]*)\s*(k\b)?", low)
+         or re.search(r"\b(?:rm|myr)\s*(\d[\d,]*)\s*(k\b)?\s*(?:je|jer|sahaja|saja|only|max|ke bawah)\b", low))
     if m:
         slots["max_price"], got = int(m[1].replace(",", "")) * (1000 if m[2] else 1), True
     no_lengths = _LENGTH_RE.sub(" ", low)  # so "3 malam" (3 nights) is not "night time"
     for name, pattern in (("morning", r"\b(morning|pagi)\b"), ("afternoon", r"\b(afternoon|tengah ?hari)\b"),
-                          ("evening", r"\b(evening|night|malam|petang)\b")):
+                          ("evening", r"\b(evening|night|tonight|red ?eye|malam|petang)\b")):
         if re.search(pattern, no_lengths):
             slots["time"], got = name, True
     return got
@@ -561,9 +669,18 @@ def understand(text, slots, today=None):
         else:  # a lone place is where they want to go: "perth", or a new destination
             slots["dest"] = code
     got = bool(places)
+    low = _normalize_dates(low, today)  # after the places, which use positions in text
+    dated = False
+    soon = re.search(r"\b(?:in|lagi)\s+(\d{1,2}|" + "|".join(_NUM) + r")\s*(days?|weeks?|hari|minggu)\b", low)
+    if soon and not _DATE_RE.search(low):  # "in 3 days" is when they go, not how long they stay
+        n = _NUM.get(soon[1]) or int(soon[1])
+        _set_out(slots, (today + timedelta(days=n * (7 if soon[2].startswith(("week", "minggu")) else 1))).isoformat())
+        low, dated, got = low[:soon.start()] + " " + low[soon.end():], True, True
     for m in _DATE_RE.finditer(low):
+        if m["wd"] and re.match(r"\s*,?\s*\d{1,2}(st|nd|rd|th)?\s+[a-z]", low[m.end():]):
+            continue  # "Sun 17 Jan" (copied from a button): the date says it, the weekday is just a label
         before = low[:m.start()][-16:]
-        going = re.search(r"\b(go|pergi|depart|leave)\b", before)
+        going = re.search(r"\b(go|pergi|depart|leave|mean|actually|make it|change (?:it )?to|tukar|instead)\b", before)
         back = re.search(r"\b(return|returning|back|balik|pulang)\b", before)
         try:
             ds = _dates_from(m, today)
@@ -582,41 +699,85 @@ def understand(text, slots, today=None):
                 role = "ret"
             if role == "ret" and len(ds) == 1 and slots.get("ret") and d.isoformat() < slots["out"]:
                 role = "out"  # a new earlier date after a full trip = changing the departure
-            if role == "out" and slots.pop("done", False):
-                slots.pop("ret", None)  # new departure: ask the return again (or use "days")
-            if role == "ret":
+            if role == "out":
+                _set_out(slots, d.isoformat())
+            else:
                 slots.pop("oneway", None)
-            slots[role] = d.isoformat()
-            got = True
+                slots["ret"] = d.isoformat()
+            got = dated = True
     for m in _LENGTH_RE.finditer(low):
         word = m[3]
         if word in ("weekend", "hujung minggu"):
             if "out" not in slots:  # Friday to Sunday
                 fri = _next_weekday("friday", today - timedelta(days=1))
+                if re.search(r"\bnext\s+weekend|\bweekend\s+depan|hujung minggu depan", low):
+                    fri += timedelta(days=7)
                 slots["out"], slots["ret"] = fri.isoformat(), (fri + timedelta(days=2)).isoformat()
         else:
             n = 7 if word == "seminggu" else 30 if word == "sebulan" else _NUM.get(m[1]) or int(m[1])
             slots["days"] = n * 7 if m[2] and m[2].startswith(("week", "minggu")) else n
         got = True
-    if slots.get("days") and slots.get("out") and not slots.get("ret") and not slots.get("oneway"):
+    if slots.get("days") is not None and slots.get("out") and not slots.get("ret") and not slots.get("oneway"):
         try:
             slots["ret"] = (date.fromisoformat(slots["out"]) + timedelta(days=slots["days"])).isoformat()
         except OverflowError:
             slots.pop("days")
-    if re.search(r"\b(one ?way|sehala|satu hala|no return)\b", low):
+    asked_return = (slots.get("dest") and slots.get("origin") and slots.get("out") and not slots.get("ret")
+                    and not slots.get("oneway") and not slots.get("roundtrip") and "days" not in slots)
+    answer = low.strip(" .!?~")
+    if asked_return and _NO_RETURN_RE.fullmatch(answer):  # "Return trip?" "no" / "tak" / "pergi je"
+        slots["oneway"], got = True, True
+    elif asked_return and _YES_RETURN_RE.fullmatch(answer):
+        slots["roundtrip"], got = True, True
+    if _SAME_DAY_RE.search(low):  # "come back the same day", "day trip", "balik hari"
+        slots["roundtrip"], slots["days"], got = True, 0, True
+        slots.pop("oneway", None)
+        if slots.get("out"):
+            slots["ret"] = slots["out"]
+    elif re.search(r"\b(one[ -]?way|1 ?way|sehala|satu hala|no return)\b", low):
         slots["oneway"], got = True, True
         slots.pop("ret", None)
+        slots.pop("roundtrip", None)
+    elif _ROUND_RE.search(low):  # "both ways", "round trip", "pergi balik"
+        slots["roundtrip"], got = True, True
+        slots.pop("oneway", None)
     if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and "out" not in slots):
         month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
         flex_range(slots, today, month=_month(month[1]) if month else None)
         got = True
+    elif slots.get("done") and slots.get("out") and not dated and _CHEAPER_RE.search(low):
+        flex_range(slots, today)  # "anything cheaper?" after a search: the days around it
+        got = True
+    elif not dated and "out" not in slots and "flex_from" not in slots:
+        when = _period(low, today)
+        if when:  # "next week", "bulan depan", "in january": show the cheapest days in it
+            flex_range(slots, today, start=when[0], end=when[1])
+            got = True
     return _prefs(low, slots) or got
 
 
+def _set_out(slots, day):
+    """A new departure date. After a search the return is kept, unless it's now before the departure."""
+    if slots.pop("done", False) and (slots.get("days") is not None or slots.get("ret", "9") < day):
+        slots.pop("ret", None)  # worked out again from "days", or asked again
+    slots["out"] = day
+
+
+_NO_RETURN_RE = re.compile(r"(no|nope|nah|tak|tidak|x|tak nak|takde|tak payah|tak perlu|no need(?: return| to return)?|"
+                           r"pergi je|pergi jer|pergi sahaja|just go|go only|only go|single|one|tak balik)")
+_YES_RETURN_RE = re.compile(r"(yes|ya|yup|yep|yeah|ok|okay|sure|nak|boleh|return|balik|need return|with return|"
+                            r"yes return|ya balik|nak balik)")
+_SAME_DAY_RE = re.compile(r"\b(same[ -]?day|same date|day[ -]?trip|balik hari|hari yang sama|hari sama|"
+                          r"pergi balik hari|return (?:on )?the same)\b")
+_CHEAPER_RE = re.compile(r"\b(cheaper|anything cheap|lebih murah|murah sikit|murah lagi|ada murah)")
+
+
+_ROUND_RE = re.compile(r"\b(both ways?|go (?:and|&) back|round ?trip|return (?:trip|ticket|flight)s?|two ?ways?|2 ?ways?|"
+                       r"pergi[ -]balik|pergi[ -]pulang|round)\b")
 # "cheapest day/date to fly", "when is it cheapest", "bila paling murah", "any date": search a whole month
 _CHEAP_DAY_RE = re.compile(r"\b(cheapest|cheaper|murah|termurah)\s+(date|dates|day|days|time|week|tarikh|hari)\b"
                            r"|\bwhen\b.*\bcheap|\bbila\b.*\bmurah|\b(flexible|fleksibel|any ?date|any ?day)\b")
-_CHEAP_RE = re.compile(r"\b(cheapest|termurah|paling murah)\b")  # with no date given: show the cheap days
+_CHEAP_RE = re.compile(r"\b(cheapest|lowest|termurah|paling murah)\b")  # with no date given: show the cheap days
 
 
 def flex_range(slots, today, month=None, start=None, end=None):
@@ -634,10 +795,27 @@ def flex_range(slots, today, month=None, start=None, end=None):
     slots["flex_from"], slots["flex_to"] = start.isoformat(), end.isoformat()
 
 
+def stay_question(slots):
+    """A return trip over many days needs the length of the stay: ask it, or None if we have it."""
+    if slots.get("roundtrip") and "days" not in slots and not (slots.get("out") and slots.get("ret")):
+        return "Return trip 👍 How many days will you stay? (e.g. 5 days, or 1 week)"
+    return None
+
+
+def trip_days(slots):
+    """Length of the stay for a return trip, or None for one way."""
+    if slots.get("oneway"):
+        return None
+    if slots.get("days") is not None:
+        return slots["days"]
+    return day_diff(slots["out"], slots["ret"]) if slots.get("out") and slots.get("ret") else None
+
+
 def next_question(slots):
-    if "flex_from" in slots:  # cheapest days: only the places are needed
+    if "flex_from" in slots:  # cheapest days: only the places (and the stay, for a return) are needed
         return ("Which city do you want the cheapest days for?" if "dest" not in slots else
-                None if "origin" in slots else f"Flying to {slots['dest']}. Where are you flying from? (e.g. KL)")
+                f"Flying to {slots['dest']}. Where are you flying from? (e.g. KL)" if "origin" not in slots else
+                stay_question(slots))
     if "dest" not in slots:
         return "Where do you want to fly to?"
     if "origin" not in slots:
@@ -645,7 +823,7 @@ def next_question(slots):
     if "out" not in slots:
         return f"{slots['origin']} → {slots['dest']}. What date do you want to fly? (e.g. 8 Dec)"
     if "ret" not in slots and not slots.get("oneway"):
-        return "Return trip? Tell me the date you fly back (e.g. 14 Dec), how long you stay (e.g. 5 days), or say one way."
+        return stay_question(slots) or "Return trip? Tell me the date you fly back (e.g. 14 Dec), how long you stay (e.g. 5 days), or say one way."
     return None
 
 
@@ -665,7 +843,7 @@ _brain_lock = threading.Lock()
 
 # what a learned word can mean: the free brain already understands these, so a new word is swapped for one
 MEANINGS = ("one way", "direct", "back", "to", "from", "today", "tomorrow", "lusa", "morning", "afternoon",
-            "evening", "weekend", "cheapest", "ignore")  # ignore: filler like "我想" (I want), so it stops calling Gemini
+            "evening", "weekend", "cheapest", "round trip", "ignore")  # ignore: filler like "我想" (I want), so it stops calling Gemini
 _KINDS = ("places", "words")  # brain/places.json: word -> airport; brain/words.json: word -> meaning
 
 
@@ -713,11 +891,16 @@ def learn(word, means, source):
     the free brain understands it without Gemini. Returns the cleaned word, or None if it isn't safe to learn."""
     word = re.sub(r"\s+", " ", (word or "").strip().lower())
     means = re.sub(r"\s+", " ", (means or "").strip())
+    if not any(c.isalpha() for c in word):
+        return None  # "???" (text that lost its letters on the way) is not a word
+    scripts = {unicodedata.name(c, "?").split()[0] for c in word if c.isalpha() and not c.isascii()}
+    if len(scripts - {"HIRAGANA", "KATAKANA", "CJK"}) + bool(scripts & {"HIRAGANA", "KATAKANA", "CJK"}) > 1:
+        return None  # letters from two scripts (e.g. Malayalam + Tamil): a typo, not a word people type
     if means.lower() == "ignore" and word.isascii():
         return None  # only other scripts: an English or Malay word wrongly ignored would hide real meaning
     if not (3 if word.isascii() else 1) <= len(word) <= 40 or re.search(r"[\d<>]", word) or word == means.lower():
         return None
-    if word in _NOT_PLACES or word in MONTHS or word in DAYS or word in CITIES or word in MEANINGS or _DATE_RE.search(word):
+    if word in _NOT_PLACES or word in MONTHS or word in DAYS or word in DAY_ALIASES or word in REL_DAYS or word in CITIES or word in MEANINGS or _DATE_RE.search(word):
         return None
     if re.fullmatch(r"[A-Za-z]{3}", means) and means.upper() in CODES:
         kind, entry = "places", {"code": means.upper()}
@@ -729,6 +912,33 @@ def learn(word, means, source):
         BRAIN[kind][word] = dict(entry, **{"from": source, "time": time.strftime("%Y-%m-%d %H:%M")})
         _save_brain(kind)
     return word
+
+
+def folder_name(source):
+    """Group learned words like folders: one per studied language, one for customers, one for you."""
+    if source.startswith("Gemini study: "):
+        return "🌐 " + source[len("Gemini study: "):] + " (Gemini study)"
+    return {"Gemini": "💬 Learned from customers (Gemini explained)", "you": "✍️ Taught by you"}.get(source, "📁 " + source)
+
+
+def brain_folders():
+    """{folder name: (source, [(word, info)])}, biggest folder first."""
+    folders = {}
+    for word, info in [*BRAIN["places"].items(), *BRAIN["words"].items()]:
+        source = info.get("from", "")
+        folders.setdefault(folder_name(source), (source, []))[1].append((word, info))
+    return dict(sorted(folders.items(), key=lambda kv: -len(kv[1][1])))
+
+
+def forget_folder(source):
+    """Forget every word one source taught (e.g. a whole language study that went wrong)."""
+    with _brain_lock:
+        for kind in _KINDS:
+            gone = [w for w, i in BRAIN[kind].items() if i.get("from", "") == source]
+            for w in gone:
+                del BRAIN[kind][w]
+            if gone:
+                _save_brain(kind)
 
 
 def forget(word):
@@ -772,6 +982,33 @@ def log_chat(chat_id, who, text, sender=None):
         traceback.print_exc()
 
 
+def trip_of(chat_id):
+    """The trip being filled in: from memory, or from users/<id>/trip.json after a restart."""
+    if chat_id not in trips:
+        trips[chat_id] = read_json(USERS_DIR / str(int(chat_id)) / "trip.json", {})
+    return trips[chat_id]
+
+
+def save_trip(chat_id):
+    try:
+        (USERS_DIR / str(int(chat_id))).mkdir(parents=True, exist_ok=True)
+        write_json(USERS_DIR / str(int(chat_id)) / "trip.json", trips.get(chat_id, {}))
+    except (OSError, TypeError, ValueError):  # never stop the reply over it
+        traceback.print_exc()
+
+
+def recent_chat(chat_id, lines=8):
+    """The last few lines of the chat (without the message being answered), for Gemini to read."""
+    said = load_chat(chat_id, lines + 1)[:-1]
+    return "\n".join(f"{'Bot' if x['who'] == 'bot' else 'Customer'}: {x['text'][:300]}" for x in said)
+
+
+def last_bot(chat_id):
+    """What the bot said just before the message being answered."""
+    said = [x["text"] for x in load_chat(chat_id, 6)[:-1] if x["who"] == "bot"]
+    return said[-1] if said else ""
+
+
 def load_users():
     users = []
     for pf in USERS_DIR.glob("*/profile.json"):
@@ -811,25 +1048,34 @@ class TripAI(BaseModel):
     cheapest_dates: Optional[bool] = Field(None, description="true if they ask which day is cheapest or are flexible")
     range_start: Optional[str] = Field(None, description="YYYY-MM-DD, first day to compare, when cheapest_dates")
     range_end: Optional[str] = Field(None, description="YYYY-MM-DD, last day to compare, when cheapest_dates")
+    round_trip: Optional[bool] = Field(None, description="true if they want a return / both ways / round trip")
+    trip_days: Optional[int] = Field(None, description="how many days they stay, for a return trip")
     reply: Optional[str] = Field(None, description="only when the message is not about a flight search")
     learned_words: Optional[list[WordMeaning]] = Field(None, description="words a simple keyword bot may not know")
 
 
 AI_PROMPT = """You read messages sent to a flight-search bot. Today is {today}. The bot's currency is {currency}.
 Already known about this trip: {known}.
+The chat so far (oldest first):
+{context}
+Read THIS message as a reply to the bot's last message, using the chat for anything it refers to (e.g. "both ways" after one-way fares = round_trip true; "5 days" = trip_days 5).
 Return only what THIS message says; leave everything else null.
 - Airports: 3-letter IATA code; for a city use its main airport (Kuala Lumpur = KUL).
 - Dates: YYYY-MM-DD, never in the past. Resolve words like "next Friday", "Chinese New Year", "school holidays" from today.
-- one_way true only if they say one way. direct_only true only if they ask for direct / no transit.
+- one_way true only if they say one way; round_trip true if they want to come back too (both ways, return,
+  round trip, pergi balik); trip_days = the length of the stay if they say it
+  (0 = they come back the same day).
+- direct_only true only if they ask for direct / no transit.
 - cheapest_dates true if they want the cheapest day to fly or say their dates are flexible; then put the period
   they mean in range_start/range_end (e.g. "school holidays", "after Raya") and leave depart_date null.
-- If the message is not about searching flights (a question, small talk), leave the trip fields null and put a
-  short, friendly answer in the user's own language in reply. Never invent prices or flight times.
+- If the message is not about searching flights (a question, small talk), or you can't tell what they want,
+  leave the trip fields null and put a short, friendly answer or question in the user's own language in reply.
+  Never invent prices or flight times.
 - learned_words: teach a simple keyword bot this message's words, copied exactly as written (any language,
   slang or spelling), one word or short phrase each, with what it means:
   a place name -> its 3-letter airport code; or one of: one way, direct, back (= the return trip), to, from,
   today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length),
-  cheapest (= asking for the cheapest day).
+  cheapest (= asking for the cheapest day), round trip (= both ways).
   Use ignore for other non-English filler words with no trip meaning (like "I want", "please").
   Skip plain English words, and never teach "home" or "there"."""
 
@@ -857,14 +1103,16 @@ def generate(s, **kw):
             time.sleep(2)
 
 
-def ai_understand(text, slots, s, today=None, learned=None):
+def ai_understand(text, slots, s, today=None, learned=None, context=""):
     """Ask Gemini to turn a message into trip details (small JSON answer: few tokens). Returns (got, reply)."""
     today = today or date.today()
-    known = {k: v for k, v in slots.items() if k in ("origin", "dest", "out", "ret", "oneway")} or "nothing yet"
+    known = {k: v for k, v in slots.items() if k in ("origin", "dest", "out", "ret", "oneway", "roundtrip", "days", "mode")} \
+        or "nothing yet"
     resp = generate(
         s, contents=text,
         config=genai_types.GenerateContentConfig(
-            system_instruction=AI_PROMPT.format(today=f"{today:%A} {today.isoformat()}", currency=s["currency"], known=known),
+            system_instruction=AI_PROMPT.format(today=f"{today:%A} {today.isoformat()}", currency=s["currency"], known=known,
+                                              context=(context or "nothing yet")[-2500:]),
             response_mime_type="application/json", response_schema=TripAI))
     t = resp.parsed if isinstance(resp.parsed, TripAI) else TripAI.model_validate_json(resp.text or "{}")
     got = False
@@ -885,6 +1133,14 @@ def ai_understand(text, slots, s, today=None, learned=None):
     if t.one_way:
         put("oneway", True)
         slots.pop("ret", None)
+        slots.pop("roundtrip", None)
+    elif t.round_trip:
+        put("roundtrip", True)
+        slots.pop("oneway", None)
+    if t.trip_days is not None and 0 <= t.trip_days <= 60:
+        put("days", t.trip_days)
+        if slots.get("out") and not slots.get("ret"):
+            slots["ret"] = (date.fromisoformat(slots["out"]) + timedelta(days=t.trip_days)).isoformat()
     if t.adults and 0 < t.adults <= 9:
         put("adults", t.adults)
     if t.children and 0 < t.children <= 8:
@@ -925,7 +1181,7 @@ def _agrees(means, t, slots, today):
             return (date.fromisoformat(t.return_date) - date.fromisoformat(t.depart_date)).days == int(m.split()[0])
         except (TypeError, ValueError):
             return False
-    checks = {"ignore": True, "cheapest": t.cheapest_dates, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
+    checks = {"ignore": True, "cheapest": t.cheapest_dates, "round trip": t.round_trip, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
               "from": t.origin, "weekend": t.depart_date, "morning": t.time_of_day == "morning",
               "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
     if m in checks:
@@ -994,6 +1250,8 @@ def fit(text, limit=4000):
 
 
 GREETING = re.compile(r"(hi|hello|hey|hai|helo|salam|assalamualaikum)\W*")
+THANKS = re.compile(r"(thanks?(?: you)?(?: so much| very much)?|thank u|thx|tq|tqvm|ty|terima kasih|tenkiu|ok(?:ay|ie)?|"
+                    r"noted|alright|cool|nice|great|good|mantap|baik|sip|bye|ok thanks|ok tq)[\s!.~]*\W*")
 
 
 _CODE_NAME = {}
@@ -1039,15 +1297,17 @@ def web_promos(origin, dest, s):
 
 # ---------- Gemini teaches the brain up front (not waiting for customers) ----------
 
-STUDY_LANGUAGES = ["Chinese", "Tamil", "Malay slang and short forms", "Indonesian", "Thai", "Vietnamese",
-                   "Japanese", "Korean", "Arabic", "Hindi"]
+# Malaysia's 3 main languages besides English (the free brain already reads English and standard Malay)
+STUDY_LANGUAGES = ["Malay slang and short forms", "Chinese", "Tamil"]
 STUDY_PROMPT = """You teach a simple keyword-matching flight-search bot how people really type in {language}
 (the native script, plus common romanised spellings, short forms and slang). Return items, each a word or short
 phrase exactly as people type it, with what it means:
-1. Place names: the city name(s) in {language} for each of these airports, means = the 3-letter code: {places}
+1. Place names: the city name(s) in {language} for EVERY one of these airports (don't skip any),
+   means = the 3-letter code: {places}
 2. Trip words, means must be exactly one of: {meanings}; or "N days" for trip lengths (e.g. a week = "7 days").
 3. Common filler words in that script with no trip meaning (I want, please, flight, ticket, go, buy): means = ignore.
-Rules: no numbers or dates; skip anything that is also a common English word; skip plain English."""
+Rules: no numbers or dates; skip anything that is also a common English word; skip plain English.
+"cheapest" means the cheapest one, not the word for "price"."""
 study = {"running": False, "state": ""}  # shown on the dashboard
 
 
@@ -1094,13 +1354,19 @@ def promo_reply(chat_id, slots, s, buttons):
     e, cur = html.escape, s["currency"]
     origin = slots.get("origin") or homes.get(str(chat_id))
     if not origin:
-        slots["ask_home"] = True
+        slots["ask_home"], slots["mode"] = True, "promo"
         return "Which city do you fly from? I'll find the deals from there 😊 (e.g. KL, Penang, Singapore)", False
+    slots["origin"] = origin  # so "what about Bali" next is read as the destination
     dest = slots.get("dest")
+    question = stay_question(slots) if dest else None
+    if question:
+        slots["mode"] = "promo"
+        return question, False
+    stay = trip_days(slots)
     tomorrow = date.today() + timedelta(days=1)
     start, end = tomorrow.isoformat(), (tomorrow + timedelta(days=30)).isoformat()
     prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
-    fares = _io.submit(calendar, origin, dest, start, end, s, prefs) if dest else None
+    fares = _io.submit(calendar, origin, dest, start, end, s, prefs, stay) if dest else None
     web = _io.submit(web_promos, origin, dest, s)
     lines = [f"🎁 <b>Deals {e(origin)}" + (f" → {e(dest)}" if dest else "") + "</b>"]
     try:
@@ -1109,9 +1375,11 @@ def promo_reply(chat_id, slots, s, buttons):
         traceback.print_exc()
         days = []
     if days:
-        lines += ["", "🔥 <b>Cheapest fares, next 30 days</b> (one way)"]
-        lines += [f"   • {nice_date(o)[:-5]} · <b>{p:,} {e(cur)}</b>" for o, _, p in days[:4]]
-        buttons["reply_markup"] = calendar_buttons(origin, dest, days)
+        lines += ["", "🔥 <b>Cheapest fares, next 30 days</b> " + ("(one way · tap a date for the same-day return)"
+                  if stay == 0 else f"(return, {stay} days)" if stay else "(one way)")]
+        lines += [f"   • {nice_date(o)[:-5]}" + (f" → {nice_date(r)[:-5]}" if r else "") + f" · <b>{p:,} {e(cur)}</b>"
+                  for o, r, p in days[:4]]
+        buttons["reply_markup"] = calendar_buttons(origin, dest, days, stay)
     try:
         promos = web.result(timeout=90)
     except Exception:
@@ -1126,7 +1394,9 @@ def promo_reply(chat_id, slots, s, buttons):
         lines += ["", "Tap a date to see its flights."]
     if not dest:
         lines += ["", "Tell me where you want to go (e.g. \"promo to Bangkok\") and I'll add the cheapest fares."]
-    slots["done"] = True
+    elif stay is None:
+        lines += ["Want it both ways? Say \"return, 5 days\"."]
+    slots["done"], slots["mode"] = True, "promo"  # follow-ups like "both ways" or "what about Bali" redo the deals
     history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": f"{origin} → {dest or 'anywhere'} · deals",
                        "found": len(days) + len(promos), "cheapest": days[0][2] if days else None})
     del history[50:]
@@ -1145,14 +1415,14 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         return note + question, False
     if "flex_from" in slots:
         start, end = slots.pop("flex_from"), slots.pop("flex_to")
-        days = slots.get("days") or (day_diff(slots["out"], slots["ret"]) if slots.get("out") and slots.get("ret") else None)
-        days = None if slots.get("oneway") else days
+        slots["mode"], slots["flex_range"] = "flex", (start, end)  # so "both ways" or "for 5 days" redoes this
+        days = trip_days(slots)
         prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
         found_days = calendar(slots["origin"], slots["dest"], start, end, s, prefs, days)
         slots["done"] = True  # next date they type = their pick
         remember_home(chat_id, slots["origin"])
         if found_days and buttons is not None:
-            buttons["reply_markup"] = calendar_buttons(slots["origin"], slots["dest"], found_days)
+            buttons["reply_markup"] = calendar_buttons(slots["origin"], slots["dest"], found_days, days)
         history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "found": len(found_days),
                            "trip": f"{slots['origin']} → {slots['dest']} · cheapest days {start} – {end}",
                            "cheapest": found_days[0][2] if found_days else None})
@@ -1162,7 +1432,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
     query = f"{slots['origin']} {slots['dest']} {slots['out']} {slots.get('ret', '')}"
     prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
     near = None
-    if s.get("nearby_days"):  # the 3 days either side, searched while the main search runs
+    if s.get("nearby_days") and slots.get("ret") != slots["out"]:  # the 3 days either side (none for same-day)
         out = date.fromisoformat(slots["out"])
         a = max(out - timedelta(days=3), date.today() + timedelta(days=1))
         days = day_diff(slots["out"], slots["ret"]) if slots.get("ret") else None
@@ -1173,6 +1443,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
         raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
+    slots.pop("mode", None)
     remember_home(chat_id, slots["origin"])
     tip = ""
     if near:
@@ -1183,6 +1454,15 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         except Exception:  # the nearby check is a bonus: never lose the main results over it
             traceback.print_exc()
     return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
+
+
+def not_understood(slots):
+    """Gemini couldn't tell either: say what we can do next, not the whole help."""
+    if slots.get("done"):
+        return ("Sorry, I didn't get that 🙏 You can say e.g. \"both ways, 5 days\", \"what about Bali\", "
+                "\"direct only\" or a new date.")
+    question = next_question(slots) if slots else None
+    return f"Sorry, I didn't get that 🙏 {question}" if question else "Sorry, I didn't get that. " + HELP
 
 
 def handle(token, msg, s):
@@ -1200,6 +1480,7 @@ def handle(token, msg, s):
             kw.pop("parse_mode")
             t = fit(html.unescape(re.sub(r"<[^>]+>", "", t)))
             result = tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+        save_trip(chat_id)  # a restart must not forget "Japan" while they answer "5 days"
         # logged after Telegram took it, so the dashboard never shows a reply the customer didn't get
         log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", t)) if kw.get("parse_mode") else t)
         return result
@@ -1265,43 +1546,75 @@ def handle(token, msg, s):
             found.append(run_search(text, s))
             reply, as_html = tg_results(*found[-1], s), True
         else:
-            slots = trips.setdefault(chat_id, {})
+            slots = trip_of(chat_id)
             if slots.pop("ask_home", False):  # we asked "which city do you fly from?"
                 here = _places(apply_brain(text), apply_brain(text).lower())
                 trip_words = _DATE_RE.search(low) or any(cue == "dest" for _, _, cue in here)  # "perth 8 dec" is a trip
                 if len({code for _, code, _ in here}) == 1 and not PROMO_RE.search(low) and not trip_words:
                     remember_home(chat_id, here[0][1])
-                    trips[chat_id] = {}
-                    return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
-                                "e.g. \"Perth next Friday\", \"cheapest day to Bangkok in March\" or \"promo to Bali\"")
+                    if slots.get("mode") == "promo":  # they asked for deals: show them now
+                        trips[chat_id] = slots = {"origin": here[0][1], "mode": "promo"}
+                    else:
+                        trips[chat_id] = {}
+                        return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
+                                    "e.g. \"Perth next Friday\", \"cheapest day to Bangkok in March\" or \"promo to Bali\"")
                 if len(here) == 1 and PROMO_RE.search(low):  # "promo from KL"
                     slots["origin"] = here[0][1]
             got = understand(text, slots)
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
             missed_place = unexplained_foreign(text)
-            reply = None
+            unknown_word = None
+            if "dest" not in slots:  # "to hokkaido": a place the brain doesn't know (yet)
+                w = re.search(r"\b(?:to|ke|pergi)\s+([a-z]{4,})\b", low)
+                if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS:
+                    unknown_word = w[1]
+                    missed_place = True
+            reply, asked_ai = None, False
             if not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
+            elif not got and THANKS.fullmatch(low):
+                reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
+                         if slots.get("done") or not slots else "👍 " + (next_question(slots) or ""))
+            elif unknown_word and not s["gemini_key"]:
+                reply = (f"Sorry, I don't know \"{unknown_word}\" yet 🙏 Try the nearest big city, "
+                         "or its 3-letter airport code (e.g. CTS for Sapporo).")
             elif (not got and not PROMO_RE.search(low)) or (missed_place and s["gemini_key"]):
                 entry = {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
                          "next": "sent to Gemini" if s["gemini_key"] else "help shown"}
                 unknown.insert(0, entry)
                 del unknown[50:]
                 if s["gemini_key"]:
+                    asked_ai = True
                     learned = []
-                    got2, answer = ai_understand(text, slots, s, learned=learned)
+                    got2, answer = ai_understand(text, slots, s, learned=learned, context=recent_chat(chat_id))
                     got = got or got2
                     if learned:
                         entry["next"] = "Gemini understood · learned " + ", ".join(learned)
                     if not got:
-                        reply = answer or ("Sorry, I didn't get that. " + HELP)
-                elif not slots:
-                    reply = "Sorry, I didn't understand that. " + HELP
+                        reply = answer or not_understood(slots)
+                else:  # never search again just because they said something we don't follow
+                    reply = not_understood(slots)
+            mode = slots.get("mode")
+            if reply is None and got and mode and not _DATE_RE.search(low) and not PROMO_RE.search(low):
+                if mode == "flex" and "flex_from" not in slots:  # "both ways" after cheapest days: same days again
+                    slots["flex_from"], slots["flex_to"] = slots["flex_range"]
+                elif mode == "promo":
+                    reply, as_html = promo_reply(chat_id, slots, s, buttons)
             if reply is None and PROMO_RE.search(low) and not _DATE_RE.search(low):  # "promo to bali", "any deals?"
                 slots.pop("flex_from", None), slots.pop("flex_to", None)
                 reply, as_html = promo_reply(chat_id, slots, s, buttons)
             if reply is None:
                 reply, as_html = trip_search(chat_id, slots, s, found, buttons)
+                if not as_html and not asked_ai and s["gemini_key"] and reply == last_bot(chat_id):
+                    # the free brain got a word or two but nothing moved on: Gemini reads the chat and tries
+                    got2, answer = ai_understand(text, slots, s, context=recent_chat(chat_id))
+                    unknown.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
+                                       "next": "same question again: Gemini " + ("understood" if got2 else "couldn't tell")})
+                    del unknown[50:]
+                    if got2:
+                        reply, as_html = trip_search(chat_id, slots, s, found, buttons)
+                    elif answer:
+                        reply = answer
     except (ValueError, RuntimeError) as e:
         reply = str(e)
     except genai_errors.APIError as e:  # bad key, unknown model name, free limit, Google busy
@@ -1343,7 +1656,7 @@ def handle_button(token, cq, s):
     day = re.fullmatch(r"f([A-Z]{3})([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)?", cq.get("data", ""))
     if day:
         origin, dest, out, ret = day.groups()
-        old = trips.get(chat_id, {})
+        old = trip_of(chat_id)
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}  # keep "direct", "2 adults"...
         words = f"from {origin} to {dest} {out}" + (f" back {ret}" if ret else " one way")
         return handle(token, {"chat": {"id": chat_id}, "text": words, "from": cq.get("from")}, s)
@@ -1449,6 +1762,10 @@ button:hover{{background:#0a4fb8}}
 .price{{font-size:22px;font-weight:700;color:#0b2a5b;white-space:nowrap}} .meta{{font-size:14px;color:#334155}}
 .tag{{font-size:13px;font-weight:600;padding:4px 10px;border-radius:999px;white-space:nowrap;background:#fef3c7;color:#78350f}}
 .tag.d{{background:#dcfce7;color:#14532d}}
+.folder{{border:1px solid #d6dee9;border-radius:10px;margin:10px 0;padding:0 14px}}
+.folder summary{{cursor:pointer;padding:12px 0;font-weight:600}} .folder[open] summary{{border-bottom:1px solid #e2e8f0}}
+.count{{font-weight:400;color:#475569;font-size:14px;margin-left:6px}} .folder form:last-child{{margin:10px 0 14px}}
+button.small{{min-height:32px;padding:0 12px;background:#64748b;font-size:14px}}
 .scroll{{overflow-x:auto}} table{{width:100%;border-collapse:collapse;font-size:15px}}
 th{{text-align:left;font-size:13px;color:#475569}} th,td{{padding:8px 6px;border-bottom:1px solid #e8edf4}} .n{{text-align:right}}
 a{{color:#0b5cd5}}
@@ -1494,9 +1811,9 @@ dates and times, in any language. Next time it understands them free, without Ge
 <form method="post" action="/study" class="row" style="margin-bottom:12px">
 <div class="f"><label for="sl">Let Gemini teach the brain a language</label><select id="sl" name="language">{study_options}</select>
 <small>Gemini writes the city names and trip words people type in that language, before any customer does.
-One Gemini request per language (10 for all).</small></div>
+One Gemini request per language (3 for all).</small></div>
 <button>Study with Gemini</button></form>{study_state}
-<div class="scroll"><table><tr><th>Word</th><th>Means</th><th>Learned from</th><th>When</th><th></th></tr>{brain_rows}</table></div></section>
+<p><small>{brain_summary}</small></p>{brain_rows}</section>
 <section><h2>Messages the bot didn't understand</h2>
 <p><small>What people typed that the free brain couldn't read. Use it to see which words or cities to teach it.</small></p>
 <div class="scroll"><table><tr><th>Time</th><th>Message</th><th>What happened</th></tr>{unknown_rows}</table></div></section>
@@ -1560,12 +1877,21 @@ class Dashboard(BaseHTTPRequestHandler):
                 f'<option value="{esc(l)}">{esc(l)}</option>' for l in STUDY_LANGUAGES),
             study_state=(f'<div class="ok">{esc(study["state"])}'
                          + (' <a href="/#brain">refresh</a>' if study["running"] else "") + "</div>") if study["state"] else "",
+            brain_summary=(f"{len(BRAIN['places'])} places in <code>brain/places.json</code> · "
+                           f"{len(BRAIN['words'])} trip words in <code>brain/words.json</code> · "
+                           "click a folder to open it"),
             brain_rows="".join(
-                f"<tr><td>{esc(w)}</td><td>{esc(i.get('code') or i.get('means'))}</td><td>{esc(i.get('from', ''))}</td><td>{esc(i.get('time', ''))}</td>"
-                f'<td><form method="post" action="/forget"><input type="hidden" name="word" value="{esc(w)}">'
-                f'<button style="min-height:32px;padding:0 12px;background:#64748b">Forget</button></form></td></tr>'
-                for w, i in sorted([*BRAIN["places"].items(), *BRAIN["words"].items()], key=lambda x: x[1].get("time", ""), reverse=True))
-            or '<tr><td colspan="5"><small>Nothing learned yet.</small></td></tr>',
+                f'<details class="folder"><summary>{esc(name)} <span class="count">{len(items)} words</span></summary>'
+                f'<div class="scroll"><table><tr><th>Word</th><th>Means</th><th>When</th><th></th></tr>'
+                + "".join(
+                    f"<tr><td>{esc(w)}</td><td>{esc(i.get('code') or i.get('means'))}</td><td>{esc(i.get('time', ''))}</td>"
+                    f'<td><form method="post" action="/forget"><input type="hidden" name="word" value="{esc(w)}">'
+                    f'<button class="small">Forget</button></form></td></tr>'
+                    for w, i in sorted(items, key=lambda x: (bool(x[1].get("means")), x[1].get("code") or x[1].get("means"), x[0])))
+                + f'</table></div><form method="post" action="/forget_folder" onsubmit="return confirm(\'Forget all {len(items)} words in this folder?\')">'
+                f'<input type="hidden" name="source" value="{esc(source)}"><button class="small">Forget this whole folder</button></form></details>'
+                for name, (source, items) in brain_folders().items())
+            or "<p><small>Nothing learned yet. Try Study with Gemini above.</small></p>",
             user_rows="".join(
                 f"<tr><td>{esc(p.get('name') or '-')}</td><td>{esc('@' + p['username'] if p.get('username') else '-')}</td>"
                 f"<td>{esc(p['id'])}</td><td>{esc(homes.get(str(p['id']), '-'))}</td><td>{esc(p.get('language') or '-')}</td>"
@@ -1642,6 +1968,11 @@ class Dashboard(BaseHTTPRequestHandler):
             elif languages and not study["running"]:
                 study["running"], study["state"] = True, f"Starting {', '.join(languages)}..."
                 threading.Thread(target=run_study, args=(languages, s), daemon=True).start()
+            self.send_response(303)
+            self.send_header("Location", "/#brain")
+            self.end_headers()
+        elif self.path == "/forget_folder":
+            forget_folder(form.get("source", ""))
             self.send_response(303)
             self.send_header("Location", "/#brain")
             self.end_headers()
