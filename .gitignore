@@ -6,3 +6,5 @@ brain/
 
 __pycache__/
 *.pyc
+*.tmp
+*.broken-*

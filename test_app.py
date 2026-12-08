@@ -27,7 +27,7 @@ fake = {"best_flights": [{"price": 890, "total_duration": 340, "flights": [leg("
                            "flights": [leg("Scoot", "TR 1", "KUL", "2099-01-15 22:00", "SIN", "2099-01-15 23:00"),
                                        leg("Scoot", "TR 2", "SIN", "2099-01-16 01:00", "PER", "2099-01-16 06:00")]}],
         "search_metadata": {"google_flights_url": "https://example.test"}}
-s = dict(app.DEFAULTS, serpapi_key="x")
+s = dict(app.DEFAULTS, serpapi_key="x", nearby_days=False)  # nearby check has its own test
 with mock.patch.object(app, "http_json", return_value=fake):
     out = app.search_text("/fly KUL PER 2099-01-15", s)
 print(out)
@@ -371,6 +371,205 @@ assert chat[1]["who"] == "bot" and "489 MYR" in chat[1]["text"] and "<b>" not in
 app.log_chat(601, "user", "<img src=x>")
 assert "&lt;img" in app.user_page("601") and "<img src=x>" not in app.user_page("601") and "@ali_k" in app.user_page("601")
 
+# cheapest days: the free brain notices the question, one calendar call compares every day, buttons search a day
+assert u("cheapest day to fly kl to perth in january") == {"origin": "KUL", "dest": "PER", "flex_from": "2027-01-01", "flex_to": "2027-01-31"}
+assert u("bila paling murah ke perth")["flex_from"] == "2026-12-08" and u("bila paling murah ke perth")["flex_to"] == "2027-01-07"
+assert u("perth 20 dec", "any date around then is fine")["flex_from"] == "2026-12-13"
+assert u("cheapest dates in dec")["flex_from"] == "2026-12-08", "this month starts tomorrow"
+assert "flex_from" not in u("cheapest flight kl to perth 8 dec"), "a date given: just search that date"
+assert app.next_question(u("cheapest day to fly to perth")).startswith("Flying to PER. Where are you flying from")
+assert app.next_question(u("cheapest day kl to perth")) is None, "no date or return needed"
+cal = {"prices": [{"outbound_date": "2099-01-05", "price": 1582}, {"outbound_date": "2099-01-06", "price": 1938},
+                  {"outbound_date": "2099-01-07", "price": 1489}, {"outbound_date": "2099-01-17", "price": 1285, "low_price": True},
+                  {"outbound_date": "2099-01-18", "price": 1711}, {"outbound_date": "2099-01-19"}]}
+sent = []
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=cal) as hj:
+    app.handle("t", {"chat": {"id": 701}, "text": "cheapest day kl to perth in january, direct, morning"}, s)
+    url = hj.call_args[0][0]
+assert "engine=google_flights_calendar" in url and "type=2" in url and "stops=1" in url and "outbound_times=5%2C11" in url
+msg = sent[-1][1]
+assert msg["parse_mode"] == "HTML" and "Cheapest days KUL → PER" in msg["text"] and "direct only" in msg["text"]
+assert msg["text"].index("1,285") < msg["text"].index("1,489") and "⭐ cheapest" in msg["text"], msg["text"]
+assert msg["reply_markup"]["inline_keyboard"][0][0] == {"text": "Sat 17 Jan · 1,285", "callback_data": "fKULPER2099-01-17"}
+assert "flex_from" not in app.trips[701] and app.trips[701]["done"]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake) as hj:
+    app.handle_button("t", {"id": "q", "data": "fKULPER2099-01-17", "message": {"chat": {"id": 701}}}, s)
+    assert "outbound_date=2099-01-17" in hj.call_args[0][0] and "type=2" in hj.call_args[0][0]
+assert "890 MYR" in sent[-1][1]["text"] and "Direct" in sent[-1][1]["text"], "tap = search that day, still direct only"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value={"prices": [
+        {"outbound_date": "2099-01-05", "return_date": "2099-01-10", "price": 2000}]}) as hj:
+    app.handle("t", {"chat": {"id": 702}, "text": "kl to perth for 5 days, cheapest dates?"}, s)
+    assert "round_trip_days=5" in hj.call_args[0][0] and "type=1" in hj.call_args[0][0]
+assert "Mon 5 Jan → Sat 10 Jan" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fKULPER2099-01-052099-01-10"
+# Gemini can ask for cheapest days too ("school holidays"), and teach the word
+ai = app.TripAI(destination="PER", cheapest_dates=True, range_start="2099-03-01", range_end="2099-03-20",
+                learned_words=[app.WordMeaning(text="最便宜", means="cheapest")])
+slots = {}
+with mock.patch.object(app.genai, "Client", return_value=fake_gemini(ai)):
+    app.ai_understand("学校假期最便宜去珀斯", slots, s_ai)
+assert slots["flex_from"] == "2099-03-01" and slots["flex_to"] == "2099-03-20" and "最便宜" in app.BRAIN["words"]
+assert "flex_from" in u("最便宜 kl to perth"), "the learned word works free next time"
+
+# welcome: asks where they fly from once, and remembers it
+sent = []
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle("t", {"chat": {"id": 801}, "text": "/start", "from": {"first_name": "Siti"}}, s)
+    assert "Hi Siti!" in sent[-1][1]["text"] and "which city do you usually fly from" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 801}, "text": "penang"}, s)
+    assert app.homes["801"] == "PEN" and "Great, PEN it is!" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 801}, "text": "/start", "from": {"first_name": "Siti"}}, s)
+    assert "Welcome back Siti" in sent[-1][1]["text"] and "PEN" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 802}, "text": "/start"}, s)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 802}, "text": "perth 15 jan 2099 one way"}, s)  # answered with a trip, not a city
+assert "802" not in app.homes or app.homes["802"] != "PER"
+assert app.trips[802]["dest"] == "PER"
+
+# cheaper days nearby / day full: searched side by side with the main search
+def by_engine(cal_answer, flights=fake):
+    return lambda url, *a, **k: cal_answer if "google_flights_calendar" in url else flights
+near = {"prices": [{"outbound_date": "2099-01-14", "price": 300}, {"outbound_date": "2099-01-15", "price": 489},
+                   {"outbound_date": "2099-01-16", "price": 700}]}
+s_near = dict(s, nearby_days=True)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine(near)):
+    app.handle("t", {"chat": {"id": 803}, "text": "kl to perth 15 jan 2099 one way"}, s_near)
+msg = sent[-1][1]
+assert "🔥 From <b>489 MYR</b>" in msg["text"] and "🥇 <b>1. 489 MYR" in msg["text"]
+assert "selling out. Save up to 189 MYR" in msg["text"] and "Wed 14 Jan · 300 MYR" in msg["text"], msg["text"]
+assert msg["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "fKULPER2099-01-14", "option buttons + day buttons"
+empty = {"best_flights": [], "other_flights": [], "search_metadata": {"google_flights_url": ""}}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine(near, empty)):
+    app.handle("t", {"chat": {"id": 804}, "text": "kl to perth 15 jan 2099 one way"}, s_near)
+assert "it may be full" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"], sent[-1][1]
+tip, pick = app.nearby_tip("2099-01-15", [{"price": 489}], [("2099-01-16", None, 500), ("2099-01-17", None, 520), ("2099-01-14", None, 510)], "MYR")
+assert tip.startswith("✅ Good pick") and pick == []
+tip, pick = app.nearby_tip("2099-01-15", [{"price": 900}], [("2099-01-16", None, 950), ("2099-01-14", None, 600)], "MYR")
+assert tip.startswith("⚠️ This day costs a lot more") and "Save up to 300 MYR" in tip and pick == [("2099-01-14", None, 600)], tip
+
+# promos: cheapest real fares + web sales (Gemini keeps the real ones, links come from the search, never from Gemini)
+web = {"organic_results": [{"title": "Batik Air sale", "link": "https://batikair.example/promo", "snippet": "KUL-PER from RM299", "date": "2 days ago"},
+                           {"title": "Best airlines guide", "link": "https://guide.example", "snippet": "ranked"},
+                           {"title": "bad", "link": "javascript:alert(1)", "snippet": "x"}]}
+def by_engine3(url, *a, **k):
+    return near if "google_flights_calendar" in url else web
+picked = app.Promos(items=[app.Promo(index=0, line="Batik Air: KL → Perth from RM299 <b>"), app.Promo(index=7, line="made up")])
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine3), \
+     mock.patch.object(app.genai, "Client", return_value=fake_gemini(picked)):
+    app.handle("t", {"chat": {"id": 805}, "text": "any promo kl to perth?"}, s_ai)
+msg = sent[-1][1]
+assert "🎁 <b>Deals KUL → PER</b>" in msg["text"] and "Wed 14 Jan · <b>300 MYR</b>" in msg["text"], msg["text"]
+assert 'Batik Air: KL → Perth from RM299 &lt;b&gt; <a href="https://batikair.example/promo">open</a>' in msg["text"]
+assert "made up" not in msg["text"] and "javascript" not in msg["text"] and msg["reply_markup"]["inline_keyboard"]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine3):
+    app.handle("t", {"chat": {"id": 806}, "text": "tawaran"}, s)  # no Gemini, no home yet: asks where from
+    assert "Which city do you fly from" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 806}, "text": "promo from kl"}, s)
+    assert "Deals KUL" in sent[-1][1]["text"] and "Batik Air sale" in sent[-1][1]["text"], sent[-1][1]["text"]
+
+# many users at once: each chat keeps its order, chats run side by side
+order, gate = [], app.threading.Event()
+app.dispatch("A", lambda: (gate.wait(5), order.append("A1")))
+app.dispatch("A", lambda: order.append("A2"))
+app.dispatch("B", lambda: order.append("B1"))
+for _ in range(100):
+    if "B1" in order:
+        break
+    app.time.sleep(0.02)
+assert order == ["B1"], "chat B didn't wait for slow chat A"
+gate.set()
+for _ in range(100):
+    if len(order) == 3:
+        break
+    app.time.sleep(0.02)
+assert order == ["B1", "A1", "A2"], order
+
+# Gemini teaches the brain a whole language up front, with the same safety rules
+lesson = app.Lesson(words=[app.WordMeaning(text="曼谷", means="BKK"), app.WordMeaning(text="吉隆坡", means="KUL"),
+                           app.WordMeaning(text="後天", means="lusa"), app.WordMeaning(text="perth", means="PER"),
+                           app.WordMeaning(text="机票", means="ignore"), app.WordMeaning(text="ticket", means="ignore"),
+                           app.WordMeaning(text="飞机", means="airplane"), app.WordMeaning(text="xx", means="ZZZ")])
+with mock.patch.object(app.genai, "Client", return_value=fake_gemini(lesson)):
+    assert app.study_language("Chinese", s_ai) == 3, "曼谷 is already known, perth/ticket/飞机/xx refused"
+assert app.BRAIN["places"]["吉隆坡"]["from"] == "Gemini study: Chinese" and app.BRAIN["words"]["後天"]["means"] == "lusa"
+assert app.understand("吉隆坡 to 珀斯 後天", sl := {}, T) and sl["origin"] == "KUL" and sl["out"] == "2026-12-09"
+with mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.Lesson(words=[app.WordMeaning(text="กรุงเทพ", means="BKK")]))):
+    app.run_study(["Thai", "Korean"], s_ai)
+assert "กรุงเทพ" in app.BRAIN["places"] and app.study["state"].startswith("Done: learned 1 new words") and not app.study["running"]
+with mock.patch.object(app.genai, "Client", return_value=limited):
+    app.run_study(["Thai"], s_ai)
+assert "Stopped after 0 words" in app.study["state"], app.study
+
+# limits found by the test agent (tests/limits/): Telegram errors, long text, odd messages, broken files
+import urllib.error, io
+def http_err(code, body=b"{}"):
+    return urllib.error.HTTPError("https://api.telegram.org", code, "err", {}, io.BytesIO(body))
+calls_tg = []
+def flaky(url, data=None, timeout=60):  # Telegram says "too many requests, wait 0 s" once, then accepts
+    calls_tg.append(url)
+    if len(calls_tg) == 1:
+        raise http_err(429, b'{"parameters": {"retry_after": 0}}')
+    return {"result": {"message_id": 1}}
+with mock.patch.object(app, "http_json", side_effect=flaky):
+    assert app.tg("t", "sendMessage", chat_id=1, text="hi") == {"message_id": 1} and len(calls_tg) == 2
+assert app.fit("😀" * 3000) == "😀" * 2000, "Telegram counts an emoji as 2"
+sent = []
+def refuse_html(token, method, **kw):
+    if method == "sendMessage" and kw.get("parse_mode"):
+        raise http_err(400)
+    sent.append((method, kw))
+    return {}
+with mock.patch.object(app, "tg", side_effect=refuse_html), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 901}, "text": "kl to perth 15 jan 2099 one way"}, s)
+assert "parse_mode" not in sent[-1][1] and "489 MYR" in sent[-1][1]["text"] and "<b>" not in sent[-1][1]["text"], "plain text fallback"
+assert app.load_chat(901)[-1]["text"] == sent[-1][1]["text"], "logged what the customer really got"
+def no_typing(token, method, **kw):
+    if method == "sendChatAction":
+        raise http_err(429)
+    sent.append((method, kw))
+    return {}
+with mock.patch.object(app, "tg", side_effect=no_typing), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 902}, "text": "kl to perth 15 jan 2099 one way"}, s)
+assert "489 MYR" in sent[-1][1]["text"], "a failed 'typing...' never drops the message"
+sent = []
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or {}
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.trips[903] = {"dest": "PER"}
+    app.handle("t", {"chat": {"id": 903}, "sticker": {"file_id": "x"}}, s)
+    assert "I can read text and voice" in sent[-1][1]["text"] and app.trips[903] == {"dest": "PER"}, "a sticker isn't /start"
+    app.handle("t", {"chat": {"id": 903}, "photo": [{}], "caption": "from kl"}, s)
+    assert app.trips[903]["origin"] == "KUL", "photo captions are read"
+    app.handle("t", {"chat": {"id": 904}, "text": "/start", "from": {"first_name": "A&B"}}, s)
+    assert "Hi A&B!" in sent[-1][1]["text"], "plain text: no &amp;"
+assert app.understand("kl to perth 31 dec 9999 for 5 days", sl := {}, T) and "ret" not in sl
+broken = Path(tempfile.mkdtemp()) / "homes.json"
+broken.write_text('{"1": "KU', "utf-8")
+assert app.read_json(broken, {}) == {}, "a half-written file doesn't stop the bot starting"
+app.write_json(broken, {"1": "KUL"})
+assert json.loads(broken.read_text("utf-8")) == {"1": "KUL"} and not broken.with_name("homes.json.tmp").exists()
+handled = []
+def one_poll(token, method, **kw):
+    if method == "getMe":
+        return {"username": "b"}
+    if method == "getUpdates":
+        if kw["offset"]:
+            raise KeyboardInterrupt  # stop the loop after one batch
+        return [{"update_id": 1, "message": {"text": "no chat"}}, {"update_id": 2, "message": {"chat": {"id": 905}, "text": "hi"}}]
+with mock.patch.object(app, "tg", side_effect=one_poll), mock.patch.object(app, "load_settings", return_value=dict(s, bot_token="t")),      mock.patch.object(app, "handle", side_effect=lambda token, m, s: handled.append(m["chat"]["id"])):
+    try:
+        app.bot_loop()
+    except KeyboardInterrupt:
+        pass
+    for _ in range(100):
+        if handled:
+            break
+        app.time.sleep(0.02)
+assert handled == [905], "an update without a chat is skipped, not the rest of the batch"
+t0 = app.time.time()
+app.understand("to qwertyuiop " * 300, {}, T)
+assert app.time.time() - t0 < 1, "a long message of unknown words stays fast"
+
 # dashboard lists not-understood messages, escaped
 app.unknown.insert(0, {"time": "now", "text": "<script>x</script>", "next": "help shown"})
 d = app.Dashboard.__new__(app.Dashboard)
@@ -378,7 +577,7 @@ d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(
 with mock.patch.object(app, "load_settings", return_value=s):
     d.page()
 page_html = d.wfile.write.call_args[0][0].decode()
-assert "Brain: learned words" in page_html and "珀斯" in page_html
+assert "Brain: learned words" in page_html and "Study with Gemini" in page_html and "Stopped after 0 words" in page_html and "珀斯" in page_html
 assert "Open chat" in page_html and "ali_k" in page_html
 assert "Messages the bot didn't understand" in page_html and "&lt;script&gt;x" in page_html and "<script>x" not in page_html
 

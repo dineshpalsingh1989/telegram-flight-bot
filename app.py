@@ -6,7 +6,8 @@ Telegram:  chat normally ("cheapest flight KL to Perth next Friday") - a Gemini 
            /reset                                forget the conversation
 Data: SerpApi Google Flights (https://serpapi.com/google-flights-api). AI: Gemini API (pip install google-genai).
 """
-import difflib, html, itertools, json, re, threading, time, traceback, urllib.parse, urllib.request
+import difflib, html, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,17 +19,23 @@ from pydantic import BaseModel, Field
 
 PORT = 8000
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
-DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "gemini-3.5-flash-lite"}
+DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "gemini-3.5-flash-lite",
+            "nearby_days": True}  # nearby_days: also compare the days around each search (+1 SerpApi search)
 GEMINI_MODELS = [  # (model id, label) from ai.google.dev/gemini-api/docs/models, checked Dec 2026
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
     ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
     ("gemini-flash-latest", "Flash latest - always Google's newest Flash"),
 ]
-HELP = ("Just tell me your trip in your own words, e.g. \"KL to Perth 8 Dec for 5 days, direct, 2 adults\".\n"
-        "You can also send a voice message. /home KUL sets your usual airport.\n"
-        "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)\n/reset starts over.")
+HELP = ("Here's what you can ask me 👇\n\n"
+        "✈️ \"KL to Perth 8 Dec for 5 days, direct, 2 adults\"\n"
+        "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
+        "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
+        "🎤 or just send a voice message\n\n"
+        "/home KUL sets the city you fly from · /reset starts over\n"
+        "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)")
 
 status = {"bot": "not started"}
+_io = ThreadPoolExecutor(16)  # for running searches side by side (never waits on itself, so it can't jam)
 history = []  # shortcut: in-memory, lost on restart; move to a file/db if you need it kept
 
 
@@ -39,8 +46,23 @@ def load_settings():
     return s
 
 
+def write_json(path, data, indent=None):
+    """Write all or nothing: a crash mid-write can't leave a broken file that stops the bot starting."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=indent), "utf-8")
+    os.replace(tmp, path)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text("utf-8")) if path.exists() else default
+    except (OSError, ValueError):
+        traceback.print_exc()
+        return default
+
+
 def save_settings(s):
-    SETTINGS_FILE.write_text(json.dumps(s, indent=2), "utf-8")
+    write_json(SETTINGS_FILE, s, indent=2)
 
 
 def http_json(url, data=None, timeout=60):
@@ -93,6 +115,84 @@ def search(origin, dest, out, ret, s, prefs=None):
     options.sort(key=lambda o: o.get("price") or float("inf"))
     link = data.get("search_metadata", {}).get("google_flights_url", "")
     return options, link
+
+
+def calendar(origin, dest, start, end, s, prefs=None, days=None):
+    """Cheapest price for every departure day from start to end (one SerpApi call).
+    days = trip length for return trips, None for one way. Returns [(out, ret|None, price)], cheapest first."""
+    if not s["serpapi_key"]:
+        raise RuntimeError("SerpApi key not set in the dashboard.")
+    prefs = prefs or {}
+    params = {"engine": "google_flights_calendar", "departure_id": origin, "arrival_id": dest,
+              "date_range_start": start, "date_range_end": end, "currency": s["currency"], "hl": "en",
+              "type": 1 if days else 2, "api_key": s["serpapi_key"]}
+    if days:
+        params["round_trip_days"] = days
+    for key in ("adults", "children"):
+        if prefs.get(key):
+            params[key] = prefs[key]
+    if prefs.get("direct"):
+        params["stops"] = 1  # nonstop only
+    if prefs.get("time"):
+        lo, hi = TIMES[prefs["time"]]
+        params["outbound_times"] = f"{lo},{hi - 1}"
+    data = http_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(params))
+    if "error" in data:
+        if "returned any results" in data["error"]:
+            return []
+        raise RuntimeError(data["error"])
+    days_found = [(p["outbound_date"], p.get("return_date"), p["price"]) for p in data.get("prices", [])
+                  if p.get("price") and p.get("outbound_date")]
+    return sorted(days_found, key=lambda x: (x[2], x[0]))
+
+
+def calendar_text(origin, dest, start, end, found, days, prefs, currency):
+    """Telegram (HTML): the 5 cheapest days, and what most days cost."""
+    e = html.escape
+    kind = f"return, {days} days" if days else "one way"
+    wanted = prefs_txt(prefs, currency)
+    head = (f"📅 <b>Cheapest days {origin} → {dest}</b>\n{nice_date(start)[:-5]} – {nice_date(end)} · {kind}"
+            + (f" · {e(wanted)}" if wanted else ""))
+    if not found:
+        return head + "\n\nNo prices found for these days. Try another month or a nearby airport."
+    lines = [head, ""]
+    for i, (out, ret, price) in enumerate(found[:5], 1):
+        when = nice_date(out)[:-5] + (f" → {nice_date(ret)[:-5]}" if ret else "")
+        lines.append(f"<b>{i}. {when}</b> · {price:,} {e(currency)}" + ("  ⭐ cheapest" if i == 1 else ""))
+    prices = sorted(p for _, _, p in found)
+    mid = prices[len(prices) // 4: len(prices) * 3 // 4 + 1] or prices
+    lines += ["", f"Most days cost {mid[0]:,}–{mid[-1]:,} {e(currency)}"
+              + (f". The cheapest day saves you up to {mid[-1] - prices[0]:,}." if mid[-1] > prices[0] else "."),
+              "Tap a date to see its flights. Prices can change."]
+    if not days:
+        lines.append("One-way prices. Say e.g. \"for 5 days\" to see return trips.")
+    return "\n".join(lines)
+
+
+def calendar_buttons(origin, dest, found):
+    keys = [{"text": f"{nice_date(out)[:-5]} · {price:,}", "callback_data": f"f{origin}{dest}{out}{ret or ''}"}
+            for out, ret, price in found[:5]]
+    return {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+
+def nearby_tip(out, options, nearby, currency):
+    """Compare the searched day with the days around it. Returns (text, days to offer as buttons)."""
+    others = [x for x in nearby if x[0] != out]
+    if not others:
+        return "", []
+    best = options[0].get("price") if options else None
+    cheaper = [x for x in others if best and x[2] < best]
+    if not options:
+        head = "😕 No flights left on this day, it may be full. Days nearby that still have seats:"
+    elif cheaper:
+        save = best - cheaper[0][2]
+        head = (f"⚠️ This day costs a lot more than the days around it, seats may be selling out. Save up to {save:,} {currency}:"
+                if save > best * 0.25 else f"💡 Cheaper days nearby, save up to {save:,} {currency}:")
+    else:
+        return "✅ Good pick: none of the days around it is cheaper.", []
+    pick = (cheaper or others)[:3]
+    rows = [f"   • {nice_date(o)[:-5]}" + (f" → {nice_date(r)[:-5]}" if r else "") + f" · {p:,} {currency}" for o, r, p in pick]
+    return "\n".join([head, *rows]), pick
 
 
 def matches(o, prefs):
@@ -221,12 +321,14 @@ def tg_results(trip, options, link, ret, s):
     if not options:
         return f"<b>{e(trip)}</b>\nNo flights found. Try other dates or a nearby airport."
     cur = s["currency"]
-    lines = [f"✈ <b>{e(trip)}</b>",
-             f"{plural(len(options), 'option')}, cheapest first" + (" · prices are for the round trip" if ret else ""), ""]
+    lines = [f"✈️ <b>{e(trip)}</b>",
+             f"🔥 From <b>{e(option_parts(options[0], cur)['price'])}</b> · {plural(len(options), 'option')}, cheapest first"
+             + (" · prices are for the round trip" if ret else ""), ""]
     for i, o in enumerate(shown_options(options, s), 1):
         p = option_parts(o, cur)
         stops = "Direct" if p["stops"] == "direct" else p["stops"]
-        lines += [f"<b>{i}. {e(p['price'])}</b> · {e(p['airlines'])}",
+        medal = {1: "🥇 ", 2: "🥈 ", 3: "🥉 "}.get(i, "")
+        lines += [f"{medal}<b>{i}. {e(p['price'])}</b> · {e(p['airlines'])}",
                   f"     {p['times']} · {p['dur']}",
                   f"     {e(stops)}", ""]
     timed = [o for o in options if o.get("total_duration")]
@@ -404,7 +506,7 @@ def _places(text, low):
         cued = re.search(r"\b(to|from|ke|dari)\s+$", low[max(0, m.start() - 6):m.start()])
         if code in CODES and (cued or code not in _CAPS_WORDS) and (not shouting or code in _OUR_CODES):
             found.setdefault(m.start(), (code, m.end()))
-    for m in re.finditer(r"\b(?:to|from|ke|dari|pergi)\s+([a-z]+)(?=(\s+[a-z]+)?)", low):  # typo fixer
+    for m in itertools.islice(re.finditer(r"\b(?:to|from|ke|dari|pergi)\s+([a-z]+)(?=(\s+[a-z]+)?)", low), 3):  # typo fixer, 3 tries max
         if m.start(1) in found or m.group(1) in _NOT_PLACES or len(m.group(1)) < 4:
             continue
         two = m.group(1) + (m.group(2) or "")  # "kuala lumpor" needs both words
@@ -497,14 +599,45 @@ def understand(text, slots, today=None):
             slots["days"] = n * 7 if m[2] and m[2].startswith(("week", "minggu")) else n
         got = True
     if slots.get("days") and slots.get("out") and not slots.get("ret") and not slots.get("oneway"):
-        slots["ret"] = (date.fromisoformat(slots["out"]) + timedelta(days=slots["days"])).isoformat()
+        try:
+            slots["ret"] = (date.fromisoformat(slots["out"]) + timedelta(days=slots["days"])).isoformat()
+        except OverflowError:
+            slots.pop("days")
     if re.search(r"\b(one ?way|sehala|satu hala|no return)\b", low):
         slots["oneway"], got = True, True
         slots.pop("ret", None)
+    if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and "out" not in slots):
+        month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
+        flex_range(slots, today, month=_month(month[1]) if month else None)
+        got = True
     return _prefs(low, slots) or got
 
 
+# "cheapest day/date to fly", "when is it cheapest", "bila paling murah", "any date": search a whole month
+_CHEAP_DAY_RE = re.compile(r"\b(cheapest|cheaper|murah|termurah)\s+(date|dates|day|days|time|week|tarikh|hari)\b"
+                           r"|\bwhen\b.*\bcheap|\bbila\b.*\bmurah|\b(flexible|fleksibel|any ?date|any ?day)\b")
+_CHEAP_RE = re.compile(r"\b(cheapest|termurah|paling murah)\b")  # with no date given: show the cheap days
+
+
+def flex_range(slots, today, month=None, start=None, end=None):
+    """Which days to compare: a month, the dates given, about a week around their date, or the next 30 days."""
+    tomorrow = today + timedelta(days=1)
+    if month:
+        year = today.year + (month < today.month)
+        start = max(date(year, month, 1), tomorrow)
+        end = (date(year + month // 12, month % 12 + 1, 1) - timedelta(days=1))
+    elif not start and slots.get("out"):
+        out = date.fromisoformat(slots["out"])
+        start, end = out - timedelta(days=7), out + timedelta(days=7)
+    start = max(start or tomorrow, tomorrow)
+    end = min(max(end or start + timedelta(days=30), start), start + timedelta(days=60))  # one call, max 2 months
+    slots["flex_from"], slots["flex_to"] = start.isoformat(), end.isoformat()
+
+
 def next_question(slots):
+    if "flex_from" in slots:  # cheapest days: only the places are needed
+        return ("Which city do you want the cheapest days for?" if "dest" not in slots else
+                None if "origin" in slots else f"Flying to {slots['dest']}. Where are you flying from? (e.g. KL)")
     if "dest" not in slots:
         return "Where do you want to fly to?"
     if "origin" not in slots:
@@ -518,7 +651,7 @@ def next_question(slots):
 
 PREF_KEYS = ("adults", "children", "direct", "max_price", "time")
 HOMES_FILE = Path(__file__).with_name("homes.json")  # chat id -> usual departure airport
-homes = json.loads(HOMES_FILE.read_text("utf-8")) if HOMES_FILE.exists() else {}
+homes = read_json(HOMES_FILE, {})
 trips = {}  # chat_id -> trip slots being filled in
 last = {}  # chat_id -> {search id: (options, link, ret)}, the last 5 searches, for the detail buttons
 search_ids = itertools.count(1)
@@ -532,7 +665,7 @@ _brain_lock = threading.Lock()
 
 # what a learned word can mean: the free brain already understands these, so a new word is swapped for one
 MEANINGS = ("one way", "direct", "back", "to", "from", "today", "tomorrow", "lusa", "morning", "afternoon",
-            "evening", "weekend", "ignore")  # ignore: filler like "我想" (I want), so it stops calling Gemini
+            "evening", "weekend", "cheapest", "ignore")  # ignore: filler like "我想" (I want), so it stops calling Gemini
 _KINDS = ("places", "words")  # brain/places.json: word -> airport; brain/words.json: word -> meaning
 
 
@@ -540,10 +673,9 @@ def _load_brain():
     brain = {}
     for kind in _KINDS:
         f = BRAIN_DIR / f"{kind}.json"
-        try:
-            brain[kind] = json.loads(f.read_text("utf-8")) if f.exists() else {}
-        except (OSError, ValueError):
-            traceback.print_exc()
+        brain[kind] = read_json(f, None) if f.exists() else {}
+        if brain[kind] is None:  # unreadable: keep a copy so learn() can't overwrite what was learned
+            f.replace(f.with_name(f.name + f".broken-{int(time.time())}"))
             brain[kind] = {}
     return brain
 
@@ -553,7 +685,7 @@ BRAIN = _load_brain()
 
 def _save_brain(kind):
     BRAIN_DIR.mkdir(exist_ok=True)
-    (BRAIN_DIR / f"{kind}.json").write_text(json.dumps(BRAIN[kind], ensure_ascii=False, indent=1), "utf-8")
+    write_json(BRAIN_DIR / f"{kind}.json", BRAIN[kind], indent=1)
 
 
 def _word_re(word):
@@ -562,8 +694,9 @@ def _word_re(word):
 
 def apply_brain(text):
     """Swap learned words for words the free brain knows: "单程" -> "one way", "回来" -> "back"."""
-    for word in sorted(BRAIN["words"], key=len, reverse=True):
-        text = re.sub(_word_re(word), f" {BRAIN['words'][word]['means']} ", text, flags=re.I)
+    words = dict(BRAIN["words"])  # snapshot: the dashboard may forget a word meanwhile
+    for word in sorted(words, key=len, reverse=True):
+        text = re.sub(_word_re(word), f" {words[word]['means']} ", text, flags=re.I)
     return text
 
 
@@ -605,9 +738,13 @@ def forget(word):
                 _save_brain(kind)
 
 
+_homes_lock = threading.Lock()
+
+
 def remember_home(chat_id, code):
-    homes[str(chat_id)] = code
-    HOMES_FILE.write_text(json.dumps(homes), "utf-8")
+    with _homes_lock:  # several chats can save at the same time
+        homes[str(chat_id)] = code
+        write_json(HOMES_FILE, homes)
 
 
 USERS_DIR = Path(__file__).with_name("users")  # one folder per chat: profile.json + chat.jsonl (private data)
@@ -671,6 +808,9 @@ class TripAI(BaseModel):
     direct_only: Optional[bool] = None
     max_price: Optional[int] = Field(None, description="budget per booking, in the bot's currency")
     time_of_day: Optional[str] = Field(None, description="morning, afternoon or evening")
+    cheapest_dates: Optional[bool] = Field(None, description="true if they ask which day is cheapest or are flexible")
+    range_start: Optional[str] = Field(None, description="YYYY-MM-DD, first day to compare, when cheapest_dates")
+    range_end: Optional[str] = Field(None, description="YYYY-MM-DD, last day to compare, when cheapest_dates")
     reply: Optional[str] = Field(None, description="only when the message is not about a flight search")
     learned_words: Optional[list[WordMeaning]] = Field(None, description="words a simple keyword bot may not know")
 
@@ -681,12 +821,15 @@ Return only what THIS message says; leave everything else null.
 - Airports: 3-letter IATA code; for a city use its main airport (Kuala Lumpur = KUL).
 - Dates: YYYY-MM-DD, never in the past. Resolve words like "next Friday", "Chinese New Year", "school holidays" from today.
 - one_way true only if they say one way. direct_only true only if they ask for direct / no transit.
+- cheapest_dates true if they want the cheapest day to fly or say their dates are flexible; then put the period
+  they mean in range_start/range_end (e.g. "school holidays", "after Raya") and leave depart_date null.
 - If the message is not about searching flights (a question, small talk), leave the trip fields null and put a
   short, friendly answer in the user's own language in reply. Never invent prices or flight times.
 - learned_words: teach a simple keyword bot this message's words, copied exactly as written (any language,
   slang or spelling), one word or short phrase each, with what it means:
   a place name -> its 3-letter airport code; or one of: one way, direct, back (= the return trip), to, from,
-  today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length).
+  today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length),
+  cheapest (= asking for the cheapest day).
   Use ignore for other non-English filler words with no trip meaning (like "I want", "please").
   Skip plain English words, and never teach "home" or "there"."""
 
@@ -698,7 +841,8 @@ def gemini(s):
     # keep the client alive: a throwaway Client closes its connection before .models can use it
     if s["gemini_key"] not in _clients:
         _clients.clear()
-        _clients[s["gemini_key"]] = genai.Client(api_key=s["gemini_key"])
+        _clients[s["gemini_key"]] = genai.Client(api_key=s["gemini_key"],
+                                                 http_options=genai_types.HttpOptions(timeout=45_000))  # ms
     return _clients[s["gemini_key"]]
 
 
@@ -751,6 +895,14 @@ def ai_understand(text, slots, s, today=None, learned=None):
         put("max_price", t.max_price)
     if t.time_of_day in TIMES:
         put("time", t.time_of_day)
+    if t.cheapest_dates:
+        try:
+            a = date.fromisoformat(t.range_start) if t.range_start else None
+            b = date.fromisoformat(t.range_end) if t.range_end else None
+        except ValueError:
+            a = b = None
+        flex_range(slots, today, start=a, end=b)
+        got = True
     low = text.lower()
     for w in t.learned_words or []:
         word, means = (w.text or "").strip(), (w.means or "").strip()
@@ -773,7 +925,7 @@ def _agrees(means, t, slots, today):
             return (date.fromisoformat(t.return_date) - date.fromisoformat(t.depart_date)).days == int(m.split()[0])
         except (TypeError, ValueError):
             return False
-    checks = {"ignore": True, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
+    checks = {"ignore": True, "cheapest": t.cheapest_dates, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
               "from": t.origin, "weekend": t.depart_date, "morning": t.time_of_day == "morning",
               "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
     if m in checks:
@@ -804,16 +956,186 @@ def ai_error(e):
     return f"AI error ({e.code}): check the Gemini key and model in the dashboard. /fly still works."
 
 
+_send_lock, _send_times = threading.Lock(), []
+
+
+def _pace():
+    """Telegram allows about 30 messages a second per bot: wait a moment when we're at 25."""
+    with _send_lock:
+        now = time.time()
+        _send_times[:] = [x for x in _send_times if now - x < 1]
+        if len(_send_times) >= 25:
+            time.sleep(1 - (now - _send_times[0]))
+        _send_times.append(time.time())
+
+
 def tg(token, method, **params):
-    r = http_json(f"https://api.telegram.org/bot{token}/{method}", params, timeout=40)
-    return r["result"]
+    if method == "sendMessage":
+        _pace()
+    for attempt in (1, 2, 3):
+        try:
+            r = http_json(f"https://api.telegram.org/bot{token}/{method}", params, timeout=40)
+            return r["result"]
+        except urllib.error.HTTPError as e:
+            if e.code != 429 or attempt == 3 or method == "getUpdates":
+                raise
+            try:  # Telegram says how long to wait
+                wait = json.loads(e.read() or b"{}").get("parameters", {}).get("retry_after", 3)
+            except ValueError:
+                wait = 3
+            time.sleep(min(wait, 30))
+
+
+def fit(text, limit=4000):
+    """Cut plain text to Telegram's limit, which counts UTF-16 units (an emoji counts 2)."""
+    if len(text.encode("utf-16-le")) // 2 <= limit:
+        return text
+    return text.encode("utf-16-le")[:limit * 2].decode("utf-16-le", "ignore")
 
 
 GREETING = re.compile(r"(hi|hello|hey|hai|helo|salam|assalamualaikum)\W*")
 
 
-def trip_search(chat_id, slots, s, found):
-    """Ask the next question, or search when the trip is complete. Returns (reply, as_html)."""
+_CODE_NAME = {}
+for _n, _c in list(CITIES.items()):  # KUL -> "Kuala Lumpur", for searching the web in words
+    if len(_n) > 3:
+        _CODE_NAME.setdefault(_c, _n.title())
+
+PROMO_RE = re.compile(r"\b(promo|promos|promotion|sale|sales|deal|deals|discount|diskaun|tawaran|offers?)\b")
+
+
+class Promo(BaseModel):
+    index: int = Field(description="number of the search result")
+    line: str = Field(description="one short friendly line: airline, fare, travel or booking dates, from the snippet only")
+
+
+class Promos(BaseModel):
+    items: list[Promo] = Field(default_factory=list)
+
+
+def web_promos(origin, dest, s):
+    """Search the web for current airline sales (SerpApi Google, last month), and let Gemini keep the real ones.
+    Returns [(line, link)]."""
+    a, b = _CODE_NAME.get(origin, origin), _CODE_NAME.get(dest, dest) if dest else ""
+    q = f"{a} to {b} flight promo sale" if dest else f"flight promo sale from {a}"
+    data = http_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(
+        {"engine": "google", "q": q, "tbs": "qdr:m", "num": 10, "hl": "en", "api_key": s["serpapi_key"]}))
+    results = [r for r in data.get("organic_results", []) if r.get("link", "").startswith("https://")][:10]
+    if not results:
+        return []
+    if s["gemini_key"]:
+        listing = "\n".join(f"{i}. {r.get('title', '')} | {r.get('date', '')} | {r.get('snippet', '')}" for i, r in enumerate(results))
+        resp = generate(s, contents=listing, config=genai_types.GenerateContentConfig(
+            system_instruction=(f"These are web search results. Today is {date.today()}. Keep only real, current flight "
+                                f"sales or promo fares from airlines or travel sites that fit a trip from {a}"
+                                + (f" to {b}" if b else "") + ". Skip guides, ads for other routes, and old offers. "
+                                "Write each as one short friendly line using only facts in the snippet. Max 4."),
+            response_mime_type="application/json", response_schema=Promos))
+        found = resp.parsed if isinstance(resp.parsed, Promos) else Promos.model_validate_json(resp.text or "{}")
+        return [(x.line.strip()[:180], results[x.index]["link"]) for x in found.items[:4]
+                if 0 <= x.index < len(results) and x.line.strip()]
+    return [(r.get("title", "")[:120], r["link"]) for r in results[:4]]  # no Gemini: the top results as they are
+
+
+# ---------- Gemini teaches the brain up front (not waiting for customers) ----------
+
+STUDY_LANGUAGES = ["Chinese", "Tamil", "Malay slang and short forms", "Indonesian", "Thai", "Vietnamese",
+                   "Japanese", "Korean", "Arabic", "Hindi"]
+STUDY_PROMPT = """You teach a simple keyword-matching flight-search bot how people really type in {language}
+(the native script, plus common romanised spellings, short forms and slang). Return items, each a word or short
+phrase exactly as people type it, with what it means:
+1. Place names: the city name(s) in {language} for each of these airports, means = the 3-letter code: {places}
+2. Trip words, means must be exactly one of: {meanings}; or "N days" for trip lengths (e.g. a week = "7 days").
+3. Common filler words in that script with no trip meaning (I want, please, flight, ticket, go, buy): means = ignore.
+Rules: no numbers or dates; skip anything that is also a common English word; skip plain English."""
+study = {"running": False, "state": ""}  # shown on the dashboard
+
+
+class Lesson(BaseModel):
+    words: list[WordMeaning] = Field(default_factory=list)
+
+
+def study_language(language, s):
+    """One Gemini call: city names and trip words in one language go straight into the brain. Returns words learned."""
+    codes = sorted(set(CITIES.values()) | set(homes.values()))
+    resp = generate(s, contents=f"Language: {language}", config=genai_types.GenerateContentConfig(
+        system_instruction=STUDY_PROMPT.format(
+            language=language, meanings=", ".join(m for m in MEANINGS),
+            places=", ".join(f"{c} ({_CODE_NAME.get(c, c)})" for c in codes)),
+        response_mime_type="application/json", response_schema=Lesson))
+    lesson = resp.parsed if isinstance(resp.parsed, Lesson) else Lesson.model_validate_json(resp.text or "{}")
+    learned = 0
+    for w in lesson.words[:400]:
+        word = (w.text or "").strip()
+        # same safety rules as learning from a chat, and never a word the free brain already reads
+        if word and not understand(word, {}) and learn(word, w.means, f"Gemini study: {language}"):
+            learned += 1
+    return learned
+
+
+def run_study(languages, s):
+    study["running"], total = True, 0
+    try:
+        for i, language in enumerate(languages, 1):
+            study["state"] = f"Studying {language} ({i}/{len(languages)})... {total} words learned so far."
+            total += study_language(language, s)
+        study["state"] = f"Done: learned {total} new words in {', '.join(languages)}."
+    except genai_errors.APIError as e:
+        study["state"] = f"Stopped after {total} words: {ai_error(e)}"
+    except Exception as e:
+        traceback.print_exc()
+        study["state"] = f"Stopped after {total} words: {e}"
+    finally:
+        study["running"] = False
+
+
+def promo_reply(chat_id, slots, s, buttons):
+    """🎁 the cheapest real fares for the next 30 days + sales found on the web, searched side by side."""
+    e, cur = html.escape, s["currency"]
+    origin = slots.get("origin") or homes.get(str(chat_id))
+    if not origin:
+        slots["ask_home"] = True
+        return "Which city do you fly from? I'll find the deals from there 😊 (e.g. KL, Penang, Singapore)", False
+    dest = slots.get("dest")
+    tomorrow = date.today() + timedelta(days=1)
+    start, end = tomorrow.isoformat(), (tomorrow + timedelta(days=30)).isoformat()
+    prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+    fares = _io.submit(calendar, origin, dest, start, end, s, prefs) if dest else None
+    web = _io.submit(web_promos, origin, dest, s)
+    lines = [f"🎁 <b>Deals {e(origin)}" + (f" → {e(dest)}" if dest else "") + "</b>"]
+    try:
+        days = fares.result(timeout=90) if fares else []
+    except Exception:
+        traceback.print_exc()
+        days = []
+    if days:
+        lines += ["", "🔥 <b>Cheapest fares, next 30 days</b> (one way)"]
+        lines += [f"   • {nice_date(o)[:-5]} · <b>{p:,} {e(cur)}</b>" for o, _, p in days[:4]]
+        buttons["reply_markup"] = calendar_buttons(origin, dest, days)
+    try:
+        promos = web.result(timeout=90)
+    except Exception:
+        traceback.print_exc()
+        promos = []
+    if promos:
+        lines += ["", "📰 <b>Sales on the web</b> (they change fast, check the link)"]
+        lines += [f'   • {e(line)} <a href="{e(link, quote=True)}">open</a>' for line, link in promos]
+    if not days and not promos:
+        lines += ["", "I couldn't find any deals right now 😕 Try another city, or ask \"cheapest day to Perth in March\"."]
+    elif days:
+        lines += ["", "Tap a date to see its flights."]
+    if not dest:
+        lines += ["", "Tell me where you want to go (e.g. \"promo to Bangkok\") and I'll add the cheapest fares."]
+    slots["done"] = True
+    history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": f"{origin} → {dest or 'anywhere'} · deals",
+                       "found": len(days) + len(promos), "cheapest": days[0][2] if days else None})
+    del history[50:]
+    return "\n".join(lines), True
+
+
+def trip_search(chat_id, slots, s, found, buttons=None):
+    """Ask the next question, or search when the trip is complete. Returns (reply, as_html).
+    Puts the cheapest-day buttons in buttons["reply_markup"] when it shows cheapest days."""
     note = ""
     if "dest" in slots and "origin" not in slots and str(chat_id) in homes:
         slots["origin"] = homes[str(chat_id)]
@@ -821,23 +1143,75 @@ def trip_search(chat_id, slots, s, found):
     question = next_question(slots)
     if question:
         return note + question, False
+    if "flex_from" in slots:
+        start, end = slots.pop("flex_from"), slots.pop("flex_to")
+        days = slots.get("days") or (day_diff(slots["out"], slots["ret"]) if slots.get("out") and slots.get("ret") else None)
+        days = None if slots.get("oneway") else days
+        prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+        found_days = calendar(slots["origin"], slots["dest"], start, end, s, prefs, days)
+        slots["done"] = True  # next date they type = their pick
+        remember_home(chat_id, slots["origin"])
+        if found_days and buttons is not None:
+            buttons["reply_markup"] = calendar_buttons(slots["origin"], slots["dest"], found_days)
+        history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "found": len(found_days),
+                           "trip": f"{slots['origin']} → {slots['dest']} · cheapest days {start} – {end}",
+                           "cheapest": found_days[0][2] if found_days else None})
+        del history[50:]
+        return html.escape(note) + calendar_text(slots["origin"], slots["dest"], start, end, found_days, days,
+                                                 prefs, s["currency"]), True
     query = f"{slots['origin']} {slots['dest']} {slots['out']} {slots.get('ret', '')}"
+    prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+    near = None
+    if s.get("nearby_days"):  # the 3 days either side, searched while the main search runs
+        out = date.fromisoformat(slots["out"])
+        a = max(out - timedelta(days=3), date.today() + timedelta(days=1))
+        days = day_diff(slots["out"], slots["ret"]) if slots.get("ret") else None
+        near = _io.submit(calendar, slots["origin"], slots["dest"], a.isoformat(),
+                          (out + timedelta(days=3)).isoformat(), s, prefs, days)
     try:
-        found.append(run_search(query, s, {k: slots[k] for k in PREF_KEYS if k in slots}))
+        found.append(run_search(query, s, prefs))
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
         raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     remember_home(chat_id, slots["origin"])
-    return html.escape(note) + tg_results(*found[-1], s), True
+    tip = ""
+    if near:
+        try:
+            tip, pick = nearby_tip(slots["out"], found[-1][1], near.result(timeout=60), s["currency"])
+            if pick and buttons is not None:
+                buttons["extra_rows"] = calendar_buttons(slots["origin"], slots["dest"], pick)["inline_keyboard"]
+        except Exception:  # the nearby check is a bonus: never lose the main results over it
+            traceback.print_exc()
+    return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
 
 
 def handle(token, msg, s):
     chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
 
     def send(t, **kw):
+        if not kw.get("parse_mode"):
+            t = fit(t)
+        try:
+            result = tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+        except urllib.error.HTTPError as e:
+            if e.code != 400 or not kw.get("parse_mode"):
+                raise
+            # Telegram refused the HTML (too long or odd markup): send the same words as plain text
+            kw.pop("parse_mode")
+            t = fit(html.unescape(re.sub(r"<[^>]+>", "", t)))
+            result = tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+        # logged after Telegram took it, so the dashboard never shows a reply the customer didn't get
         log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", t)) if kw.get("parse_mode") else t)
-        return tg(token, "sendMessage", chat_id=chat_id, text=t, **kw)
+        return result
 
+    def typing():
+        try:
+            tg(token, "sendChatAction", chat_id=chat_id, action="typing")
+        except Exception:  # only a "typing..." hint: never drop the message over it
+            pass
+
+    if not text and msg.get("caption"):  # a photo with words: read the words
+        text = msg["caption"].strip()
     log_chat(chat_id, "user", text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"),
              msg.get("from"))
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
@@ -850,9 +1224,9 @@ def handle(token, msg, s):
             return send("Voice messages need the Gemini key (set it in the dashboard). Please type your trip instead.")
         if voice.get("duration", 0) > 60:
             return send("Please keep voice messages under one minute.")
-        tg(token, "sendChatAction", chat_id=chat_id, action="typing")
+        typing()
         try:
-            text = transcribe(token, voice, s)
+            text = transcribe(token, voice, s)[:500]  # a runaway transcript must not blow the 4096 limit
         except Exception as e:
             if isinstance(e, genai_errors.APIError):
                 return send(ai_error(e))
@@ -861,8 +1235,18 @@ def handle(token, msg, s):
             return send("Sorry, I couldn't hear any words. Please try again or type it.")
         heard = f"🎤 I heard: {text}\n\n"
     low = text.lower()
-    if not text or low in ("/start", "/help"):
-        return send(f"Hi! Your chat ID: {chat_id}\n{HELP}")
+    name = (msg.get("from") or {}).get("first_name") or ""  # plain-text replies: no HTML escaping
+    if not text:  # a sticker or photo without words
+        return send("I can read text and voice messages 🙂 Tell me where you'd like to fly, e.g. \"Perth next Friday\".")
+    if low == "/start":
+        if str(chat_id) not in homes:
+            trips[chat_id] = {"ask_home": True}
+            return send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
+                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n\n"
+                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)")
+        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}")
+    if low == "/help":
+        return send(f"{HELP}\n\nYour chat ID: {chat_id}")
     if low == "/reset":
         trips.pop(chat_id, None)
         return send("Okay, starting over. Where do you want to fly?")
@@ -872,22 +1256,33 @@ def handle(token, msg, s):
             remember_home(chat_id, m[1].upper())
             return send(f"Saved: you usually fly from {m[1].upper()}.")
         return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Set it with /home KUL")
-    tg(token, "sendChatAction", chat_id=chat_id, action="typing")
+    typing()
     found = []  # searches made while answering this message
     as_html = False
+    buttons = {}
     try:
         if low.startswith("/fly"):
             found.append(run_search(text, s))
             reply, as_html = tg_results(*found[-1], s), True
         else:
             slots = trips.setdefault(chat_id, {})
+            if slots.pop("ask_home", False):  # we asked "which city do you fly from?"
+                here = _places(apply_brain(text), apply_brain(text).lower())
+                trip_words = _DATE_RE.search(low) or any(cue == "dest" for _, _, cue in here)  # "perth 8 dec" is a trip
+                if len({code for _, code, _ in here}) == 1 and not PROMO_RE.search(low) and not trip_words:
+                    remember_home(chat_id, here[0][1])
+                    trips[chat_id] = {}
+                    return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
+                                "e.g. \"Perth next Friday\", \"cheapest day to Bangkok in March\" or \"promo to Bali\"")
+                if len(here) == 1 and PROMO_RE.search(low):  # "promo from KL"
+                    slots["origin"] = here[0][1]
             got = understand(text, slots)
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
             missed_place = unexplained_foreign(text)
             reply = None
             if not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
-            elif not got or (missed_place and s["gemini_key"]):
+            elif (not got and not PROMO_RE.search(low)) or (missed_place and s["gemini_key"]):
                 entry = {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
                          "next": "sent to Gemini" if s["gemini_key"] else "help shown"}
                 unknown.insert(0, entry)
@@ -902,8 +1297,11 @@ def handle(token, msg, s):
                         reply = answer or ("Sorry, I didn't get that. " + HELP)
                 elif not slots:
                     reply = "Sorry, I didn't understand that. " + HELP
+            if reply is None and PROMO_RE.search(low) and not _DATE_RE.search(low):  # "promo to bali", "any deals?"
+                slots.pop("flex_from", None), slots.pop("flex_to", None)
+                reply, as_html = promo_reply(chat_id, slots, s, buttons)
             if reply is None:
-                reply, as_html = trip_search(chat_id, slots, s, found)
+                reply, as_html = trip_search(chat_id, slots, s, found, buttons)
     except (ValueError, RuntimeError) as e:
         reply = str(e)
     except genai_errors.APIError as e:  # bad key, unknown model name, free limit, Google busy
@@ -911,8 +1309,10 @@ def handle(token, msg, s):
     except Exception as e:
         traceback.print_exc()
         reply = f"Something went wrong: {e}"
-    extra = {}
+    extra = {"reply_markup": buttons["reply_markup"]} if "reply_markup" in buttons else {}
     try:
+        if buttons.get("extra_rows") and not (found and found[-1][1]):  # no flights: offer the days nearby
+            extra["reply_markup"] = {"inline_keyboard": buttons["extra_rows"]}
         if found and found[-1][1]:
             trip, options, link, ret = found[-1]
             options = shown_options(options, s)
@@ -922,6 +1322,7 @@ def handle(token, msg, s):
             for old in sorted(saved)[:-5]:  # remember the last 5 searches per chat
                 del saved[old]
             extra["reply_markup"] = option_buttons(options, s["currency"], sid)
+            extra["reply_markup"]["inline_keyboard"] += buttons.get("extra_rows", [])  # cheaper days nearby
     except Exception as e:  # odd flight data must never leave the user without an answer
         traceback.print_exc()
         reply, as_html, extra = f"Something went wrong showing the results: {e}", False, {}
@@ -929,7 +1330,7 @@ def handle(token, msg, s):
         extra["parse_mode"] = "HTML"
         reply = html.escape(heard) + reply
     else:
-        reply = (heard + reply)[:4000]  # plain text only: cutting HTML could break a tag
+        reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
     send(reply, disable_web_page_preview=True, **extra)
 
 
@@ -939,6 +1340,13 @@ def handle_button(token, cq, s):
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return
+    day = re.fullmatch(r"f([A-Z]{3})([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)?", cq.get("data", ""))
+    if day:
+        origin, dest, out, ret = day.groups()
+        old = trips.get(chat_id, {})
+        trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}  # keep "direct", "2 adults"...
+        words = f"from {origin} to {dest} {out}" + (f" back {ret}" if ret else " one way")
+        return handle(token, {"chat": {"id": chat_id}, "text": words, "from": cq.get("from")}, s)
     m = re.fullmatch(r"d(\d+):(\d+)", cq.get("data", ""))
     saved = last.get(chat_id, {}).get(int(m[1])) if m else None
     if not saved or int(m[2]) >= len(saved[0]):
@@ -948,6 +1356,36 @@ def handle_button(token, cq, s):
     log_chat(chat_id, "user", f"[tapped option {int(m[2]) + 1}]", cq.get("from"))
     log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", text)))
     tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview=True)
+
+
+_pool = ThreadPoolExecutor(32)  # up to 32 customers served at the same time (they mostly wait on the network)
+_queues, _queues_lock = {}, threading.Lock()
+
+
+def dispatch(chat_id, job):
+    """Run job soon. One chat's messages run in the order sent; different chats don't wait for each other."""
+    with _queues_lock:
+        q = _queues.setdefault(chat_id, [])
+        q.append(job)
+        if len(q) > 1:
+            return  # a worker is already going through this chat's messages
+    _pool.submit(_drain, chat_id)
+
+
+def _drain(chat_id):
+    while True:
+        with _queues_lock:
+            job = _queues[chat_id][0]
+        try:
+            job()
+        except Exception:  # one bad message must not stop this chat
+            traceback.print_exc()
+        with _queues_lock:
+            q = _queues[chat_id]
+            q.pop(0)
+            if not q:
+                del _queues[chat_id]
+                return
 
 
 def bot_loop():
@@ -967,10 +1405,12 @@ def bot_loop():
             status["bot"] = f"running as @{name}"
             for u in updates:
                 offset = u["update_id"] + 1
-                if "message" in u:
-                    handle(token, u["message"], s)
-                elif "callback_query" in u:
-                    handle_button(token, u["callback_query"], s)
+                if "message" in u and "id" in u["message"].get("chat", {}):  # odd updates: skip, not the batch
+                    m = u["message"]
+                    dispatch(m["chat"]["id"], lambda m=m: handle(token, m, s))
+                elif "callback_query" in u and "id" in (u["callback_query"].get("message") or {}).get("chat", {}):
+                    cq = u["callback_query"]
+                    dispatch(cq["message"]["chat"]["id"], lambda cq=cq: handle_button(token, cq, s))
         except Exception as e:
             unauthorized = getattr(e, "code", None) == 401
             if unauthorized:
@@ -1023,6 +1463,8 @@ a{{color:#0b5cd5}}
 <div class="f"><label for="sk">SerpApi key</label><input id="sk" name="serpapi_key" type="password" value="{serpapi_key}"><small>From serpapi.com → Dashboard</small></div>
 <div class="two"><div class="f"><label for="cur">Currency</label><input id="cur" name="currency" value="{currency}" maxlength="3"></div>
 <div class="f"><label for="mr">Results per search</label><input id="mr" name="max_results" type="number" min="1" max="20" value="{max_results}"></div></div>
+<div class="f"><label><input type="checkbox" name="nearby_days" style="width:auto"{nearby_checked}> Also check cheaper days nearby</label>
+<small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
 <div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
 <div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Start with Flash-Lite. Pick Flash if replies need to be smarter.</small></div>
 <div class="f"><label for="ac">Allowed Telegram chat IDs</label><input id="ac" name="allowed_chat_ids" value="{allowed_chat_ids}">
@@ -1042,13 +1484,18 @@ a{{color:#0b5cd5}}
 <div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
 <th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
 <section id="brain"><h2>Brain: learned words</h2>
-<p><small>Words the bot learned from customers (via Gemini) or from you: places, and words for one way, direct, return,
+<p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
 dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
 <form method="post" action="/teach" class="row" style="margin-bottom:12px">
 <div class="f"><label for="tw">Word customers use</label><input id="tw" name="word" maxlength="40" placeholder="e.g. 珀斯 or kl sentral" required></div>
 <div class="f"><label for="tc">Means</label><input id="tc" name="means" list="meanings" maxlength="20" placeholder="PER, one way, back, tomorrow..." required>
 <datalist id="meanings">{meaning_options}<option value="5 days"></datalist></div>
 <button>Teach</button></form>{teach_msg}
+<form method="post" action="/study" class="row" style="margin-bottom:12px">
+<div class="f"><label for="sl">Let Gemini teach the brain a language</label><select id="sl" name="language">{study_options}</select>
+<small>Gemini writes the city names and trip words people type in that language, before any customer does.
+One Gemini request per language (10 for all).</small></div>
+<button>Study with Gemini</button></form>{study_state}
 <div class="scroll"><table><tr><th>Word</th><th>Means</th><th>Learned from</th><th>When</th><th></th></tr>{brain_rows}</table></div></section>
 <section><h2>Messages the bot didn't understand</h2>
 <p><small>What people typed that the free brain couldn't read. Use it to see which words or cities to teach it.</small></p>
@@ -1074,7 +1521,7 @@ def results_html(trip, options, link, ret, s):
 
 def user_page(chat_id):
     esc = lambda v: html.escape(str(v), quote=True)
-    p = next((u for u in load_users() if str(u.get("id")) == chat_id), {"id": chat_id})
+    p = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", None) or {"id": chat_id}
     lines = "".join(f'<div class="m {"u" if c["who"] == "user" else "b"}"><div>{esc(c["text"])}</div>'
                     f'<small>{esc(c["time"])}</small></div>' for c in load_chat(chat_id)) or "<p>No messages yet.</p>"
     facts = [("Chat ID", p["id"]), ("Telegram", "@" + p["username"] if p.get("username") else "-"),
@@ -1108,7 +1555,11 @@ class Dashboard(BaseHTTPRequestHandler):
             saved='<div class="ok">Settings saved.</div><script>history.replaceState(null, "", "/")</script>' if saved else "", result=result, rows=rows,
             unknown_rows="".join(f"<tr><td>{esc(u['time'])}</td><td>{esc(u['text'])}</td><td>{esc(u['next'])}</td></tr>"
                                  for u in unknown) or '<tr><td colspan="3"><small>Nothing yet.</small></td></tr>',
-            teach_msg=teach_msg, meaning_options="".join(f'<option value="{m}">' for m in MEANINGS),
+            teach_msg=teach_msg, nearby_checked=" checked" if s.get("nearby_days") else "", meaning_options="".join(f'<option value="{m}">' for m in MEANINGS),
+            study_options='<option value="all">All languages</option>' + "".join(
+                f'<option value="{esc(l)}">{esc(l)}</option>' for l in STUDY_LANGUAGES),
+            study_state=(f'<div class="ok">{esc(study["state"])}'
+                         + (' <a href="/#brain">refresh</a>' if study["running"] else "") + "</div>") if study["state"] else "",
             brain_rows="".join(
                 f"<tr><td>{esc(w)}</td><td>{esc(i.get('code') or i.get('means'))}</td><td>{esc(i.get('from', ''))}</td><td>{esc(i.get('time', ''))}</td>"
                 f'<td><form method="post" action="/forget"><input type="hidden" name="word" value="{esc(w)}">'
@@ -1171,6 +1622,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 s["max_results"] = min(max(int(s["max_results"]), 1), 20)
             except ValueError:
                 s["max_results"] = 8
+            s["nearby_days"] = form.get("nearby_days") == "on"
             save_settings(s)
             self.send_response(303)
             self.send_header("Location", "/?saved=1")
@@ -1181,6 +1633,18 @@ class Dashboard(BaseHTTPRequestHandler):
                    '<div class="err">Not saved: the word can\'t be a number, date or a word the bot already knows, and '
                    '"means" must be an airport code (PER) or one of the suggestions.</div>')
             self.page(teach_msg=msg)
+        elif self.path == "/study":
+            s = load_settings()
+            lang = form.get("language", "")
+            languages = STUDY_LANGUAGES if lang == "all" else [lang] if lang in STUDY_LANGUAGES else []
+            if not s["gemini_key"]:
+                study["state"] = "Add a Gemini key in Settings first."
+            elif languages and not study["running"]:
+                study["running"], study["state"] = True, f"Starting {', '.join(languages)}..."
+                threading.Thread(target=run_study, args=(languages, s), daemon=True).start()
+            self.send_response(303)
+            self.send_header("Location", "/#brain")
+            self.end_headers()
         elif self.path == "/forget":
             forget(form.get("word", ""))
             self.send_response(303)
