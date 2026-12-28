@@ -1077,6 +1077,7 @@ def load_chat(chat_id, limit=500):
 # ---------- optional login: a customer's home and places saved in Firebase, under their Telegram id ----------
 # Firebase Auth (email + password) and the Realtime Database, over their REST APIs: no extra library.
 
+cloud_status = {}  # how the last save to Firebase went: shown on the dashboard's Health panel
 login_steps = {}  # chat id -> {"step": "email" | "password" | "confirm", ...}: in memory only, never on disk
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
 LOGIN_PROBLEMS = {"TOO_MANY_ATTEMPTS_TRY_LATER": "Too many tries 🙏 Please wait a few minutes, then /login again.",
@@ -1149,7 +1150,9 @@ def cloud_save(chat_id, slots, s, token=None):
         _db(chat_id, token, s, {"uid": me["uid"], "email": me["email"], "home": homes.get(str(chat_id), ""),
                                 "places": me.get("places", []), "last_trip": trip or None,
                                 "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
-    except Exception:  # the cloud copy is a bonus: never stop the bot over it
+        cloud_status.update(ok=True, time=time.strftime("%Y-%m-%d %H:%M"), error="")
+    except Exception as e:  # the cloud copy is a bonus: never stop the bot over it
+        cloud_status.update(ok=False, time=time.strftime("%Y-%m-%d %H:%M"), error=str(e)[:200])
         log_error()
 
 
@@ -2160,6 +2163,98 @@ def bot_loop():
             time.sleep(5)
 
 
+# ---------- health: is each key working? (all free calls: no SerpApi search, no Gemini tokens) ----------
+
+health = {}  # service -> {"ok": True/False/None (not set), "detail", "time"}
+
+
+def _get(url, timeout=20):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _check_telegram(s):
+    if not s["bot_token"]:
+        return None, "no bot token set"
+    return True, "running as @" + tg(s["bot_token"], "getMe")["username"]
+
+
+def _check_serpapi(s):
+    if not s["serpapi_key"]:
+        return None, "no key set: searches can't run"
+    a = _get("https://serpapi.com/account.json?" + urllib.parse.urlencode({"api_key": s["serpapi_key"]}))
+    left = a.get("total_searches_left", a.get("plan_searches_left"))
+    if left is not None and int(left) <= 0:
+        return False, f"no searches left on this key ({a.get('plan_name', 'plan')}): swap the key"
+    return True, f"{left:,} searches left · {a.get('plan_name', '')}".strip(" ·") if left is not None else "key works"
+
+
+def _check_gemini(s):
+    if not s["gemini_key"]:
+        return None, "no key set: only the free brain reads messages"
+    _get("https://generativelanguage.googleapis.com/v1beta/models?" + urllib.parse.urlencode(
+        {"key": s["gemini_key"], "pageSize": 1}))
+    return True, "key works"
+
+
+def _check_firebase_login(s):
+    if not s["firebase_api_key"]:
+        return None, "not set: /login is off"
+    _, err = _auth("signInWithPassword", "health-check@example.invalid", "not-a-password", s)  # creates nothing
+    if err in ("INVALID_LOGIN_CREDENTIALS", "EMAIL_NOT_FOUND", "INVALID_PASSWORD", "INVALID_EMAIL"):
+        return True, "email + password login works"
+    if err in ("PASSWORD_LOGIN_DISABLED", "OPERATION_NOT_ALLOWED"):
+        return False, "turn on Authentication → Sign-in method → Email/Password"
+    return False, "API key not valid: swap it" if str(err).startswith("API") else f"Firebase said {err}"
+
+
+def _check_firebase_db(s):
+    if not s["firebase_db_url"]:
+        return None, "not set: /login is off"
+    try:
+        _get(s["firebase_db_url"].rstrip("/") + "/.json?shallow=true")
+        return False, "OPEN TO EVERYONE: paste the database rules from the README"  # read with no login: no rules
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            return False, f"HTTP {e.code}: check the database URL"
+    users = sum(1 for f in USERS_DIR.glob("*/login.json") if read_json(f, {}).get("uid"))
+    detail = f"reachable, not open to the public · {users} logged in"
+    if cloud_status.get("time"):
+        if not cloud_status["ok"]:
+            return False, f"last save failed {cloud_status['time']} ({cloud_status['error'][:80]}): check the rules"
+        detail += f" · last save {cloud_status['time']}"
+    else:
+        detail += " · the rules are tested at the first customer save"
+    return True, detail
+
+
+HEALTH_CHECKS = {"Telegram": _check_telegram, "SerpApi": _check_serpapi, "Gemini": _check_gemini,
+                 "Firebase login": _check_firebase_login, "Firebase database": _check_firebase_db}
+
+
+def check_health(s):
+    """Check every key side by side (about a second). Fills `health`."""
+    def one(fn):
+        for again in (True, False):
+            try:
+                return fn(s)
+            except urllib.error.HTTPError as e:
+                return False, {400: "rejected (bad key?)", 401: "key rejected", 403: "key not allowed",
+                               429: "too many requests / limit reached"}.get(e.code, f"HTTP {e.code}") + ": swap the key"
+            except Exception as e:  # offline, timeout, a DNS blip: one more try before showing red
+                if not again:
+                    return False, f"can't reach it ({str(e)[:80]})"
+    jobs = {name: _io.submit(one, fn) for name, fn in HEALTH_CHECKS.items()}
+    now = time.strftime("%Y-%m-%d %H:%M")
+    for name, job in jobs.items():
+        ok, detail = job.result()
+        health[name] = {"ok": ok, "detail": detail, "time": now}
+    bad = [n for n, h in health.items() if h["ok"] is False]
+    if bad:
+        record("problem", "health check: " + ", ".join(f"{n} - {health[n]['detail']}" for n in bad))
+    return health
+
+
 # ---------- dashboard ----------
 
 PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Flight Bot</title>
@@ -2218,6 +2313,11 @@ a{{color:#0b5cd5}}
 <small>Comma-separated. Empty = anyone can use the bot and spend your API credits. Message the bot to see your ID.</small></div>
 <button>Save settings</button></form></section>
 <div class="wide">
+<section id="health"><h2>Health</h2>
+<p><small>Each key, checked with free calls. Something red? Paste a new key in Settings and save, or empty the
+box to switch that part off. The bot picks up new keys within 30 seconds, no restart needed.</small></p>
+<div class="scroll"><table><tr><th>Service</th><th>Status</th><th>Details</th></tr>{health_rows}</table></div>
+<form method="post" action="/health" style="margin-top:14px"><button>Check now</button> <small>{health_time}</small></form></section>
 <section><h2>Test search</h2><form method="post" action="/search"><div class="row">
 <div class="f"><label for="o">From</label><input id="o" name="o" value="{f_o}" maxlength="3" required></div>
 <div class="f"><label for="d">To</label><input id="d" name="d" value="{f_d}" maxlength="3" required></div>
@@ -2309,7 +2409,11 @@ class Dashboard(BaseHTTPRequestHandler):
             or '<tr><td colspan="5"><small>No Gemini requests today yet.</small></td></tr>'
         ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests, "
                              f"{sum(u['tokens'] for u in day.values()):,} tokens" for d, day in sorted(ai_usage.items()))
-        body = PAGE.format(ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
+        mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
+        health_rows = "".join(f"<tr><td>{esc(n)}</td><td>{mark[h['ok']]}</td><td>{esc(h['detail'])}</td></tr>"
+                              for n, h in health.items()) or '<tr><td colspan="3"><small>Checking… refresh in a moment.</small></td></tr>'
+        health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
+        body = PAGE.format(health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
@@ -2396,6 +2500,7 @@ class Dashboard(BaseHTTPRequestHandler):
             s["nearby_days"] = form.get("nearby_days") == "on"
             s["ai_always"] = form.get("ai_always") == "on"
             save_settings(s)
+            check_health(s)  # a swapped key shows green or red straight away
             self.send_response(303)
             self.send_header("Location", "/?saved=1")
             self.end_headers()
@@ -2426,6 +2531,11 @@ class Dashboard(BaseHTTPRequestHandler):
             forget(form.get("word", ""))
             self.send_response(303)
             self.send_header("Location", "/#brain")
+            self.end_headers()
+        elif self.path == "/health":
+            check_health(load_settings())
+            self.send_response(303)
+            self.send_header("Location", "/#health")
             self.end_headers()
         elif self.path == "/search":
             s = load_settings()
@@ -2505,5 +2615,6 @@ if __name__ == "__main__":
         raise SystemExit
     record("start", f"bot and dashboard started on port {PORT}")
     threading.Thread(target=bot_loop, daemon=True).start()
+    _io.submit(check_health, load_settings())
     print(f"Dashboard: http://127.0.0.1:{PORT}")
     ThreadingHTTPServer(("127.0.0.1", PORT), Dashboard).serve_forever()

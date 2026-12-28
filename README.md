@@ -153,6 +153,12 @@ Setup (Firebase console):
 }
 ```
 
+## Health panel
+
+The top of the dashboard shows whether each key works: Telegram, SerpApi (with searches left), Gemini, Firebase login and the Firebase database (plus how many customers are logged in and whether the last save worked). It checks when the bot starts, when you save settings, and when you press **Check now**. All the checks are free: no SerpApi search, no Gemini tokens.
+
+Something red? Paste a new key in Settings and save, or empty the box to switch that part off (no Gemini = only the free brain; no Firebase = no /login). The bot uses new keys within 30 seconds, no restart needed. Red results also go to `python app.py report`.
+
 ## The brain
 
 The free brain reads messages with rules. On top of that it keeps a list of learned words in `brain/places.json` and `brain/words.json`, which it swaps for words it knows before reading a message. It gets them three ways:

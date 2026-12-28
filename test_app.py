@@ -942,6 +942,37 @@ app.homes["1998"] = "KUL"
 assert "/login" in say(1998, "cheapest flight to china") and "/login" not in say(1998, "cheapest flight to japan")
 assert not app.offer_login(1995, s)
 
+# Health panel: each key checked with free calls; red when a key is bad, so it can be swapped
+import urllib.error
+assert all(h["ok"] is None for h in app.check_health(dict(app.DEFAULTS)).values()), "no keys: all off, none red"
+def fake_get(url, timeout=20):
+    if "serpapi" in url:
+        return {"total_searches_left": 0, "plan_name": "Free Plan"}
+    if "generativelanguage" in url:
+        raise urllib.error.HTTPError(url, 400, "bad", {}, None)
+    return {"users": True}  # the database answered with no login: rules missing
+s_all = dict(s_fb, bot_token="b", serpapi_key="k", gemini_key="g")
+with mock.patch.object(app, "_get", side_effect=fake_get), mock.patch.object(app, "_firebase", return_value=(None, "INVALID_LOGIN_CREDENTIALS")), \
+     mock.patch.object(app, "tg", return_value={"username": "testbot"}):
+    h = app.check_health(s_all)
+assert h["Telegram"]["ok"] and "@testbot" in h["Telegram"]["detail"] and h["Firebase login"]["ok"]
+assert h["SerpApi"]["ok"] is False and "no searches left" in h["SerpApi"]["detail"]
+assert h["Gemini"]["ok"] is False and "swap the key" in h["Gemini"]["detail"]
+assert h["Firebase database"]["ok"] is False and "OPEN TO EVERYONE" in h["Firebase database"]["detail"]
+locked = lambda url, timeout=20: (_ for _ in ()).throw(urllib.error.HTTPError(url, 401, "no", {}, None))
+app.cloud_status.update(ok=False, time="now", error="HTTP Error 401: Unauthorized")
+with mock.patch.object(app, "_get", side_effect=locked):
+    assert "last save failed" in app._check_firebase_db(s_fb)[1], "saves refused: the rules need fixing"
+app.cloud_status.clear()
+with mock.patch.object(app, "_get", side_effect=locked):
+    assert app._check_firebase_db(s_fb)[0] is True
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert "<td>SerpApi</td><td>❌ problem</td>" in dash and "Check now" in dash and "Last checked" in dash
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
