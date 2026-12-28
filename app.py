@@ -29,6 +29,7 @@ GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier l
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen - smartest free, only 20 a day"),
     ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
     ("gemini-flash-latest", "Flash latest - always Google's newest Flash"),
+    ("gemma-4-31b-it", "Gemma 4 31B - free 14,400 a day, often busy"),
 ]
 HELP = ("💬 Just talk to me like a friend: any words, any language (English, Malay, Manglish, 中文...), "
         "typos are fine. I'll understand 😊\n\n"
@@ -1588,10 +1589,13 @@ def gemini(s):
     return _clients[s["gemini_key"]]
 
 
-SMART = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
+# every free text model on the key (AI Studio rate limits page, checked Dec 2026); Auto hands over between them
+SMART = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
 LITE = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]  # free: 10-15 a minute
+BIG = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]  # free: 30 a minute, 14,400 a day each: the safety net when the rest run out
 _resting = {}  # model -> time to try it again (out of free quota, or gone)
-FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free requests a day
+FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-helium": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free a day
+                "gemma-4-31b-it": 14400, "gemma-4-26b-a4b-it": 14400,
                 "gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-2.5-flash-lite": 20}
 USAGE_FILE = Path(__file__).with_name("ai_usage.json")  # day -> model -> calls, tokens, failed (for the dashboard)
 ai_usage, _usage_lock = read_json(USAGE_FILE, {}), threading.Lock()
@@ -1624,15 +1628,22 @@ def generate(s, hard=False, **kw):
     if pick == "auto":
         smart = [m for m in SMART if _resting.get(m, 0) <= now] or SMART
         lite = [m for m in LITE if _resting.get(m, 0) <= now] or LITE
-        # one smart try, then Flash-Lite: smart models are often busy and slow, a customer shouldn't wait for all 3
-        chain = smart[:1] + lite + smart[1:] if hard else lite + smart
+        big = [m for m in BIG if _resting.get(m, 0) <= now] or BIG
+        # one smart try, then Flash-Lite (fast, 500 a day), then Gemma (14,400 a day), then the other smart ones
+        chain = smart[:1] + lite + big + smart[1:] if hard else lite + big + smart
     else:
         chain = [pick, pick]
     for i, model in enumerate(chain):
         call = dict(kw)
+        if model.startswith("gemma") and not isinstance(kw.get("contents"), str):
+            continue  # voice notes: Gemma reads text only
         if pick == "auto" and i < len(chain) - 1 and isinstance(kw.get("config"), genai_types.GenerateContentConfig):
-            # a slow model hands over after 15 s, not 45: a customer waited 55 s once for a busy smart model
-            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=15_000)})
+            # a slow model hands over after 15 s, not 45: a customer waited 55 s once for a busy smart model.
+            # Gemma gets 35 s: it's the safety net once Flash-Lite failed, and it often takes ~30 s
+            wait = 35_000 if model.startswith("gemma") else 15_000
+            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=wait)})
+        if model.startswith("gemma") and isinstance(call.get("config"), genai_types.GenerateContentConfig):
+            call.update(_for_gemma(call["config"], call["contents"]))
         try:
             resp = gemini(s).models.generate_content(model=model, **call)
             count_ai(model, resp)
@@ -1652,6 +1663,17 @@ def generate(s, hard=False, **kw):
                 raise
             record("gemini", f"{model} timed out")
             _resting[model] = now + 300
+    raise RuntimeError("The chosen AI model can't read voice notes: pick Auto in the dashboard.")  # every model skipped
+
+
+def _for_gemma(cfg, contents):
+    """Gemma (open model) may refuse system instructions and JSON mode: put both into the message itself."""
+    rules = cfg.system_instruction or ""
+    if cfg.response_schema is not None:
+        schema = cfg.response_schema.model_json_schema() if isinstance(cfg.response_schema, type) else cfg.response_schema
+        rules += "\n\nReply with only one JSON object (no code fences) that fits this JSON schema:\n" + json.dumps(schema)
+    return {"config": cfg.model_copy(update={"system_instruction": None, "response_mime_type": None, "response_schema": None}),
+            "contents": f"{rules}\n\n--- Message ---\n{contents}" if rules else contents}
 
 
 def ai_understand(text, slots, s, today=None, learned=None, context="", hard=False):
@@ -1665,7 +1687,11 @@ def ai_understand(text, slots, s, today=None, learned=None, context="", hard=Fal
             system_instruction=AI_PROMPT.format(today=f"{today:%A} {today.isoformat()}", currency=s["currency"], known=known,
                                               context=(context or "nothing yet")[-2500:]),
             response_mime_type="application/json", response_schema=TripAI))
-    t = resp.parsed if isinstance(resp.parsed, TripAI) else TripAI.model_validate_json(resp.text or "{}")
+    try:  # Gemma answers JSON as text, sometimes inside ```json fences
+        t = resp.parsed if isinstance(resp.parsed, TripAI) else TripAI.model_validate_json(
+            re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "{}").strip()) or "{}")
+    except ValueError:
+        t = TripAI()  # an answer that isn't the JSON asked for: nothing understood, the bot asks again
     got = False
 
     def put(key, value):  # Gemini's answer is checked like any other outside input
@@ -2809,7 +2835,7 @@ class Dashboard(BaseHTTPRequestHandler):
         esc = lambda v: html.escape(str(v), quote=True)
         today = ai_usage.get(date.today().isoformat(), {})
         zero = {"calls": 0, "tokens": 0, "failed": 0}
-        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in LITE + SMART if m not in today and s["gemini_key"]]
+        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in LITE + BIG + SMART if m not in today and s["gemini_key"]]
 
         def model_status(m, u):  # every free model is a backup: show which can answer right now
             if u["calls"] >= FREE_PER_DAY.get(m, 10 ** 9):

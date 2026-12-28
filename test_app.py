@@ -173,7 +173,7 @@ with mock.patch.object(app.genai, "Client", return_value=auto_client):
     assert tried == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], "one smart try, then Flash-Lite"
     tried[:] = ["skip the 429"]
     app.generate(s_ai, hard=True, contents="x")
-    assert tried[-1] == "gemini-3.8-flash", "hydrogen is resting: the next smart model"
+    assert tried[-1] == "gemini-helium", "hydrogen is resting: the next smart model"
     tried.clear()
     app.generate(s_ai, contents="x")  # easy: Flash-Lite first
     assert tried[0] == "gemini-3.5-flash-lite", tried
@@ -1144,6 +1144,39 @@ assert "Where do you want to go" in psay(1982, "can you plan my trip?")
 r = psay(1983, "plan 3 days in tokyo with 2 kids, halal food")
 assert "Tokyo, 3 days" in prompts[-1] and "2 children" in prompts[-1] and "halal food" in prompts[-1], prompts[-1]
 assert app.trips[1983].get("mode") is None, "after the plan, the next message is a normal one"
+
+# every free model is used: Flash-Lite, then Gemma (14,400 a day), then the smart ones; Gemma gets the rules and
+# the JSON schema inside the message, and its ```json answer is still read
+order, seen_calls = [], []
+def all_busy_but_gemma(model, **kw):
+    order.append(model)
+    if not model.startswith("gemma"):
+        raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
+    seen_calls.append(kw)
+    return mock.Mock(parsed=None, text='```json\n{"destination": "NRT", "one_way": true}\n```')
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=all_busy_but_gemma))):
+    sl = {}
+    got, _ = app.ai_understand("nak pergi tokyo sehala", sl, s_ai)
+assert order == app.LITE + ["gemma-4-31b-it"], order
+assert got and sl["dest"] == "NRT" and sl["oneway"], sl
+cfg = seen_calls[0]["config"]
+assert cfg.system_instruction is None and cfg.response_schema is None and "JSON schema" in seen_calls[0]["contents"]
+assert "nak pergi tokyo sehala" in seen_calls[0]["contents"]
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=lambda model, **kw: mock.Mock(parsed=None, text="sorry, no idea")))):
+    assert app.ai_understand("hmm", {}, s_ai)[0] is False, "an answer that isn't JSON: nothing understood, no crash"
+voice_models = []
+def voice(model, **kw):
+    voice_models.append(model)
+    raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=voice))):
+    try:
+        app.generate(dict(s_ai, gemini_model="auto"), contents=["audio part"])
+    except app.genai_errors.APIError:
+        pass
+assert voice_models and not any(m.startswith("gemma") for m in voice_models), "voice notes skip text-only Gemma"
+app._resting.clear()
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
