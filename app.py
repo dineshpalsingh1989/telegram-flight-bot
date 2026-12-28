@@ -699,6 +699,28 @@ def _places(text, low):
     return kept
 
 
+_OR_GAP = re.compile(r"[a-z' .-]{2,30}?\s*(/|,|\bor\b|\batau(?:pun)?\b|\bvs\b\.?)\s*")
+
+
+def _choices(low, places):
+    """"sapporo or switzerland", "bali / phuket": two or more places to compare, not "from X to Y".
+    [(pos, code, the word they used)]; [] if there's no "or"."""
+    run, seps = [], []
+    for pos, code, cue in places:
+        gap = run and cue != "origin" and _OR_GAP.fullmatch(low, run[-1][0], pos)
+        if gap:
+            run.append((pos, code))
+            seps.append(gap[1])
+        elif len(run) >= 2 and any(x != "," for x in seps):
+            break
+        else:
+            run, seps = ([] if cue == "origin" else [(pos, code)]), []
+    if len(run) < 2 or all(x == "," for x in seps) or len({code for _, code in run}) < 2:  # "kl, perth" is a trip
+        return []
+    words = [(_CITY_RE.match(low, pos) or (_WORLD_RE and _WORLD_RE.match(low, pos))) for pos, _ in run]
+    return [(pos, code, m[1] if m else code) for (pos, code), m in zip(run, words)]
+
+
 def _prefs(low, slots):
     """Passengers, direct only, budget, time of day. Returns True if any were found."""
     got = False
@@ -740,6 +762,10 @@ def understand(text, slots, today=None):
     text = apply_brain(text)  # learned words first: "明天" becomes "tomorrow"
     low = text.lower()
     places = _places(text, low)
+    choices = _choices(low, places)
+    if choices:  # "sapporo or switzerland": compare them; none of them is where they fly from
+        slots["choices"] = [[code, word] for _, code, word in choices]
+        places = [p for p in places if p[0] not in {pos for pos, _, _ in choices}]
     cued = {cue for _, _, cue in places if cue}
     free = [code for _, code, cue in places if not cue]
     for _, code, cue in places:
@@ -753,7 +779,7 @@ def understand(text, slots, today=None):
             slots["origin"] = code
         else:  # a lone place is where they want to go: "perth", or a new destination
             slots["dest"] = code
-    got = bool(places)
+    got = bool(places or choices)
     low = _normalize_dates(low, today)  # after the places, which use positions in text
     dated = False
     soon = re.search(r"\b(?:in|lagi)\s+(\d{1,2}|" + "|".join(_NUM) + r")\s*(days?|weeks?|hari|minggu)\b", low)
@@ -2123,6 +2149,66 @@ def run_study(languages, s):
         study["running"] = False
 
 
+def compare_reply(chat_id, slots, s, buttons):
+    """"Sapporo or Switzerland?": the cheapest trip to each, side by side (one SerpApi search each)."""
+    e, cur = html.escape, s["currency"]
+    origin = slots.get("origin") or homes.get(str(chat_id))
+    if not origin:  # the places stay in slots: compared once they say where they fly from
+        slots["ask_home"], slots["mode"] = True, "compare"
+        return "Which city do you fly from? Then I'll compare them for you 😊 (e.g. KL, Penang, Singapore)", False
+    choices = slots.pop("choices")
+    slots["origin"] = origin
+    stay = None if slots.get("oneway") else slots["days"] if slots.get("days") is not None else 7
+    tomorrow = date.today() + timedelta(days=1)
+    start = slots.get("flex_from") or slots.get("out") or tomorrow.isoformat()
+    end = slots.get("flex_to") or (date.fromisoformat(start) + timedelta(days=60)).isoformat()
+    prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+
+    def cheapest(code, word):  # (out, ret, price, airport, city) or None
+        if word in COUNTRY_IDS:  # a country: its cheapest city
+            x = next(iter(explore(origin, s, word)), None)
+            return x and (x["out"], x["ret"], x["price"], x["code"], x["name"])
+        days = calendar(origin, code, start, end, s, prefs, stay)
+        return days and (*days[0], code, None)
+
+    searching()
+    jobs = [(word, _io.submit(cheapest, code, word)) for code, word in choices if code != origin]
+    names, rows, keys = [], [], []
+    for word, job in jobs:
+        english = next((k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[word]), word) if word in COUNTRY_IDS else word
+        name = english if re.fullmatch(r"[A-Z]{3}", english) else english.title() if len(english) > 3 else english.upper()
+        names.append(name)
+        try:
+            best = job.result(timeout=90)
+        except Exception:
+            log_error()
+            best = None
+        if not best:
+            rows.append((10 ** 9, f"   • {e(name)} · couldn't find a fare right now"))
+            continue
+        out, ret, price, airport, city = best
+        label = f"{name} ({city})" if city and city != name else name
+        rows.append((price, f"   • {e(label)} · {nice_date(out)[:-5]}" + (f" → {nice_date(ret)[:-5]}" if ret else "")
+                     + f" · <b>{price:,} {e(cur)}</b>"))
+        keys.append({"text": f"{name[:14]} · {price:,}", "callback_data": f"f{origin}{airport}{out}{ret or ''}"})
+    rows.sort(key=lambda r: r[0])
+    if rows and rows[0][0] < 10 ** 9:
+        rows[0] = (rows[0][0], rows[0][1] + "  ⭐ cheapest")
+    lines = [f"✈️ <b>{e(' or '.join(names))}?</b> The cheapest trip to each from {e(origin)} "
+             + ("(one way)" if stay is None else "(return, about a week)" if stay == 7 and "days" not in slots
+                else f"(return, {stay} days)"), ""] + [r for _, r in rows]
+    if keys:
+        buttons["reply_markup"] = {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+        lines += ["", f"Tap one to see its flights, or say \"{e(names[0])} in March\" for other dates."]
+    for key in ("dest", "mode", "flex_from", "flex_to", "flex_range"):  # the next message starts from their pick
+        slots.pop(key, None)
+    slots["done"] = True
+    history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": f"{origin} → {' or '.join(names)} · compare",
+                       "found": len(keys), "cheapest": rows[0][0] if keys else None})
+    del history[50:]
+    return "\n".join(lines), True
+
+
 def promo_reply(chat_id, slots, s, buttons):
     """🎁 the cheapest real fares for the next 6 months (or a country's cheapest cities) + sales found on the web."""
     e, cur = html.escape, s["currency"]
@@ -2497,7 +2583,7 @@ def handle(token, msg, s):
                 trip_words = _DATE_RE.search(low) or any(cue == "dest" for _, _, cue in here)  # "perth 8 dec" is a trip
                 if len({code for _, code, _ in here}) == 1 and not PROMO_RE.search(low) and not trip_words:
                     remember_home(chat_id, here[0][1])
-                    if slots.get("mode") == "promo":  # they asked for deals: show them now (keep "to bali" / "china")
+                    if slots.get("mode") in ("promo", "compare"):  # show what they asked for now (keep "to bali" / "china")
                         slots["origin"] = here[0][1]
                     else:
                         trips[chat_id] = {}
@@ -2530,6 +2616,8 @@ def handle(token, msg, s):
                     buttons["reply_markup"] = {"inline_keyboard": [[{"text": "📄 PDF", "callback_data": "file:pdf"},
                                                                     {"text": "📝 Word", "callback_data": "file:docx"}]]
                                                                   + next_steps(slots, skip="t")["inline_keyboard"]}
+            elif slots.get("choices"):  # "sapporo or switzerland"
+                reply, as_html = compare_reply(chat_id, slots, s, buttons)
             elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
                 buttons["reply_markup"] = MENU

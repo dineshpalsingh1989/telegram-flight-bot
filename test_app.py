@@ -1263,6 +1263,29 @@ with mock.patch.object(app, "tg", side_effect=fake_tg):
     app.handle_button("t", {"id": "q", "data": "file:pdf", "message": {"chat": {"id": 1974}}}, s_ai)
 assert "expired" in sent[-1][1]["text"]
 
+# real chat: "Sapporo or Switzerland" was read as a flight FROM Sapporo; now both are compared from home
+zurich = {"destinations": [{"name": "Zürich", "country": "Switzerland", "destination_airport": {"code": "ZRH"},
+                            "start_date": "2027-01-14", "end_date": "2027-01-20", "flight_price": 5436, "number_of_stops": 1}]}
+cts = {"prices": [{"outbound_date": "2027-01-12", "return_date": "2027-01-19", "price": 2345},
+                  {"outbound_date": "2027-01-20", "return_date": "2027-01-27", "price": 2999}]}
+urls = []
+def by_engine_or(url, *a, **k):
+    urls.append(url)
+    return zurich if "travel_explore" in url else cts if "calendar" in url else {}
+assert "choices" not in u("kl, perth") and u("kl to bali or phuket")["origin"] == "KUL", "a trip stays a trip"
+app.trips.pop(2101, None)
+app.homes.pop("2101", None)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine_or):
+    app.handle("t", {"chat": {"id": 2101}, "text": "Sapporo or Switzerland. Please find cheapest flight in 2027"}, s)
+    assert "Which city do you fly from" in sent[-1][1]["text"] and not urls, "no home yet: asked first"
+    app.handle("t", {"chat": {"id": 2101}, "text": "From Kuala Lumpur"}, s)
+r, keys = sent[-1][1]["text"], sent[-1][1]["reply_markup"]["inline_keyboard"]
+assert "Sapporo or Switzerland?" in r and "from KUL" in r and r.index("2,345") < r.index("5,436"), r
+assert "Switzerland (Zürich)" in r and "⭐ cheapest" in r.split("\n")[2] and "Deals CTS" not in r, r
+assert keys[0][0]["callback_data"] == "fKULCTS2027-01-122027-01-19" and keys[0][1]["callback_data"].startswith("fKULZRH")
+assert any("departure_id=KUL&arrival_id=CTS" in x for x in urls) and any("arrival_area_id=%2Fm%2F06mzp" in x for x in urls)
+assert app.trips[2101]["origin"] == "KUL" and "choices" not in app.trips[2101] and "dest" not in app.trips[2101]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
