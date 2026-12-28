@@ -1086,6 +1086,23 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
     app.handle_button("t", {"id": "q", "data": "hPER2027-01-152027-01-20", "message": {"chat": {"id": 1987}}}, s)
 assert "Hotels in Perth" in sent[-1][1]["text"] and "5 nights" in sent[-1][1]["text"], sent[-1][1]["text"]
 
+# dashboard 🔔: customers who first messaged after "Mark all as seen"
+app.seen_file().unlink(missing_ok=True)
+assert app.new_customers() == [] and app.seen_file().exists(), "first time: nobody counts as new"
+app.write_json(app.seen_file(), {"seen": "2000-01-01 00:00:00"})
+assert len(app.new_customers()) == len(app.load_users()) > 0
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert f'id="newcount">{len(app.load_users())}<' in dash and "open chat" in dash and 'action="/seen"' in dash
+app.mark_seen()
+assert app.new_customers() == []
+d.headers, d.path = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell"
+d.do_GET()
+assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")

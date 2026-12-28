@@ -2600,9 +2600,34 @@ button.small{{min-height:32px;padding:0 12px;background:#64748b;font-size:14px}}
 th{{text-align:left;font-size:13px;color:#475569}} th,td{{padding:8px 6px;border-bottom:1px solid #e8edf4}} .n{{text-align:right}}
 a{{color:#0b5cd5}}
 @media(max-width:600px){{.opt{{grid-template-columns:1fr auto}}.opt .price{{grid-column:1/-1}}}}
+.hr{{display:flex;align-items:center;gap:14px}}
+.bell{{position:relative}} .bell summary{{list-style:none;cursor:pointer;font-size:28px;padding:4px 8px;border-radius:999px}}
+.bell summary::-webkit-details-marker{{display:none}} .bell summary:focus-visible{{outline:3px solid #7cc4ff}}
+.badge{{position:absolute;top:-4px;right:-6px;min-width:22px;height:22px;padding:0 6px;border-radius:999px;background:#ef4444;
+color:#fff;font:700 13px/22px system-ui,sans-serif;text-align:center}} .badge:empty{{display:none}}
+.drop{{position:absolute;right:0;top:48px;z-index:9;width:min(360px,90vw);background:#fff;color:#0f172a;border-radius:12px;
+box-shadow:0 12px 40px #0004;padding:16px}} .drop h3{{margin:0 0 10px;font-size:17px}}
+.drop .u{{padding:8px 0;border-top:1px solid #e2e8f0;font-size:14px}}
 </style></head><body>
 <header><div><h1>Flight search bot</h1><p class="sub">Admin dashboard · only you can open this page</p></div>
-<div class="pill"><span class="dot"></span><span>{bot}</span></div></header>
+<div class="hr"><details class="bell"><summary aria-label="New customers">🔔<span class="badge" id="newcount">{new_count}</span></summary>
+<div class="drop"><h3>New customers</h3>{new_rows}
+<form method="post" action="/seen" style="margin-top:12px"><button class="small">Mark all as seen</button></form></div></details>
+<div class="pill"><span class="dot"></span><span>{bot}</span></div></div></header>
+<script>
+// check for new customers every 30 s without reloading the page (forms keep what you typed)
+const base = document.title;
+async function bell() {{
+  try {{
+    const n = (await (await fetch("/bell")).json()).count;
+    const b = document.getElementById("newcount");
+    if (n > Number(b.textContent || 0)) b.closest("details").querySelector(".drop h3").textContent = "New customers (refresh to see who)";
+    b.textContent = n || "";
+    document.title = n ? `(${{n}}) ${{base}}` : base;
+  }} catch (e) {{}}
+}}
+bell(); setInterval(bell, 30000);
+</script>
 <main>
 <section class="side"><h2>Settings</h2>{saved}
 <form method="post" action="/settings">
@@ -2702,6 +2727,24 @@ dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}} d
 <section>{lines}</section></main></body></html>"""
 
 
+def seen_file():  # when you last cleared the 🔔 on the dashboard (looked up each time: tests move USERS_DIR)
+    return USERS_DIR / "dashboard_seen.json"
+
+
+def new_customers():
+    """Customers who first messaged the bot after you last pressed "Mark all as seen", newest first."""
+    seen = read_json(seen_file(), {}).get("seen")
+    if not seen:  # first time: only customers from now on count as new
+        mark_seen()
+        return []
+    return [u for u in load_users() if u.get("first_seen", "") > seen]
+
+
+def mark_seen():
+    USERS_DIR.mkdir(exist_ok=True)
+    write_json(seen_file(), {"seen": time.strftime("%Y-%m-%d %H:%M:%S")})
+
+
 class Dashboard(BaseHTTPRequestHandler):
     def page(self, result="", form=None, saved=False, teach_msg=""):
         s, form = load_settings(), form or {}
@@ -2727,7 +2770,13 @@ class Dashboard(BaseHTTPRequestHandler):
                         f"<td>about {alerts} SerpApi searches a day (1 per alert, max {ALERTS_PER_CUSTOMER} per customer, "
                         f"{ALERT_DAYS} days)</td></tr>")
         health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
-        body = PAGE.format(health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
+        new = new_customers()
+        new_rows = "".join(
+            f'<div class="u"><b>{esc(u.get("name") or "Chat " + str(u["id"]))}</b>'
+            f'{esc(" @" + u["username"]) if u.get("username") else ""}<br><small>first message {esc(u.get("first_seen", ""))}'
+            f' · <a href="/user?id={esc(u["id"])}">open chat</a></small></div>' for u in new[:10]) \
+            or '<div class="u"><small>No new customers since you last looked.</small></div>'
+        body = PAGE.format(new_count=len(new) or "", new_rows=new_rows, health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
@@ -2785,6 +2834,12 @@ class Dashboard(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path == "/":
             return self.page(saved=query == "saved=1")
+        if path == "/bell":  # polled by the page every 30 s
+            body = json.dumps({"count": len(new_customers())}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return self.wfile.write(body)
         chat_id = urllib.parse.parse_qs(query).get("id", [""])[0]
         if path != "/user" or not re.fullmatch(r"-?\d{1,20}", chat_id):
             return self.send_error(404)
@@ -2848,6 +2903,11 @@ class Dashboard(BaseHTTPRequestHandler):
             forget(form.get("word", ""))
             self.send_response(303)
             self.send_header("Location", "/#brain")
+            self.end_headers()
+        elif self.path == "/seen":
+            mark_seen()
+            self.send_response(303)
+            self.send_header("Location", "/")
             self.end_headers()
         elif self.path == "/health":
             check_health(load_settings())
