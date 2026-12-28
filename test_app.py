@@ -1142,9 +1142,63 @@ dash = d.wfile.write.call_args[0][0].decode()
 assert f'id="newcount">{len(app.load_users())}<' in dash and "open chat" in dash and 'action="/seen"' in dash
 app.mark_seen()
 assert app.new_customers() == []
-d.headers, d.path = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell"
+d.headers, d.path, d.client_address = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell", ("127.0.0.1", 5000)
 d.do_GET()
-assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}
+assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}, "the Pi's watchdog polls /bell from the Pi itself"
+
+# dashboard login: a hashed password, a signed cookie, and nothing shown without it
+h = app.hash_password("secret123")
+assert "secret123" not in h and app.check_password("secret123", h) and not app.check_password("wrong", h)
+assert not app.check_password("x", "") and not app.check_password("x", "zz$broken")
+s_login = dict(s, dashboard_user="dinesh", dashboard_pass=h)
+cookie = app.session_cookie(s_login).split(";")[0]
+assert app.session_ok(cookie, s_login) and not app.session_ok(None, s_login) and not app.session_ok("tm_session=1.x", s_login)
+assert not app.session_ok(app.session_cookie(s_login, days=-1).split(";")[0], s_login), "an old cookie has run out"
+assert not app.session_ok(cookie, dict(s_login, dashboard_pass=app.hash_password("newpass99"))), "new password signs everyone out"
+def get(path, cookie=None, ip="192.168.0.5", settings=s_login):
+    d = app.Dashboard.__new__(app.Dashboard)
+    d.wfile, d.send_response, d.send_header, d.end_headers, d.send_error = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    d.headers, d.path, d.client_address = {"Host": f"127.0.0.1:{app.PORT}", **({"Cookie": cookie} if cookie else {})}, path, (ip, 5000)
+    with mock.patch.object(app, "load_settings", return_value=settings):
+        d.do_GET()
+    return d
+d = get("/")
+page = d.wfile.write.call_args[0][0].decode()
+assert "Sign in" in page and 'action="/login"' in page and "gemini" not in page.lower(), "no keys before signing in"
+assert "Create your login" in get("/", settings=s).wfile.write.call_args[0][0].decode(), "no login yet: make one"
+get("/bell").send_error.assert_called_with(401)
+d = get("/", cookie)
+page = d.wfile.write.call_args[0][0].decode()
+assert 'class="kpis"' in page and "Signed in as <b>dinesh</b>" in page and h not in page, "signed in: the dashboard, never the hash"
+def post(path, body, cookie=None, settings=s_login):
+    d = app.Dashboard.__new__(app.Dashboard)
+    d.wfile, d.send_response, d.send_header, d.end_headers, d.send_error = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+    raw = urllib.parse.urlencode(body).encode()
+    d.headers = {"Host": f"127.0.0.1:{app.PORT}", "Content-Length": str(len(raw)), **({"Cookie": cookie} if cookie else {})}
+    d.path, d.client_address, d.rfile = path, ("192.168.0.5", 5000), io.BytesIO(raw)
+    with mock.patch.object(app, "load_settings", return_value=dict(settings)), mock.patch.object(app, "save_settings") as saved, \
+         mock.patch.object(app.time, "sleep"):
+        d.do_POST()
+    return d, saved
+d, _ = post("/login", {"user": "dinesh", "password": "secret123"})
+assert any(c.args[0] == "Set-Cookie" and "HttpOnly" in c.args[1] for c in d.send_header.call_args_list), "right password: signed in"
+app._login_fails.clear()
+d, _ = post("/login", {"user": "dinesh", "password": "nope"})
+assert "Wrong username or password" in d.wfile.write.call_args[0][0].decode() and len(app._login_fails) == 1
+app._login_fails[:] = [app.time.time()] * 10
+d, _ = post("/login", {"user": "dinesh", "password": "secret123"})
+assert "Too many" in d.wfile.write.call_args[0][0].decode(), "10 wrong tries lock the login"
+app._login_fails.clear()
+d, saved = post("/settings", {"currency": "AUD"})
+d.send_error.assert_called_with(403); assert not saved.called, "no cookie: no changes"
+d, saved = post("/setup", {"user": "me", "password": "longpass1", "again": "longpass1"}, settings=s)
+assert app.check_password("longpass1", saved.call_args[0][0]["dashboard_pass"])
+d, saved = post("/setup", {"user": "me", "password": "longpass1", "again": "longpass1"})
+assert not saved.called, "once a login exists, /setup can't replace it"
+d, saved = post("/password", {"user": "dinesh", "current": "secret123", "new": "brandnew1", "again": "brandnew1"}, cookie)
+assert app.check_password("brandnew1", saved.call_args[0][0]["dashboard_pass"])
+d, saved = post("/password", {"user": "dinesh", "current": "wrong", "new": "brandnew1", "again": "brandnew1"}, cookie)
+assert not saved.called
 
 # Gemini table: every free model listed as a backup, with whether it can answer now
 app._resting.clear()

@@ -6,9 +6,10 @@ Telegram:  chat normally ("cheapest flight KL to Perth next Friday") - a Gemini 
            /reset                                forget the conversation
 Data: SerpApi Google Flights (https://serpapi.com/google-flights-api). AI: Gemini API (pip install google-genai).
 """
-import base64, zlib, difflib, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, zlib, difflib, hashlib, hmac, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
@@ -18,7 +19,7 @@ from google.genai import errors as genai_errors, types as genai_types
 from pydantic import BaseModel, Field
 
 PORT = 8000
-# DASHBOARD_LAN=192.168.0.116 (comma list): also open the dashboard to the home network at those addresses (no password!)
+# DASHBOARD_LAN=192.168.0.116 (comma list): also open the dashboard to the home network at those addresses (login required)
 LAN_NAMES = [x.strip() for x in os.environ.get("DASHBOARD_LAN", "").split(",") if x.strip()]
 OK_HOSTS = {f"{h}:{PORT}" for h in ["127.0.0.1", "localhost", *LAN_NAMES]}
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
@@ -1754,8 +1755,8 @@ def alert_every(left):
     return 1 if left is None or left >= 100 else 3 if left >= ALERT_RESERVE else None
 
 
-def today_rows():
-    """The Today panel: how much each feature was used today, counted from logs/events.jsonl."""
+def today_kinds():
+    """How many events of each kind today, and the newest text of each, from logs/events.jsonl."""
     day, kinds, last_of = time.strftime("%Y-%m-%d"), {}, {}
     try:
         for line in LOG_FILE.read_text("utf-8").splitlines()[-5000:]:
@@ -1765,6 +1766,12 @@ def today_rows():
                 last_of[e["kind"]] = e.get("text", "")
     except (OSError, ValueError):
         pass
+    return kinds, last_of
+
+
+def today_rows():
+    """The Today panel: how much each feature was used today, counted from logs/events.jsonl."""
+    kinds, last_of = today_kinds()
     deals = [p for p in load_users() if p.get("deals")]
     regions = {}
     for p in deals:
@@ -3476,50 +3483,91 @@ def check_health(s):
 
 # ---------- dashboard ----------
 
-PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Flight Bot</title>
-<meta name="viewport" content="width=device-width,initial-scale=1"><style>
+PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>TiketMurah AI · Dashboard</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/logo.png"><style>
+:root{{--navy:#0b2a5b;--blue:#0b5cd5;--amber:#ffb020;--bg:#f3f6fb;--line:#e3e9f2;--ink:#0f172a;--muted:#55657d}}
 *{{box-sizing:border-box;min-width:0}}
-body{{margin:0;background:#eef2f8;color:#0f172a;font:16px/1.5 system-ui,"Segoe UI",sans-serif}}
-header{{background:#0b2a5b;color:#fff;padding:20px max(4vw,16px);display:flex;flex-wrap:wrap;gap:16px;align-items:center;justify-content:space-between}}
-h1{{margin:0;font-size:28px;line-height:1.1}} h2{{margin:0 0 14px;font-size:22px}}
-.sub{{margin:2px 0 0;font-size:14px;color:#b9cbe8}}
-.pill{{display:flex;align-items:center;gap:10px;background:#12386f;border-radius:999px;padding:8px 16px;font-size:14px}}
+body{{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}}
+.app{{display:grid;grid-template-columns:240px minmax(0,1fr);min-height:100vh}}
+.nav{{position:sticky;top:0;height:100vh;overflow-y:auto;background:linear-gradient(180deg,#0b2a5b,#071d40);color:#cfe0ff;
+padding:22px 14px;display:flex;flex-direction:column;gap:2px;z-index:6}}
+.brand{{display:flex;gap:12px;align-items:center;padding:0 8px 22px;color:#fff}}
+.brand img{{width:42px;height:42px;border-radius:12px;flex:none}} .brand b{{display:block;font-size:17px;line-height:1.2}}
+.brand small{{color:#8fb0e0;font-size:12px}}
+.nav a{{display:block;padding:9px 12px;border-radius:10px;color:#cfe0ff;text-decoration:none;font-weight:500;
+border-left:3px solid transparent;transition:background .15s,color .15s}}
+.nav a:hover{{background:#ffffff14;color:#fff}} .nav a.on{{background:#ffffff1f;color:#fff;border-left-color:var(--amber)}}
+.nav a:focus-visible,.nav button:focus-visible{{outline:3px solid #7cc4ff;outline-offset:1px}}
+.out{{margin-top:auto;padding-top:16px}} .out p{{margin:0 0 8px 4px;font-size:13px;color:#8fb0e0}}
+.out button{{width:100%;background:#ffffff1a;font-weight:500}} .out button:hover{{background:#ffffff2e}}
+.top{{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:16px;padding:16px 32px;
+background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}}
+h1{{margin:0;font-size:22px;color:var(--navy)}} .top p{{margin:0;color:var(--muted);font-size:13px}}
+.hr{{display:flex;align-items:center;gap:14px}}
+.pill{{display:flex;align-items:center;gap:8px;background:#eef4ff;color:var(--navy);border-radius:999px;padding:7px 14px;font-size:14px;font-weight:600}}
 .dot{{width:10px;height:10px;border-radius:50%;background:{dot}}}
-main{{max-width:1240px;margin:0 auto;padding:28px max(4vw,16px) 48px;display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start}}
-.side{{flex:1 1 340px;max-width:420px}} .wide{{flex:999 1 560px;display:flex;flex-direction:column;gap:24px}}
-section{{background:#fff;border:1px solid #d6dee9;border-radius:12px;padding:24px}}
+main{{padding:28px 32px 56px;display:grid;gap:24px;grid-template-columns:repeat(2,minmax(0,1fr));max-width:1400px}}
+.full{{grid-column:1/-1}}
+.kpis{{grid-column:1/-1;display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;scroll-margin-top:90px}}
+.kpi{{background:#fff;border:1px solid var(--line);border-top:4px solid var(--blue);border-radius:14px;padding:14px 18px;box-shadow:0 1px 3px #0b2a5b12}}
+.kpi.good{{border-top-color:#16a34a}} .kpi.bad{{border-top-color:#dc2626}} .kpi.warn{{border-top-color:var(--amber)}}
+.kl{{display:block;font-size:12px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}}
+.kv{{display:block;font-size:28px;line-height:1.25;color:var(--navy);margin:4px 0 2px;font-variant-numeric:tabular-nums}}
+section{{background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px 24px;box-shadow:0 1px 3px #0b2a5b12;scroll-margin-top:90px}}
+h2{{margin:0 0 4px;font-size:18px;color:var(--navy)}}
 .f{{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}} label{{font-size:14px;font-weight:600}}
-input,select{{font:16px system-ui,sans-serif;padding:10px 12px;border:1px solid #b8c4d6;border-radius:8px;width:100%}}
-input:focus,button:focus-visible{{outline:3px solid #7cc4ff;outline-offset:1px}}
-small{{font-size:13px;color:#475569}} .two{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}}
-button{{min-height:44px;padding:0 22px;background:#0b5cd5;color:#fff;border:0;border-radius:8px;font:600 15px system-ui,sans-serif;cursor:pointer}}
+input,select,textarea{{font:15px "Segoe UI",system-ui,sans-serif;padding:10px 12px;border:1px solid #b8c4d6;border-radius:8px;width:100%;background:#fff}}
+input:focus,select:focus,button:focus-visible{{outline:3px solid #7cc4ff;outline-offset:1px}}
+small{{font-size:13px;color:var(--muted)}}
+.fields{{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:2px 24px;margin-top:14px}}
+.two{{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}}
+button{{min-height:44px;padding:0 22px;background:var(--blue);color:#fff;border:0;border-radius:8px;font:600 15px "Segoe UI",system-ui,sans-serif;cursor:pointer;transition:background .15s}}
 button:hover{{background:#0a4fb8}}
 .row{{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}} .row .f{{flex:1 1 120px;margin:0}}
-.ok{{background:#dcfce7;color:#14532d;padding:10px 14px;border-radius:8px;margin-bottom:14px;font-size:14px}}
+.ok{{background:#dcfce7;color:#14532d;padding:10px 14px;border-radius:8px;margin:10px 0 14px;font-size:14px}}
 .err{{background:#fee2e2;color:#7f1d1d;padding:10px 14px;border-radius:8px;margin-top:16px}}
 .head{{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin:22px 0 8px;font-weight:600}}
-.opt{{display:grid;grid-template-columns:minmax(96px,auto) minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 4px;border-top:1px solid #e2e8f0}}
-.price{{font-size:22px;font-weight:700;color:#0b2a5b;white-space:nowrap}} .meta{{font-size:14px;color:#334155}}
+.opt{{display:grid;grid-template-columns:minmax(96px,auto) minmax(0,1fr) auto;gap:16px;align-items:center;padding:14px 4px;border-top:1px solid var(--line)}}
+.price{{font-size:22px;font-weight:700;color:var(--navy);white-space:nowrap}} .meta{{font-size:14px;color:#334155}}
 .tag{{font-size:13px;font-weight:600;padding:4px 10px;border-radius:999px;white-space:nowrap;background:#fef3c7;color:#78350f}}
 .tag.d{{background:#dcfce7;color:#14532d}}
-.folder{{border:1px solid #d6dee9;border-radius:10px;margin:10px 0;padding:0 14px}}
-.folder summary{{cursor:pointer;padding:12px 0;font-weight:600}} .folder[open] summary{{border-bottom:1px solid #e2e8f0}}
-.count{{font-weight:400;color:#475569;font-size:14px;margin-left:6px}} .folder form:last-child{{margin:10px 0 14px}}
-button.small{{min-height:32px;padding:0 12px;background:#64748b;font-size:14px}}
-.scroll{{overflow-x:auto}} table{{width:100%;border-collapse:collapse;font-size:15px}}
-th{{text-align:left;font-size:13px;color:#475569}} th,td{{padding:8px 6px;border-bottom:1px solid #e8edf4}} .n{{text-align:right}}
-a{{color:#0b5cd5}}
-@media(max-width:600px){{.opt{{grid-template-columns:1fr auto}}.opt .price{{grid-column:1/-1}}}}
-.hr{{display:flex;align-items:center;gap:14px}}
-.bell{{position:relative}} .bell summary{{list-style:none;cursor:pointer;font-size:28px;padding:4px 8px;border-radius:999px}}
+.folder{{border:1px solid var(--line);border-radius:10px;margin:10px 0;padding:0 14px}}
+.folder summary{{cursor:pointer;padding:12px 0;font-weight:600}} .folder[open] summary{{border-bottom:1px solid var(--line)}}
+.count{{font-weight:400;color:var(--muted);font-size:14px;margin-left:6px}} .folder form:last-child{{margin:10px 0 14px}}
+button.small{{min-height:32px;padding:0 12px;background:#64748b;font-size:14px}} button.small:hover{{background:#475569}}
+.scroll{{overflow-x:auto;margin-top:12px;border:1px solid var(--line);border-radius:10px}}
+table{{width:100%;border-collapse:collapse;font-size:14px}}
+th{{text-align:left;font-size:12px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);background:#f6f8fc;white-space:nowrap}}
+th,td{{padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}} tr:last-child td{{border-bottom:0}}
+tbody tr:hover td,tr:hover td{{background:#f9fbff}} .n{{text-align:right;font-variant-numeric:tabular-nums}}
+a{{color:var(--blue)}} .nw td:nth-child(-n+2),.cust td:nth-last-child(-n+2){{white-space:nowrap}}
+.bell{{position:relative}} .bell summary{{list-style:none;cursor:pointer;font-size:24px;padding:4px 8px;border-radius:999px}}
 .bell summary::-webkit-details-marker{{display:none}} .bell summary:focus-visible{{outline:3px solid #7cc4ff}}
 .badge{{position:absolute;top:-4px;right:-6px;min-width:22px;height:22px;padding:0 6px;border-radius:999px;background:#ef4444;
 color:#fff;font:700 13px/22px system-ui,sans-serif;text-align:center}} .badge:empty{{display:none}}
-.drop{{position:absolute;right:0;top:48px;z-index:9;width:min(360px,90vw);background:#fff;color:#0f172a;border-radius:12px;
-box-shadow:0 12px 40px #0004;padding:16px}} .drop h3{{margin:0 0 10px;font-size:17px}}
-.drop .u{{padding:8px 0;border-top:1px solid #e2e8f0;font-size:14px}}
-</style></head><body>
-<header><div><h1>Flight search bot</h1><p class="sub">Admin dashboard · only you can open this page</p></div>
+.drop{{position:absolute;right:0;top:46px;z-index:9;width:min(360px,90vw);background:#fff;color:var(--ink);border:1px solid var(--line);
+border-radius:12px;box-shadow:0 12px 40px #0b2a5b33;padding:16px}} .drop h3{{margin:0 0 10px;font-size:16px}}
+.drop .u{{padding:8px 0;border-top:1px solid var(--line);font-size:14px}}
+hr{{border:0;border-top:1px solid var(--line);margin:22px 0}}
+@media(max-width:1100px){{main{{grid-template-columns:minmax(0,1fr)}}}}
+@media(max-width:820px){{.app{{grid-template-columns:minmax(0,1fr)}}
+.nav{{height:auto;flex-direction:row;align-items:center;overflow-x:auto;padding:8px 10px;gap:4px}}
+.brand{{padding:0 8px 0 2px}} .brand div{{display:none}} .nav>*{{flex:none}} .nav a{{white-space:nowrap;border-left:0;border-bottom:3px solid transparent;border-radius:8px}}
+.nav a.on{{border-bottom-color:var(--amber)}} .out{{margin:0 0 0 auto;padding:0}} .out p{{display:none}} .out button{{min-height:40px;white-space:nowrap}}
+.top{{position:static;padding:14px 16px}} main{{padding:16px;gap:16px}} section{{padding:18px 16px}}
+.opt{{grid-template-columns:1fr auto}} .opt .price{{grid-column:1/-1}}}}
+@media(prefers-reduced-motion:reduce){{*{{transition:none!important;scroll-behavior:auto!important}}}}
+html{{scroll-behavior:smooth}}
+</style></head><body><div class="app">
+<nav class="nav" aria-label="Dashboard sections">
+<div class="brand"><img src="/logo.png" alt=""><div><b>TiketMurah AI</b><small>Admin dashboard</small></div></div>
+<a href="#overview" class="on">Overview</a><a href="#health">Health</a><a href="#today">Today</a><a href="#customers">Customers</a>
+<a href="#searches">Searches</a><a href="#test">Test search</a><a href="#gemini">Gemini</a><a href="#brain">Brain</a>
+<a href="#unknown">Not understood</a><a href="#settings">Settings</a>
+<form method="post" action="/logout" class="out"><p>Signed in as <b>{user_name}</b></p><button>Sign out</button></form>
+</nav>
+<div>
+<header class="top"><div><h1>Dashboard</h1><p>{today_date} · Telegram cheap-flight bot</p></div>
 <div class="hr"><details class="bell"><summary aria-label="New customers">🔔<span class="badge" id="newcount">{new_count}</span></summary>
 <div class="drop"><h3>New customers</h3>{new_rows}
 <form method="post" action="/seen" style="margin-top:12px"><button class="small">Mark all as seen</button></form></div></details>
@@ -3529,7 +3577,9 @@ box-shadow:0 12px 40px #0004;padding:16px}} .drop h3{{margin:0 0 10px;font-size:
 const base = document.title;
 async function bell() {{
   try {{
-    const n = (await (await fetch("/bell")).json()).count;
+    const r = await fetch("/bell");
+    if (r.status === 401) return location.reload();  // signed out: show the login page
+    const n = (await r.json()).count;
     const b = document.getElementById("newcount");
     if (n > Number(b.textContent || 0)) b.closest("details").querySelector(".drop h3").textContent = "New customers (refresh to see who)";
     b.textContent = n || "";
@@ -3537,57 +3587,46 @@ async function bell() {{
   }} catch (e) {{}}
 }}
 bell(); setInterval(bell, 30000);
+// highlight the section on screen in the side menu
+addEventListener("DOMContentLoaded", () => {{
+  const links = [...document.querySelectorAll(".nav a")];
+  const io = new IntersectionObserver(es => es.forEach(e => {{
+    if (e.isIntersecting) links.forEach(a => a.classList.toggle("on", a.hash === "#" + e.target.id));
+  }}), {{rootMargin: "-20% 0px -70% 0px"}});
+  links.forEach(a => {{ const el = document.querySelector(a.hash); if (el) io.observe(el); }});
+}});
 </script>
 <main>
-<section class="side"><h2>Settings</h2>{saved}
-<form method="post" action="/settings">
-<div class="f"><label for="bt">Telegram bot token</label><input id="bt" name="bot_token" type="password" value="{bot_token}"><small>From @BotFather → /newbot</small></div>
-<div class="f"><label for="sk">SerpApi key</label><input id="sk" name="serpapi_key" type="password" value="{serpapi_key}"><small>From serpapi.com → Dashboard</small></div>
-<div class="two"><div class="f"><label for="cur">Currency</label><input id="cur" name="currency" value="{currency}" maxlength="3"></div>
-<div class="f"><label for="mr">Results per search</label><input id="mr" name="max_results" type="number" min="1" max="20" value="{max_results}"></div></div>
-<div class="f"><label><input type="checkbox" name="nearby_days" style="width:auto"{nearby_checked}> Also check cheaper days nearby</label>
-<small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
-<div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
-<div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
-<div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
-<div class="f"><label for="ow">Your Telegram chat ID (watchdog alerts)</label><input id="ow" name="owner_chat_id" value="{owner_chat_id}"><small>The watchdog on the Pi messages you here if the bot stops, lags, or leaves a customer waiting. Send "help" to the bot to see your chat ID.</small></div>
-<div class="f"><label for="tp">Travelpayouts token (optional, free)</label><input id="tp" name="travelpayouts_token" type="password" value="{travelpayouts_token}"><small>travelpayouts.com → Profile → API token. Price alerts are checked free with recent Aviasales prices; SerpApi only confirms a drop.</small></div>
-<div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
-<div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
-<small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
-<div class="f"><label for="ac">Allowed Telegram chat IDs</label><input id="ac" name="allowed_chat_ids" value="{allowed_chat_ids}">
-<small>Comma-separated. Empty = anyone can use the bot and spend your API credits. Message the bot to see your ID.</small></div>
-<button>Save settings</button></form></section>
-<div class="wide">
+<div class="kpis" id="overview">{kpis}</div>
 <section id="health"><h2>Health</h2>
 <p><small>Each key, checked with free calls. Something red? Paste a new key in Settings and save, or empty the
 box to switch that part off. The bot picks up new keys within 30 seconds, no restart needed.</small></p>
-<div class="scroll"><table><tr><th>Service</th><th>Status</th><th>Details</th></tr>{health_rows}</table></div>
+<div class="scroll"><table class="nw"><tr><th>Service</th><th>Status</th><th>Details</th></tr>{health_rows}</table></div>
 <form method="post" action="/health" style="margin-top:14px"><button>Check now</button> <small>{health_time}</small></form></section>
 <section id="today"><h2>Today</h2>
 <p><small>What customers used today (from the bot's log).</small></p>
 <div class="scroll"><table><tr><th>Feature</th><th>Today</th><th>Details</th></tr>{today_rows}</table></div></section>
-<section><h2>Test search</h2><form method="post" action="/search"><div class="row">
+<section id="customers" class="full"><h2>Customers</h2>
+<p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
+<div class="scroll"><table class="cust nw"><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
+<th>Login</th><th>Saved places</th><th>Price alerts</th><th>Deal alerts</th>
+<th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
+<section id="searches"><h2>Recent searches</h2><div class="scroll"><table>
+<tr><th>Time</th><th>Trip</th><th class="n">Options</th><th class="n">Cheapest</th></tr>{rows}</table></div></section>
+<section id="test"><h2>Test search</h2><form method="post" action="/search"><div class="row" style="margin-top:12px">
 <div class="f"><label for="o">From</label><input id="o" name="o" value="{f_o}" maxlength="3" required></div>
 <div class="f"><label for="d">To</label><input id="d" name="d" value="{f_d}" maxlength="3" required></div>
 <div class="f"><label for="od">Depart</label><input id="od" name="od" type="date" value="{f_od}" required></div>
 <div class="f"><label for="rd">Return (optional)</label><input id="rd" name="rd" type="date" value="{f_rd}"></div>
 <button>Search</button></div></form>{result}</section>
-<section><h2>Gemini use today</h2>
+<section id="gemini" class="full"><h2>Gemini use today</h2>
 <p><small>Which models answered and how many tokens they used. Free limits reset each day (4 pm Malaysia time).
 With Gemini model <b>Auto</b>, a model that fails, is busy or runs out hands over to the next free one at once
 (a busy one rests 5 minutes, then is tried again), so the customer still gets an answer and every model's free quota gets used.
 Saved in <code>ai_usage.json</code>.</small></p>
 <div class="scroll"><table><tr><th>Model</th><th class="n">Requests / free a day</th><th class="n">Tokens</th>
 <th class="n">Failed</th><th>Last</th><th>Now</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
-<section><h2>Recent searches</h2><div class="scroll"><table>
-<tr><th>Time</th><th>Trip</th><th class="n">Options</th><th class="n">Cheapest</th></tr>{rows}</table></div></section>
-<section><h2>Customers</h2>
-<p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
-<div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
-<th>Login</th><th>Saved places</th><th>Price alerts</th><th>Deal alerts</th>
-<th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
-<section id="brain"><h2>Brain: learned words</h2>
+<section id="brain" class="full"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
 dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
 <form method="post" action="/teach" class="row" style="margin-bottom:12px">
@@ -3601,10 +3640,124 @@ dates and times, in any language. Next time it understands them free, without Ge
 One Gemini request per language (3 for all).</small></div>
 <button>Study with Gemini</button></form>{study_state}
 <p><small>{brain_summary}</small></p>{brain_rows}</section>
-<section><h2>Messages the bot didn't understand</h2>
+<section id="unknown" class="full"><h2>Messages the bot didn't understand</h2>
 <p><small>What people typed that the free brain couldn't read. Use it to see which words or cities to teach it.</small></p>
 <div class="scroll"><table><tr><th>Time</th><th>Message</th><th>What happened</th></tr>{unknown_rows}</table></div></section>
-</div></main></body></html>"""
+<section id="settings" class="full"><h2>Settings</h2>{saved}
+<form method="post" action="/settings"><div class="fields">
+<div class="f"><label for="bt">Telegram bot token</label><input id="bt" name="bot_token" type="password" value="{bot_token}"><small>From @BotFather → /newbot</small></div>
+<div class="f"><label for="sk">SerpApi key</label><input id="sk" name="serpapi_key" type="password" value="{serpapi_key}"><small>From serpapi.com → Dashboard</small></div>
+<div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
+<div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
+<div class="f"><label for="tp">Travelpayouts token (optional, free)</label><input id="tp" name="travelpayouts_token" type="password" value="{travelpayouts_token}"><small>travelpayouts.com → Profile → API token. Price alerts are checked free with recent Aviasales prices; SerpApi only confirms a drop.</small></div>
+<div class="f"><label for="ow">Your Telegram chat ID (watchdog alerts)</label><input id="ow" name="owner_chat_id" value="{owner_chat_id}"><small>The watchdog on the Pi messages you here if a customer is left waiting. Send "help" to the bot to see your chat ID.</small></div>
+<div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
+<div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
+<div class="two"><div class="f"><label for="cur">Currency</label><input id="cur" name="currency" value="{currency}" maxlength="3"></div>
+<div class="f"><label for="mr">Results per search</label><input id="mr" name="max_results" type="number" min="1" max="20" value="{max_results}"></div></div>
+<div class="f"><label for="ac">Allowed Telegram chat IDs</label><input id="ac" name="allowed_chat_ids" value="{allowed_chat_ids}">
+<small>Comma-separated. Empty = anyone can use the bot and spend your API credits. Message the bot to see your ID.</small></div>
+<div class="f"><label><input type="checkbox" name="nearby_days" style="width:auto"{nearby_checked}> Also check cheaper days nearby</label>
+<small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
+<div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
+<small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
+</div><button>Save settings</button></form>
+<hr><h2 id="login">Dashboard login</h2>{pw_msg}
+<form method="post" action="/password"><div class="fields">
+<div class="f"><label for="pu">Username</label><input id="pu" name="user" value="{user_name}" autocomplete="username" required></div>
+<div class="f"><label for="pc">Current password</label><input id="pc" name="current" type="password" autocomplete="current-password" required></div>
+<div class="f"><label for="pn">New password</label><input id="pn" name="new" type="password" minlength="8" autocomplete="new-password" required><small>At least 8 characters.</small></div>
+<div class="f"><label for="pr">New password again</label><input id="pr" name="again" type="password" minlength="8" autocomplete="new-password" required></div>
+</div><button>Change login</button> <small>Forgot it? On the Pi run <code>python3 app.py reset-login</code>, then open the dashboard to make a new one.</small></form></section>
+</main></div></div></body></html>"""
+
+LOGIN_PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Sign in · TiketMurah AI</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/logo.png"><style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box;color:#0f172a;
+font:16px/1.5 "Segoe UI",system-ui,sans-serif;background:radial-gradient(circle at 20% 0%,#2a86ff,#0b5cd5 40%,#0b2a5b 85%)}}
+.card{{width:min(420px,100%);background:#fff;border-radius:20px;padding:32px;box-shadow:0 24px 60px #00000059}}
+.brand{{display:flex;gap:14px;align-items:center;margin-bottom:8px}} .brand img{{width:52px;height:52px;border-radius:14px}}
+h1{{margin:0;font-size:22px;color:#0b2a5b}} .sub{{margin:0;font-size:14px;color:#55657d}}
+label{{display:block;font-weight:600;font-size:14px;margin:16px 0 6px}}
+input{{width:100%;box-sizing:border-box;font:16px "Segoe UI",system-ui,sans-serif;padding:12px 14px;border:1px solid #b8c4d6;border-radius:10px}}
+input:focus,button:focus-visible{{outline:3px solid #7cc4ff;outline-offset:1px;border-color:#0b5cd5}}
+button{{width:100%;margin-top:24px;min-height:48px;border:0;border-radius:10px;background:#0b5cd5;color:#fff;
+font:600 16px "Segoe UI",system-ui,sans-serif;cursor:pointer;transition:background .15s}} button:hover{{background:#0a4fb8}}
+.err{{background:#fee2e2;color:#7f1d1d;padding:10px 14px;border-radius:10px;margin-top:16px;font-size:14px}}
+.note{{font-size:13px;color:#55657d;margin:18px 0 0}} .bar{{height:4px;width:56px;background:#ffb020;border-radius:4px;margin:18px 0 4px}}
+</style></head><body><main class="card">
+<div class="brand"><img src="/logo.png" alt=""><div><h1>{title}</h1><p class="sub">TiketMurah AI · admin dashboard</p></div></div>
+<div class="bar"></div>
+<form method="post" action="{action}">
+<label for="u">Username</label><input id="u" name="user" value="{user}" autocomplete="username" required autofocus>
+<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="{pw_kind}" {min} required>
+{again}<button>{button}</button></form>{err}
+<p class="note">{note}</p></main></body></html>"""
+
+
+# ---------- dashboard login ----------
+# The login lives in settings.json: dashboard_user and dashboard_pass (a salted PBKDF2 hash, never the password).
+# The session cookie is signed with that hash, so changing the password signs everyone out.
+SESSION_DAYS = 30
+WATCHDOG_PATHS = ("/bell", "/retry")  # the Pi's watchdog calls these from 127.0.0.1 without a login
+_login_fails = []  # times of wrong passwords: 10 in 10 minutes locks the login for a while
+
+
+def hash_password(pw, salt=None):
+    salt = salt or os.urandom(16).hex()
+    return salt + "$" + hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt), 200_000).hex()
+
+
+def check_password(pw, stored):
+    salt = (stored or "").partition("$")[0]
+    try:
+        return bool(salt) and hmac.compare_digest(hash_password(pw, salt), stored)
+    except ValueError:  # a broken hash in settings.json
+        return False
+
+
+def _sign(s, exp):
+    return hmac.new(s["dashboard_pass"].encode(), f"{s.get('dashboard_user', '')}|{exp}".encode(), "sha256").hexdigest()
+
+
+def session_cookie(s, days=SESSION_DAYS):
+    exp = str(int(time.time()) + days * 86400)
+    return f"tm_session={exp}.{_sign(s, exp)}; Max-Age={days * 86400}; Path=/; HttpOnly; SameSite=Strict"
+
+
+def session_ok(cookie, s):
+    if not s.get("dashboard_pass") or not cookie:
+        return False
+    try:
+        exp, _, sig = SimpleCookie(cookie)["tm_session"].value.partition(".")
+    except (KeyError, CookieError):
+        return False
+    return exp.isdigit() and int(exp) > time.time() and hmac.compare_digest(sig, _sign(s, exp))
+
+
+def too_many_tries():
+    now = time.time()
+    _login_fails[:] = [x for x in _login_fails if now - x < 600]
+    return len(_login_fails) >= 10
+
+
+def login_page(setup=False, user="", err=""):
+    esc = lambda v: html.escape(str(v), quote=True)
+    again = ('<label for="a">Password again</label>'
+             '<input id="a" name="again" type="password" autocomplete="new-password" minlength="8" required>') if setup else ""
+    return LOGIN_PAGE.format(
+        title="Create your login" if setup else "Sign in", action="/setup" if setup else "/login", user=esc(user),
+        pw_kind="new-password" if setup else "current-password", min='minlength="8"' if setup else "", again=again,
+        button="Create login" if setup else "Sign in", err=f'<div class="err" role="alert">{esc(err)}</div>' if err else "",
+        note=("First time here: pick a username and a password (8+ characters) to lock this dashboard. "
+              "Only a hash of the password is saved, in settings.json." if setup else
+              "Forgot it? On the Pi run <code>python3 app.py reset-login</code>, then open this page again."))
+
+
+def reset_login():
+    s = load_settings()
+    s.pop("dashboard_user", None), s.pop("dashboard_pass", None)
+    save_settings(s)
 
 
 def results_html(trip, options, link, ret, s):
@@ -3633,10 +3786,11 @@ def user_page(chat_id, done=""):
     facts = [("Chat ID", p["id"]), ("Telegram", "@" + p["username"] if p.get("username") else "-"),
              ("Flies from", homes.get(chat_id, "-")), ("Language", p.get("language") or "-"),
              ("Messages", p.get("messages", 0)), ("First seen", p.get("first_seen", "-")), ("Last seen", p.get("last_seen", "-"))]
-    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(p.get('name') or chat_id)} · Flight Bot</title>
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>{esc(p.get('name') or chat_id)} · TiketMurah AI</title><link rel="icon" href="/logo.png">
 <meta name="viewport" content="width=device-width,initial-scale=1"><style>
 body{{margin:0;background:#eef2f8;color:#0f172a;font:16px/1.5 system-ui,"Segoe UI",sans-serif}}
-header{{background:#0b2a5b;color:#fff;padding:20px max(4vw,16px)}} header a{{color:#b9cbe8}} h1{{margin:4px 0 0;font-size:26px}}
+header{{background:linear-gradient(90deg,#0b2a5b,#0b5cd5);color:#fff;padding:20px max(4vw,16px)}} header a{{color:#cfe0ff}}
+button{{min-height:44px;padding:0 20px;background:#0b5cd5;color:#fff;border:0;border-radius:8px;font:600 15px "Segoe UI",system-ui,sans-serif;cursor:pointer}} h1{{margin:4px 0 0;font-size:26px}}
 main{{max-width:820px;margin:0 auto;padding:24px 16px 48px}} section{{background:#fff;border:1px solid #d6dee9;border-radius:12px;padding:20px;margin-bottom:20px}}
 dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}} dt{{font-weight:600;color:#475569}} dd{{margin:0}}
 .m{{max-width:80%;margin:8px 0;padding:10px 14px;border-radius:14px;white-space:pre-wrap;overflow-wrap:anywhere}}
@@ -3672,7 +3826,7 @@ def mark_seen():
 
 
 class Dashboard(BaseHTTPRequestHandler):
-    def page(self, result="", form=None, saved=False, teach_msg=""):
+    def page(self, result="", form=None, saved=False, teach_msg="", pw=""):
         s, form = load_settings(), form or {}
         rows = "".join(f"<tr><td>{h['time']}</td><td>{html.escape(h['trip'])}</td><td class=\"n\">{h['found']}</td>"
                        f"<td class=\"n\">{h['cheapest'] or '-'}</td></tr>" for h in history) \
@@ -3711,12 +3865,29 @@ class Dashboard(BaseHTTPRequestHandler):
             f'{esc(" @" + u["username"]) if u.get("username") else ""}<br><small>first message {esc(u.get("first_seen", ""))}'
             f' · <a href="/user?id={esc(u["id"])}">open chat</a></small></div>' for u in new[:10]) \
             or '<div class="u"><small>No new customers since you last looked.</small></div>'
-        body = PAGE.format(new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
+        users, (kinds, _) = load_users(), today_kinds()
+        n_ok, n_bad = sum(h["ok"] is True for h in health.values()), sum(h["ok"] is False for h in health.values())
+        running = status["bot"].startswith("running")
+        kpis = [("Bot", "Online" if running else "Offline", status["bot"], "good" if running else "bad"),
+                ("Services", f"{n_ok} / {n_ok + n_bad}" if health else "-", f"{n_bad} need a look" if n_bad else "all working",
+                 "bad" if n_bad else "good"),
+                ("Customers", len(users), f"{len(new)} new since you looked" if new else "no new ones", "warn" if new else ""),
+                ("SerpApi today", kinds.get("serpapi", 0), (health.get("SerpApi") or {}).get("detail", "searches used")[:70], ""),
+                ("Price alerts", alerts, "active", ""),
+                ("Gemini today", sum(u["calls"] for u in today.values()), f"{sum(u['tokens'] for u in today.values()):,} tokens", "")]
+        pw_msg = {"ok": '<div class="ok">Login changed.</div>',
+                  "bad": '<div class="err" role="alert">Not changed: the current password is wrong, or the new ones '
+                         "don't match or are shorter than 8 characters.</div>"}.get(pw, "")
+        body = PAGE.format(
+            kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
+                         for k, v, sub, tone in kpis),
+            user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
+            new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
             bot=esc(status["bot"]), dot="#3ddc84" if status["bot"].startswith("running") else "#f87171",
-            saved='<div class="ok">Settings saved.</div><script>history.replaceState(null, "", "/")</script>' if saved else "", result=result, rows=rows,
+            saved='<div class="ok">Settings saved.</div><script>history.replaceState(null, "", "/#settings")</script>' if saved else "", result=result, rows=rows,
             unknown_rows="".join(f"<tr><td>{esc(u['time'])}</td><td>{esc(u['text'])}</td><td>{esc(u['next'])}</td></tr>"
                                  for u in unknown) or '<tr><td colspan="3"><small>Nothing yet.</small></td></tr>',
             teach_msg=teach_msg, nearby_checked=" checked" if s.get("nearby_days") else "", ai_always_checked=" checked" if s.get("ai_always") else "", meaning_options="".join(f'<option value="{m}">' for m in MEANINGS),
@@ -3747,11 +3918,11 @@ class Dashboard(BaseHTTPRequestHandler):
                 f"<td>{esc('; '.join(a['origin'] + '→' + a['dest'] + ' < ' + format(a['target'], ',') for a in alerts_of(p['id'])) or '-')}</td>"
                 f"<td>{esc(', '.join(_REGION_NAME.get(r, r) for r in p.get('deals', [])) or '-')}</td>"
                 f"<td class=\"n\">{esc(p.get('messages', 0))}</td><td>{esc(p.get('last_seen', ''))}</td>"
-                f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in load_users())
-            or '<tr><td colspan="8"><small>No one yet.</small></td></tr>',
+                f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in users)
+            or '<tr><td colspan="12"><small>No one yet.</small></td></tr>',
             f_o=esc(form.get("o", "KUL")), f_d=esc(form.get("d", "PER")),
             f_od=esc(form.get("od", "")), f_rd=esc(form.get("rd", "")),
-            **{k: esc(v) for k, v in s.items()})
+            **{k: esc(v) for k, v in s.items() if k not in ("dashboard_user", "dashboard_pass")})
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
@@ -3764,12 +3935,46 @@ class Dashboard(BaseHTTPRequestHandler):
             return False
         return True
 
+    def signed_in(self, s):
+        if self.path.partition("?")[0] in WATCHDOG_PATHS and self.client_address[0] == "127.0.0.1":
+            return True
+        return session_ok(self.headers.get("Cookie"), s)
+
+    def html(self, body, cookie=None):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+        self.wfile.write(body.encode())
+
+    def go(self, where, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", where)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
     def do_GET(self):
         if not self.local_only():
             return
         path, _, query = self.path.partition("?")
+        if path == "/logo.png":  # the brand picture, also on the login page
+            body = (Path(__file__).parent / "assets" / "brand" / "avatar.png").read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Cache-Control", "max-age=86400")
+            self.end_headers()
+            return self.wfile.write(body)
+        s = load_settings()
+        if not self.signed_in(s):
+            if path == "/bell":
+                return self.send_error(401)
+            return self.html(login_page(setup=not s.get("dashboard_pass")))
         if path == "/":
-            return self.page(saved=query == "saved=1")
+            q = urllib.parse.parse_qs(query)
+            return self.page(saved="saved" in q, pw=q.get("pw", [""])[0])
         if path == "/bell":  # polled by the page every 30 s
             body = json.dumps({"count": len(new_customers())}).encode()
             self.send_response(200)
@@ -3795,6 +4000,39 @@ class Dashboard(BaseHTTPRequestHandler):
         except ValueError:
             return self.send_error(400)
         form = {k: v[0].strip() for k, v in urllib.parse.parse_qs(self.rfile.read(length).decode()).items()}
+        s = load_settings()
+        if self.path == "/setup":  # first visit: no login yet, so the first person here makes one
+            if s.get("dashboard_pass"):
+                return self.go("/")
+            user, pw = form.get("user", "")[:40], form.get("password", "")
+            if not user or len(pw) < 8 or pw != form.get("again"):
+                return self.html(login_page(True, user, "Pick a username, and type the same password (8+ characters) twice."))
+            s["dashboard_user"], s["dashboard_pass"] = user, hash_password(pw)
+            save_settings(s)
+            record("login", "dashboard login created")
+            return self.go("/", session_cookie(s))
+        if self.path == "/login":
+            if too_many_tries():
+                return self.html(login_page(False, form.get("user", ""), "Too many wrong passwords. Wait 10 minutes and try again."))
+            if s.get("dashboard_pass") and hmac.compare_digest(form.get("user", "").encode(), s.get("dashboard_user", "").encode()) \
+                    and check_password(form.get("password", ""), s["dashboard_pass"]):
+                return self.go("/", session_cookie(s))
+            _login_fails.append(time.time())
+            record("problem", "dashboard: wrong username or password")
+            time.sleep(1)
+            return self.html(login_page(not s.get("dashboard_pass"), form.get("user", ""), "Wrong username or password."))
+        if not self.signed_in(s):
+            return self.send_error(403)
+        if self.path == "/logout":
+            return self.go("/", "tm_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")
+        if self.path == "/password":
+            new = form.get("new", "")
+            if not check_password(form.get("current", ""), s["dashboard_pass"]) or len(new) < 8 \
+                    or new != form.get("again") or not form.get("user"):
+                return self.go("/?pw=bad#login")
+            s["dashboard_user"], s["dashboard_pass"] = form["user"][:40], hash_password(new)
+            save_settings(s)
+            return self.go("/?pw=ok#login", session_cookie(s))
         if self.path == "/settings":
             s = load_settings()
             for k in DEFAULTS:
@@ -3810,7 +4048,7 @@ class Dashboard(BaseHTTPRequestHandler):
             save_settings(s)
             check_health(s)  # a swapped key shows green or red straight away
             self.send_response(303)
-            self.send_header("Location", "/?saved=1")
+            self.send_header("Location", "/?saved=1#settings")
             self.end_headers()
         elif self.path == "/teach":
             word = learn(form.get("word"), form.get("means"), "you")
@@ -3945,6 +4183,10 @@ if __name__ == "__main__":
     import sys
     if sys.argv[1:2] == ["report"]:  # the monitor: what happened, from the logs (works while the bot runs)
         print(report(float(sys.argv[2]) if len(sys.argv) > 2 else 24))
+        raise SystemExit
+    if sys.argv[1:2] == ["reset-login"]:  # forgot the dashboard password: the next visit makes a new login
+        reset_login()
+        print("Dashboard login removed. Open the dashboard to create a new one.")
         raise SystemExit
     record("start", f"bot and dashboard started on port {PORT}")
     threading.Thread(target=bot_loop, daemon=True).start()

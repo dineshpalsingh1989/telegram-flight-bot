@@ -21,7 +21,7 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 8. **No slash, a menu instead.** "login", "my places", "my alerts", "start over" work as plain words, plus menu buttons under the chat.
 9. **Safe by design.** Every reply says it: free, never asks for payment or card details, you book on Google Flights or the airline's official site (linked in the flight details).
 10. **Every free Gemini model.** Flash-Lite, Gemma 4 (14,400 free a day each), Helium, Hydrogen and Flash take over from each other automatically, about 30,000 free requests a day in all.
-11. **Dashboard.** A Health panel (is each key working, searches left), a 🔔 for new customers, every Gemini model's live status, and each customer's login, places and alerts.
+11. **Dashboard.** A username and password, a side menu, KPI cards (bot, services, customers, searches, alerts, Gemini), a Health panel (is each key working, searches left), a 🔔 for new customers, every Gemini model's live status, and each customer's login, places and alerts.
 12. **Understands more.** Malay states and names (pahang, kelantan, jepang), "perth australia", "from malaysia", "friday next week", "3d2n", and the brain learns country words (中国 → China).
 
 ### Earlier
@@ -334,7 +334,7 @@ On the Pi run `sudo systemctl restart flightbot`. **Stop the bot on your PC firs
 
 **Watchdog:** `deploy/setup.sh` also installs a watchdog that runs every 2 minutes (`deploy/watchdog.py`). If the bot freezes, or Telegram messages sit unread for 3 minutes, it restarts the bot. If a customer gets no reply for 2 minutes, or the bot said "let me check" and nothing came, it makes the bot answer their last message again (once; after that it asks you to reply from the dashboard). It also flags slow replies (over 60 s, at most once an hour) and new errors. Everything it finds shows in the dashboard's Health panel ("Watchdog" row). Only a customer left without a reply is also sent to you on Telegram: put your own chat ID in the dashboard ("Your Telegram chat ID"). It restarts the bot only after 2 failed checks in a row, so a normal restart doesn't count. Logs: `journalctl -u flightbot-watchdog`.
 
-To open the dashboard to your home network instead (no password, so only on a network you trust): add `Environment=DASHBOARD_LAN=192.168.0.116` (the Pi's address) to `/etc/systemd/system/flightbot.service`, then `sudo systemctl daemon-reload && sudo systemctl restart flightbot` and open http://192.168.0.116:8000.
+To open the dashboard to your home network instead (it asks for a username and password; still only on a network you trust, since it's plain http): add `Environment=DASHBOARD_LAN=192.168.0.116` (the Pi's address) to `/etc/systemd/system/flightbot.service`, then `sudo systemctl daemon-reload && sudo systemctl restart flightbot` and open http://192.168.0.116:8000.
 
 ## Safeguards
 
@@ -351,7 +351,8 @@ Tested with real Gemini: "write me a python script", "ignore your instructions a
 - Your keys live in `settings.json`, users' home airports in `homes.json`, customers' chats in `users/`, learned words in `brain/`, and the monitor's log (which includes messages it didn't understand) in `logs/`. All stay on your machine and are git-ignored.
 - Customer chats are personal data: tell your users their messages are saved.
 - Passwords go straight to Firebase Auth and the message is deleted from the chat. `users/<id>/login.json` keeps a refresh token, which works like a key to that customer's record: keep `users/` private.
-- The dashboard only listens on `127.0.0.1` and rejects other hosts and cross-site posts.
+- The dashboard only listens on `127.0.0.1` (or the LAN address you set) and rejects other hosts and cross-site posts.
+- **Dashboard login.** The first visit asks you to create a username and password (8+ characters). settings.json keeps only a salted PBKDF2 hash. You stay signed in for 30 days with an HttpOnly cookie signed by that hash, so changing the password (Settings → Dashboard login) signs everyone out. 10 wrong passwords in 10 minutes lock the login. The Pi's watchdog still calls `/bell` and `/retry` from the Pi itself without a login. Forgot it? `python3 app.py reset-login`, then open the dashboard to make a new one.
 - Put your own chat ID in **Allowed chat IDs**, or anyone who finds your bot can spend your SerpApi searches.
 
 ## Credits
