@@ -1566,6 +1566,14 @@ with mock.patch.object(app, "tg", side_effect=fake_tg):
     app.handle_button("t", {"id": "q", "data": "hc:0", "message": {"chat": {"id": 2601}}}, s)
 assert "expired" in sent[-1][1]["text"]
 
+# dashboard: the Today panel counts what customers used; the customers table shows deal alerts
+app.record("answered", "Is that return price?")
+app.record("hotel", "compared Cheap Inn: 3 sites")
+app.update_profile(2201, deals=["japan", "asia"])
+rows = app.today_rows()
+assert "Questions answered" in rows and "Is that return price?" in rows and "Hotel price comparisons" in rows, rows
+assert "Japan 2" in rows and "Asia 1" in rows, rows
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
