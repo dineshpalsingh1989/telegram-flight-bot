@@ -1,4 +1,5 @@
 """Run: python test_app.py  (no network, no keys needed)"""
+import zlib
 import re
 import json, tempfile
 from pathlib import Path
@@ -1452,6 +1453,54 @@ app.LOG_FILE = home / "logs" / "events.jsonl"
 row = app.watchdog_row()
 app.LOG_FILE = _saved_log
 assert "Watchdog" in row and "restarted it" in row and "KeyError" in row, row
+
+# the flights page: all results packed into the button link (after #), private chats only
+import base64 as _b64
+url = app.webapp_link("KUL → PER", [fake["best_flights"][0]] + fake["other_flights"], "https://www.google.com/travel/flights?x", None, "MYR")
+packed = url.split("#", 1)[1]
+data = json.loads(zlib.decompress(_b64.urlsafe_b64decode(packed + "=" * (-len(packed) % 4)), -15))
+assert data["t"] == "KUL → PER" and data["c"] == "MYR" and data["l"].startswith("https://www.google.com")
+assert data["f"][0][0] == 890 and data["f"][0][1] == "Malaysia Airlines" and data["f"][0][9:] == ["KUL", "PER"], data["f"][0]
+assert app.webapp_link("x", [fake["best_flights"][0]] * 30, "", None, "MYR", limit=len(app.WEBAPP_URL) + 60) is None, "too long: no button"
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 2401}, "text": "kl to perth 15 jan 2099 one way"}, s)
+    rows = sent[-1][1]["reply_markup"]["inline_keyboard"]
+    assert any(b.get("web_app", {}).get("url", "").startswith(app.WEBAPP_URL) for r in rows for b in r), rows
+    app.handle("t", {"chat": {"id": -2401}, "text": "kl to perth 15 jan 2099 one way"}, s)
+    assert not any("web_app" in b for r in sent[-1][1]["reply_markup"]["inline_keyboard"] for b in r), "groups: no Mini App"
+
+# promo fares (Travelpayouts special offers): the airline is always named
+offers_json = {"success": True, "data": [
+    {"airline_title": "Spring Airlines", "destination": "SHA", "destination_airport": "PVG", "destination_name": "Shanghai",
+     "departure_at": "2099-01-20T17:55:00+08:00", "price": 336},
+    {"airline_title": "AirAsia", "destination": "PER", "destination_airport": "PER", "destination_name": "Perth",
+     "departure_at": "2099-01-25T09:00:00+08:00", "price": 299},
+    {"airline_title": "Old", "destination_airport": "HAN", "departure_at": "2000-01-01T09:00:00", "price": 1}]}
+class _Resp(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+opened = []
+def fake_open(req, timeout=0):
+    opened.append(req.full_url)
+    return _Resp(json.dumps(offers_json).encode())
+app._offer_cache.clear()
+s_tp2 = dict(s, travelpayouts_token="tok")
+with mock.patch.object(app.urllib.request, "urlopen", side_effect=fake_open):
+    offers = app.special_offers("KUL", s_tp2, "MYR")
+    app.special_offers("KUL", s_tp2, "MYR")
+assert [o["airline"] for o in offers] == ["AirAsia", "Spring Airlines"] and len(opened) == 1, (offers, opened)
+assert "PROMO · Spring Airlines</b>: Kuala Lumpur → Shanghai" in app.offer_line(offers[1], "KUL", "MYR")
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 2402}, "text": "kl to perth 15 jan 2099 one way"}, s_tp2)
+msg = sent[-1][1]
+assert "PROMO · AirAsia" in msg["text"] and "299 MYR" in msg["text"], msg["text"][-300:]
+assert any(b.get("callback_data") == "fKULPER2099-01-25" for r in msg["reply_markup"]["inline_keyboard"] for b in r)
+app.trips[2403] = {"origin": "KUL"}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine4):
+    app.handle("t", {"chat": {"id": 2403}, "text": "any promo?"}, s_tp2)
+assert "Promo fares from Kuala Lumpur" in sent[-1][1]["text"] and "Spring Airlines" in sent[-1][1]["text"], sent[-1][1]["text"][-500:]
+app._offer_cache.clear()
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

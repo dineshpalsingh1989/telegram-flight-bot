@@ -6,7 +6,7 @@ Telegram:  chat normally ("cheapest flight KL to Perth next Friday") - a Gemini 
            /reset                                forget the conversation
 Data: SerpApi Google Flights (https://serpapi.com/google-flights-api). AI: Gemini API (pip install google-genai).
 """
-import difflib, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
+import base64, zlib, difflib, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -439,6 +439,30 @@ AIRLINE_SITES = {"AirAsia": "www.airasia.com", "AirAsia X": "www.airasia.com", "
                  "Vietnam Airlines": "www.vietnamairlines.com", "Korean Air": "www.koreanair.com",
                  "Turkish Airlines": "www.turkishairlines.com", "British Airways": "www.britishairways.com",
                  "KLM": "www.klm.com", "Lufthansa": "www.lufthansa.com", "Cebu Pacific": "www.cebupacificair.com"}
+
+
+# the flights page (a Telegram Mini App: docs/app/index.html on GitHub Pages)
+WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://dineshpalsingh1989.github.io/telegram-flight-bot/app/")
+
+
+def webapp_link(trip, options, link, ret, currency, limit=2000):
+    """All the results as a link to the flights page. The flights travel inside the link after "#" (packed small),
+    so they never reach any server. Fewer flights if it gets too long for a button; None if even 5 don't fit."""
+    rows = []
+    for o in options[:30]:
+        legs, p = o["flights"], option_parts(o, currency)
+        rows.append([o.get("price") or 0, p["airlines"], o.get("airline_logo") or legs[0].get("airline_logo", ""),
+                     p["dep"], legs[-1]["arrival_airport"]["time"], o.get("total_duration") or 0,
+                     len(o.get("layovers") or legs[:-1]), "" if p["stops"] == "direct" else p["stops"], p["numbers"],
+                     legs[0]["departure_airport"].get("id", ""), legs[-1]["arrival_airport"].get("id", "")])
+    for n in (30, 20, 12, 8, 5):
+        packer = zlib.compressobj(9, zlib.DEFLATED, -15)  # raw deflate: the page unpacks it with DecompressionStream
+        raw = json.dumps({"t": trip, "c": currency, "r": bool(ret), "l": link or "", "f": rows[:n]},
+                         ensure_ascii=False, separators=(",", ":")).encode()
+        url = WEBAPP_URL + "#" + base64.urlsafe_b64encode(packer.compress(raw) + packer.flush()).decode().rstrip("=")
+        if len(url) <= limit:
+            return url
+    return None
 
 
 def option_buttons(options, currency, sid):
@@ -1784,8 +1808,8 @@ def deals_text(origin, region, s, currency):
     return "\n".join(lines), {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
 
 
-def send_deals(token, chat_id, regions, s):
-    """One message per region; True if any was sent."""
+def send_deals(token, chat_id, regions, s, promos=False):
+    """One message per region (+ this week's promo fares, for the weekly send); True if any was sent."""
     origin = homes.get(str(chat_id))
     currency = user_currency(chat_id) or s["currency"]
     sent_any = False
@@ -1797,6 +1821,16 @@ def send_deals(token, chat_id, regions, s):
                    disable_web_page_preview=True)
                 sent_any = True
         except Exception:  # SerpApi out of searches, or they blocked the bot: try again next week
+            log_error()
+    offers = special_offers(origin, s, currency)[:4] if promos else []
+    if offers:  # with the weekly deals (not each time a region is added): this week's promo fares, airline named
+        try:
+            tg(token, "sendMessage", chat_id=chat_id, parse_mode="HTML", disable_web_page_preview=True,
+               text=f"🔥 <b>Promo fares from {html.escape(_CODE_NAME.get(origin, origin))} this week</b> "
+                    "(real fares, they sell out fast)\n" + "\n".join(offer_line(o, origin, currency) for o in offers)
+                    + "\n\nTap one to check it 👇",
+               reply_markup={"inline_keyboard": offer_keys(offers, origin)})
+        except Exception:
             log_error()
     return sent_any
 
@@ -1813,7 +1847,7 @@ def check_deals(s, hour=None):
             continue
         if p.get("deals"):  # not while SerpApi is nearly out: customers' own searches come first
             if alert_mode["every"] and p.get("deals_sent", "") <= (today - timedelta(days=DEALS_EVERY)).isoformat():
-                send_deals(s["bot_token"], chat_id, p["deals"], s)
+                send_deals(s["bot_token"], chat_id, p["deals"], s, promos=True)
                 update_profile(chat_id, deals_sent=today.isoformat())
                 record("deals", "weekly sent " + ",".join(p["deals"]), chat=chat_id)
         elif not p.get("deals_asked") and p.get("messages", 0) >= 2 and p.get("last_user", p.get("last_seen", "9")) < quiet:
@@ -2319,8 +2353,53 @@ def explore(origin, s, area=None):
         if ok:
             places.append({"name": str(d.get("name", code))[:40], "country": str(d.get("country", ""))[:40],
                            "code": code, "out": d["start_date"], "ret": d["end_date"], "price": int(d["flight_price"]),
-                           "stops": d.get("number_of_stops")})
+                           "stops": d.get("number_of_stops"), "airline": str(d.get("airline") or "")[:40]})
     return sorted(places, key=lambda x: x["price"])
+
+
+_offer_cache = {}  # (origin, currency, day) -> promo fares: one free call per city a day
+
+
+def special_offers(origin, s, currency):
+    """Promo fares from origin: Travelpayouts (Aviasales) special offers, real fares travellers found lately, with
+    the airline. Free with the Travelpayouts token; [] without it. [{dest, name, airline, out, price}], cheapest first."""
+    token = s.get("travelpayouts_token")
+    if not token or not origin:
+        return []
+    day = date.today().isoformat()
+    key = (origin, currency, day)
+    if key not in _offer_cache:
+        req = urllib.request.Request("https://api.travelpayouts.com/aviasales/v3/get_special_offers?" + urllib.parse.urlencode(
+            {"origin": origin, "currency": currency.lower()}), headers={"X-Access-Token": token})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = json.loads(r.read())
+        except Exception:  # a bonus: never hold up an answer over it (not cached, so it's tried again)
+            log_error()
+            return []
+        offers = []
+        for x in data.get("data") or []:
+            out, dest = str(x.get("departure_at", ""))[:10], str(x.get("destination_airport") or x.get("destination") or "")
+            if re.fullmatch(r"[A-Z]{3}", dest) and dest != origin and out > day and int(x.get("price") or 0) > 0:
+                offers.append({"dest": dest, "city": str(x.get("destination") or ""), "out": out, "price": int(x["price"]),
+                               "name": str(x.get("destination_name") or _CODE_NAME.get(dest, dest))[:30],
+                               "airline": str(x.get("airline_title") or x.get("airline") or "an airline")[:30]})
+        for old in [k for k in _offer_cache if k[2] != day]:
+            del _offer_cache[old]
+        _offer_cache[key] = sorted(offers, key=lambda o: (o["price"], o["out"]))
+    return _offer_cache[key]
+
+
+def offer_line(o, origin, currency):
+    e = html.escape
+    return (f"🎁 <b>PROMO · {e(o['airline'])}</b>: {e(_CODE_NAME.get(origin, origin))} → {e(o['name'])} on "
+            f"{nice_date(o['out'])[:-5]}, from <b>{o['price']:,} {e(currency)}</b> one way")
+
+
+def offer_keys(offers, origin):
+    keys = [{"text": f"🎁 {o['name'][:12]} · {o['price']:,}", "callback_data": f"f{origin}{o['dest']}{o['out']}"}
+            for o in offers]
+    return [keys[i:i + 2] for i in range(0, len(keys), 2)]
 
 
 def web_promos(origin, dest, s):
@@ -2527,7 +2606,7 @@ def promo_reply(chat_id, slots, s, buttons):
                   + "</b> (return, about a week)"]
         lines += [f"   • {e(x['name'])}" + (f", {e(x['country'])}" if x["country"] else "")
                   + f" · {nice_date(x['out'])[:-5]} → {nice_date(x['ret'])[:-5]} · <b>{x['price']:,} {e(cur)}</b>"
-                  + (" · direct" if x["stops"] == 0 else "") for x in cheap]
+                  + (" · direct" if x["stops"] == 0 else "") + (f" · {e(x['airline'])}" if x.get("airline") else "") for x in cheap]
         keys = [{"text": f"{x['name'][:14]} · {x['price']:,}", "callback_data": f"f{origin}{x['code']}{x['out']}{x['ret']}"}
                 for x in cheap[:6]]
         buttons["reply_markup"] = {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
@@ -2539,7 +2618,13 @@ def promo_reply(chat_id, slots, s, buttons):
     if promos:
         lines += ["", "📰 <b>Sales on the web</b> (they change fast, check the link)"]
         lines += [f'   • {e(line)} <a href="{e(link, quote=True)}">open</a>' for line, link in promos]
-    if not days and not promos and not cheap:
+    offers = [o for o in special_offers(origin, s, cur) if not dest or dest in (o["dest"], o["city"])][:4]
+    if offers:
+        lines += ["", f"🔥 <b>Promo fares from {e(_CODE_NAME.get(origin, origin))}</b> (real fares found this week, they sell out fast)"]
+        lines += ["   " + offer_line(o, origin, cur) for o in offers]
+        rows = buttons.get("reply_markup", {}).get("inline_keyboard", [])
+        buttons["reply_markup"] = {"inline_keyboard": rows + offer_keys(offers, origin)}
+    if not days and not promos and not cheap and not offers:
         lines += ["", "I couldn't find any deals right now 😕 Try another city, or ask \"cheapest day to Perth in March\"."]
     elif days or cheap:
         lines += ["", "Tap a date to see its flights." if days else "Tap a place to see its flights."]
@@ -2637,7 +2722,14 @@ def trip_search(chat_id, slots, s, found, buttons=None):
             log_error()
     if slots.get("ret") and buttons is not None and found[-1][1]:  # a return trip: hotels and a plan, one tap each
         buttons["extra_rows"] = buttons.get("extra_rows", []) + next_steps(slots)["inline_keyboard"]
-    return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
+    promo = ""
+    offer = next((o for o in special_offers(slots["origin"], s, s["currency"]) if slots["dest"] in (o["dest"], o["city"])
+                  and o["out"] != slots["out"]), None)
+    if offer and found[-1][1]:  # a promo fare on this route on another day: worth a look
+        promo = "\n\n" + offer_line(offer, slots["origin"], s["currency"]) + " · tap 🎁 below"
+        if buttons is not None:
+            buttons["extra_rows"] = buttons.get("extra_rows", []) + offer_keys([offer], slots["origin"])
+    return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else "") + promo), True
 
 
 def not_understood(slots):
@@ -2987,6 +3079,10 @@ def handle(token, msg, s):
             for old in sorted(saved)[:-5]:  # remember the last 5 searches per chat
                 del saved[old]
             extra["reply_markup"] = option_buttons(options, s["currency"], sid)
+            page = chat_id > 0 and webapp_link(trip, found[-1][1], link, ret, s["currency"])  # Mini Apps: private chats only
+            if page:
+                extra["reply_markup"]["inline_keyboard"].append([{"text": "📱 View all flights (filter, sort, book)",
+                                                                  "web_app": {"url": page}}])
             extra["reply_markup"]["inline_keyboard"] += buttons.get("extra_rows", [])  # cheaper days nearby
     except Exception as e:  # odd flight data must never leave the user without an answer
         log_error()

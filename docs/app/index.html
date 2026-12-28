@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Flights · TiketMurah AI</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  /* Telegram's own colours, so the page looks like part of the chat (light or dark) */
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #eef2f8);
+    --card: var(--tg-theme-bg-color, #ffffff);
+    --text: var(--tg-theme-text-color, #0f172a);
+    --muted: var(--tg-theme-hint-color, #64748b);
+    --accent: var(--tg-theme-button-color, #0b5cd5);
+    --accent-text: var(--tg-theme-button-text-color, #ffffff);
+    --line: color-mix(in srgb, var(--muted) 30%, transparent);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { padding: 14px 16px 6px; }
+  h1 { font-size: 18px; margin: 0; }
+  .sub { color: var(--muted); font-size: 13px; margin-top: 2px; }
+  .bar { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 8px 12px 10px; display: flex; gap: 8px;
+         overflow-x: auto; scrollbar-width: none; }
+  .bar::-webkit-scrollbar { display: none; }
+  .chip { flex: none; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 999px;
+          padding: 7px 13px; font: inherit; font-size: 14px; cursor: pointer; }
+  .chip[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  main { padding: 0 12px 24px; display: grid; gap: 10px; }
+  .card { background: var(--card); border-radius: 14px; padding: 14px; box-shadow: 0 1px 3px #0000000f; }
+  .top { display: flex; align-items: center; gap: 10px; }
+  .top img { width: 30px; height: 30px; border-radius: 6px; object-fit: contain; background: #fff; }
+  .air { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .price { font-size: 19px; font-weight: 800; white-space: nowrap; }
+  .tags { display: flex; gap: 6px; margin: 8px 0 2px; flex-wrap: wrap; }
+  .tag { font-size: 12px; font-weight: 700; padding: 2px 8px; border-radius: 6px; background: #ffb02033; color: #8a5a00; }
+  .tag.fast { background: #22c55e2b; color: #15803d; }
+  .line { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; margin-top: 10px; }
+  .t { font-size: 20px; font-weight: 700; }
+  .t small { font-size: 12px; color: #dc2626; font-weight: 700; vertical-align: super; }
+  .code { color: var(--muted); font-size: 12px; }
+  .mid { text-align: center; color: var(--muted); font-size: 12px; }
+  .track { position: relative; height: 2px; background: var(--line); margin: 6px 0; }
+  .track i { position: absolute; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); transform: translateX(-50%); }
+  .direct { color: #15803d; font-weight: 600; }
+  .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 10px; gap: 10px; }
+  .nums { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .book { flex: none; border: 0; border-radius: 10px; background: var(--accent); color: var(--accent-text); font: inherit;
+          font-weight: 700; padding: 8px 14px; cursor: pointer; }
+  .note { color: var(--muted); font-size: 12px; text-align: center; padding: 4px 16px 20px; }
+  .empty { text-align: center; color: var(--muted); padding: 30px 16px; }
+</style>
+</head>
+<body>
+<header><h1 id="title">Flights</h1><div class="sub" id="sub"></div></header>
+<div class="bar" role="toolbar" aria-label="Filter and sort">
+  <button class="chip" data-sort="price" aria-pressed="true">💰 Cheapest</button>
+  <button class="chip" data-sort="time">⚡ Fastest</button>
+  <button class="chip" data-sort="dep">🕘 Earliest</button>
+  <button class="chip" data-f="direct" aria-pressed="false">Direct only</button>
+  <button class="chip" data-f="morning" aria-pressed="false">🌅 Morning</button>
+  <button class="chip" data-f="afternoon" aria-pressed="false">☀️ Afternoon</button>
+  <button class="chip" data-f="evening" aria-pressed="false">🌙 Evening</button>
+</div>
+<main id="list"><div class="empty">Loading…</div></main>
+<p class="note">🔒 Book only on official sites. TiketMurah AI never asks for payment or card details.</p>
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+if (tg) { tg.ready(); tg.expand(); }
+
+// The flights travel inside the link after "#" (packed with deflate + base64url), so no server is involved.
+async function unpack(hash) {
+  const b64 = hash.replace(/-/g, "+").replace(/_/g, "/");
+  const bytes = Uint8Array.from(atob(b64 + "===".slice((b64.length + 3) % 4)), c => c.charCodeAt(0));
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+  return JSON.parse(await new Response(stream).text());
+}
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const mins = m => m ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m` : "";
+const hhmm = s => s.slice(-5);
+const days = (a, b) => Math.round((new Date(b.slice(0, 10)) - new Date(a.slice(0, 10))) / 864e5);
+const part = s => { const h = +s.slice(-5, -3); return h < 12 ? "morning" : h < 18 ? "afternoon" : "evening"; };
+
+let data, sort = "price";
+const filters = new Set();
+
+function render() {
+  // row: [price, airlines, logo, dep, arr, minutes, stops, stop text, flight numbers, from, to]
+  let rows = data.f.map((r, i) => ({i, price: r[0], air: r[1], logo: r[2], dep: r[3], arr: r[4], min: r[5], stops: r[6],
+                                     via: r[7], nums: r[8], from: r[9] || "", to: r[10] || ""}));
+  const cheapest = Math.min(...rows.map(r => r.price || Infinity));
+  const fastest = Math.min(...rows.map(r => r.min || Infinity));
+  if (filters.has("direct")) rows = rows.filter(r => r.stops === 0);
+  const parts = ["morning", "afternoon", "evening"].filter(p => filters.has(p));
+  if (parts.length) rows = rows.filter(r => parts.includes(part(r.dep)));
+  const key = {price: r => [r.price || 1e9, r.min], time: r => [r.min || 1e9, r.price], dep: r => [r.dep, r.price]}[sort];
+  rows.sort((a, b) => { const x = key(a), y = key(b); return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : x[1] - y[1]; });
+  const list = document.getElementById("list");
+  if (!rows.length) { list.innerHTML = '<div class="empty">No flights match. Tap a filter again to turn it off.</div>'; return; }
+  list.innerHTML = rows.map(r => {
+    const plus = days(r.dep, r.arr);
+    const dots = Array.from({length: r.stops}, (_, k) => `<i style="left:${(k + 1) * 100 / (r.stops + 1)}%"></i>`).join("");
+    const tags = [r.price === cheapest ? '<span class="tag">💰 Cheapest</span>' : "",
+                  r.min === fastest ? '<span class="tag fast">⚡ Fastest</span>' : ""].join("");
+    return `<article class="card">
+      <div class="top">${r.logo ? `<img src="${esc(r.logo)}" alt="" loading="lazy">` : "✈️"}
+        <div class="air">${esc(r.air)}</div>
+        <div class="price">${r.price ? esc(r.price.toLocaleString()) + " " + esc(data.c) : "n/a"}</div></div>
+      ${tags ? `<div class="tags">${tags}</div>` : ""}
+      <div class="line">
+        <div><div class="t">${esc(hhmm(r.dep))}</div><div class="code">${esc(r.from)}</div></div>
+        <div class="mid">${esc(mins(r.min))}<div class="track">${dots}</div>${r.stops ? esc(r.via) : '<span class="direct">Direct</span>'}</div>
+        <div style="text-align:right"><div class="t">${esc(hhmm(r.arr))}${plus ? `<small>+${plus}</small>` : ""}</div><div class="code">${esc(r.to)}</div></div>
+      </div>
+      <div class="foot"><div class="nums">${esc(r.nums)}</div>${data.l ? '<button class="book">Book ›</button>' : ""}</div>
+    </article>`;
+  }).join("");
+  list.querySelectorAll(".book").forEach(b => b.onclick = () => tg ? tg.openLink(data.l) : window.open(data.l, "_blank"));
+}
+
+document.querySelectorAll(".chip").forEach(c => c.onclick = () => {
+  if (c.dataset.sort) {
+    sort = c.dataset.sort;
+    document.querySelectorAll("[data-sort]").forEach(x => x.setAttribute("aria-pressed", x === c));
+  } else {
+    filters.has(c.dataset.f) ? filters.delete(c.dataset.f) : filters.add(c.dataset.f);
+    c.setAttribute("aria-pressed", filters.has(c.dataset.f));
+  }
+  if (tg && tg.HapticFeedback) tg.HapticFeedback.selectionChanged();
+  if (data) render();
+});
+
+(async () => {
+  try {
+    data = await unpack(location.hash.slice(1));
+    document.getElementById("title").textContent = data.t;
+    document.getElementById("sub").textContent = `${data.f.length} options` + (data.r ? " · prices are for the round trip" : "")
+      + " · tap Book to see it on Google Flights";
+    render();
+  } catch (e) {
+    document.getElementById("list").innerHTML =
+      '<div class="empty">This list has expired or Telegram needs an update. Ask the bot to search again.</div>';
+  }
+})();
+</script>
+</body>
+</html>
