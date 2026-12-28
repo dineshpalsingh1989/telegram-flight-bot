@@ -1540,6 +1540,32 @@ def flaky(url, data=None, timeout=60):
 with mock.patch.object(app, "http_json", side_effect=flaky), mock.patch.object(app.time, "sleep"):
     assert app.tg("T", "sendMessage", chat_id=1, text="hi")["message_id"] == 5 and len(tries) == 2
 
+# hotels: "Compare" shows one hotel's price on each booking site (Agoda, Booking.com, Traveloka...)
+hotel_data2 = json.loads(json.dumps(hotel_data))
+for i, h in enumerate(hotel_data2["properties"]):
+    h["property_token"] = f"TOK{i}"
+details = {"name": "Cheap Inn Tokyo", "featured_prices": [{"source": "Agoda", "link": "https://agoda.example", "rate_per_night": {"extracted_lowest": 54}}],
+           "prices": [{"source": "Traveloka", "link": "https://traveloka.example", "rate_per_night": {"extracted_lowest": 49}},
+                      {"source": "Booking.com", "link": "javascript:alert(1)", "rate_per_night": {"extracted_lowest": 71}},
+                      {"source": "Agoda", "link": "https://agoda.example", "rate_per_night": {"extracted_lowest": 54}}]}
+hurls2 = []
+def hotel_http2(url, *a, **k):
+    hurls2.append(url)
+    return details if "property_token" in url else hotel_data2
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http2):
+    app.handle("t", {"chat": {"id": 2601}, "text": "hotel in tokyo 20 to 23 jan"}, s)
+    keys = sent[-1][1]["reply_markup"]["inline_keyboard"]
+    assert keys[0][0]["callback_data"] == "hc:0" and "Compare 1: Cheap Inn" in keys[0][0]["text"], keys
+    app.handle_button("t", {"id": "q", "data": "hc:0", "message": {"chat": {"id": 2601}}}, s)
+r = sent[-1][1]["text"]
+assert r.index("Traveloka") < r.index("Agoda") < r.index("Booking.com") and "⭐ cheapest" in r.split("Traveloka")[1][:40], r
+assert r.count("Agoda") == 1 and 'href="https://traveloka.example"' in r and "javascript" not in r, r
+assert "Save 22 MYR a night by booking on Traveloka" in r and "property_token=TOK" in hurls2[-1]
+app.last_hotels.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "hc:0", "message": {"chat": {"id": 2601}}}, s)
+assert "expired" in sent[-1][1]["text"]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
