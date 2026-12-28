@@ -1049,15 +1049,39 @@ calls = []
 with mock.patch.object(app, "tg", side_effect=fake_tg), \
      mock.patch.object(app, "http_json", side_effect=lambda u, *a, **k: calls.append(u) or cal):
     app.check_alerts(dict(s, bot_token="t"), left=10)
-    assert not calls and "paused" in app.alert_note(2), "few searches left: customers' searches first"
+    assert not calls and "paused" in app.alert_note(2, s), "few searches left: customers' searches first"
     app.check_alerts(dict(s, bot_token="t"), left=50)
     assert len(calls) == 1, "two customers watching the same trip: one search"
     app._save_alerts(1999, [dict(app.alerts_of(1999)[0], checked=(app.date.today() - app.timedelta(days=2)).isoformat())])
     app.check_alerts(dict(s, bot_token="t"), left=50)
-    assert len(calls) == 1 and "every 3 days" in app.alert_note(2), "low on searches: every 3 days"
+    assert len(calls) == 1 and "every 3 days" in app.alert_note(2, s), "low on searches: every 3 days"
     app.check_alerts(dict(s, bot_token="t"), left=500)
     assert len(calls) == 2, "plenty again: daily"
 app._save_alerts(1998, [])
+# Travelpayouts screens alerts for free; SerpApi only confirms a drop (and still checks once a week)
+s_tp = dict(s, bot_token="t", travelpayouts_token="tok")
+base = dict(app.alerts_of(1999)[0], target=400, checked=app.date.today().isoformat(), screened="", clear="")
+app._save_alerts(1999, [dict(base, checked=(app.date.today() - app.timedelta(days=2)).isoformat())])
+calls, sent[:] = [], []
+tp_cheap = [("2099-01-15", None, 450)]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "tp_prices", side_effect=lambda *a: tp_cheap), \
+     mock.patch.object(app, "http_json", side_effect=lambda u, *a, **k: calls.append(u) or cal):
+    app.check_alerts(s_tp, left=500)
+    assert not calls and not sent and app.alerts_of(1999)[0]["clear"] == app.date.today().isoformat(), "no drop: no search"
+    assert "screened free with Travelpayouts" in app.alert_note(1, s_tp) and app.alert_mode["saved"] >= 1
+    app.check_alerts(s_tp, left=500)
+    assert not calls, "an hour later: still no search"
+    app._save_alerts(1999, [dict(base, checked="2000-01-01")])
+    app.check_alerts(s_tp, left=500)
+    assert len(calls) == 1, "a week without a real check: SerpApi checks anyway"
+    tp_cheap = [("2099-01-15", None, 380)]
+    app._save_alerts(1999, [dict(base, target=430)])
+    app.check_alerts(s_tp, left=500)
+    assert len(calls) == 2 and "Price drop! KUL → PER" in sent[-1][1]["text"] and "420" in sent[-1][1]["text"], "drop seen: SerpApi confirms"
+    app._save_alerts(1999, [dict(base, target=400)])
+    app.check_alerts(s_tp, left=5)
+    assert len(calls) == 2 and "spotted" in sent[-1][1]["text"] and "about 380" in sent[-1][1]["text"], "SerpApi paused: recent price"
+app._save_alerts(1999, [base])
 app._save_alerts(1999, [dict(app.alerts_of(1999)[0], end="2000-01-01")])
 app.check_alerts(dict(s, bot_token="t"))
 assert app.alerts_of(1999) == [], "a trip whose dates passed stops being watched"

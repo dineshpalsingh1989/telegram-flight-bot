@@ -22,7 +22,8 @@ SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep
 DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "auto",
             "nearby_days": True,  # nearby_days: also compare the days around each search (+1 SerpApi search)
             "ai_always": False,  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
-            "firebase_api_key": "", "firebase_db_url": ""}  # optional /login: customers' places saved in Firebase
+            "firebase_api_key": "", "firebase_db_url": "",
+            "travelpayouts_token": ""}  # optional: price alerts screened free with recent Aviasales prices  # optional /login: customers' places saved in Firebase
 GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier limits, checked Dec 2026
     ("auto", "Auto - easy messages to Flash-Lite, hard ones to Gemini 4; switches when one hits its limit"),
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
@@ -1593,7 +1594,26 @@ def alerts_text(chat_id, s):
 
 
 ALERT_RESERVE = 30  # SerpApi searches kept for customers' own searches: alerts pause below this
-alert_mode = {"every": 1, "left": None}  # for the dashboard
+alert_mode = {"every": 1, "left": None, "saved": 0}  # for the dashboard (saved: SerpApi searches Travelpayouts saved)
+
+
+def tp_prices(origin, dest, start, end, currency, days, token):
+    """Recent fares from Travelpayouts (Aviasales): what travellers found in the last few days, free, not live.
+    [(out, ret|None, price)] leaving start..end, cheapest first; a return trip only with that exact stay length."""
+    found, month = [], start[:7]
+    while month <= end[:7]:
+        req = urllib.request.Request("https://api.travelpayouts.com/aviasales/v3/prices_for_dates?" + urllib.parse.urlencode(
+            {"origin": origin, "destination": dest, "departure_at": month, "one_way": "true" if days is None else "false",
+             "currency": currency.lower(), "sorting": "price", "limit": 1000}), headers={"X-Access-Token": token})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = json.loads(r.read())
+        for x in data.get("data") or []:
+            out, ret = str(x.get("departure_at", ""))[:10], str(x.get("return_at") or "")[:10] or None
+            if x.get("price") and start <= out <= end and (days is None or (ret and day_diff(out, ret) == days)):
+                found.append((out, ret, int(x["price"])))
+        y, m = int(month[:4]), int(month[5:])
+        month = f"{y + m // 12}-{m % 12 + 1:02d}"
+    return sorted(found, key=lambda x: (x[2], x[0]))
 
 
 def alert_every(left):
@@ -1601,8 +1621,10 @@ def alert_every(left):
     return 1 if left is None or left >= 100 else 3 if left >= ALERT_RESERVE else None
 
 
-def alert_note(alerts):
+def alert_note(alerts, s):
     left = f" ({alert_mode['left']:,} searches left)" if alert_mode["left"] is not None else ""
+    if s.get("travelpayouts_token"):
+        left += f" · screened free with Travelpayouts first, {alert_mode['saved']} SerpApi searches saved since start"
     if not alert_mode["every"]:
         return f"⏸️ paused{left}: customers' own searches come first. Top up SerpApi or swap the key to restart them"
     return (f"checked {'daily' if alert_mode['every'] == 1 else 'every ' + str(alert_mode['every']) + ' days'}{left}: "
@@ -1628,30 +1650,49 @@ def check_alerts(s, left=None):
         record("alert", f"checks every {every} days ({left} searches left)" if every else f"paused: only {left} searches left")
     alert_mode.update(every=every, left=left)
     due_before = every and (today - timedelta(days=every - 1)).isoformat()
-    shared = {}  # same trip, same currency: one search for all of them
+    today_s, week_ago, token = today.isoformat(), (today - timedelta(days=7)).isoformat(), s.get("travelpayouts_token")
+    shared, shared_tp = {}, {}  # same trip, same currency: one search for all of them
     for f in USERS_DIR.glob("*/alerts.json"):
         chat_id, keep, changed = int(f.parent.name), [], False
         for a in read_json(f, []):
             if a["end"] < tomorrow or a["created"] < oldest:  # the trip's dates passed, or 30 days are up
                 changed = True
                 continue
-            if every and a.get("checked", "") < due_before:
-                trip = (a["origin"], a["dest"], max(a["start"], tomorrow), a["end"], a.get("currency", s["currency"]), a.get("days"))
+            trip = (a["origin"], a["dest"], max(a["start"], tomorrow), a["end"], a.get("currency", s["currency"]), a.get("days"))
+            hint = None
+            if token and a.get("screened") != today_s:  # free first look, once a day: recent Aviasales prices
+                a["screened"], changed = today_s, True
                 try:
-                    if trip not in shared:
+                    if trip not in shared_tp:
+                        shared_tp[trip] = tp_prices(*trip, token)
+                    hint = shared_tp[trip]
+                except Exception:  # Travelpayouts down: SerpApi checks as usual
+                    log_error()
+                if hint and hint[0][2] >= a["target"] and a.get("checked", "") >= week_ago:
+                    a["clear"] = today_s  # nothing cheaper lately: no SerpApi search today (still one a week, to be sure)
+                    alert_mode["saved"] += 1
+            drop_hint = bool(hint) and hint[0][2] < a["target"]
+            if a.get("clear") != today_s and (drop_hint or (every and a.get("checked", "") < due_before)):
+                live = bool(every)  # paused SerpApi: the recent price is all we have
+                try:
+                    if live and trip not in shared:
                         shared[trip] = calendar(*trip[:4], dict(s, currency=trip[4]), {}, trip[5])
-                    days = shared[trip]
+                    days = shared[trip] if live else hint
                 except Exception:  # SerpApi down or out of searches: try again next hour
                     log_error()
                     keep.append(a)
                     continue
-                a["checked"], changed = today.isoformat(), True
+                if live:
+                    a["checked"] = today_s
+                changed = True
                 if days and days[0][2] < a["target"]:
                     out, ret, price = days[0]
                     tg(s["bot_token"], "sendMessage", chat_id=chat_id,
-                       text=f"🔔 Price drop! {a['origin']} → {a['dest']} on {nice_date(out)}"
-                            + (f" (back {nice_date(ret)})" if ret else "") + f": {price:,} {a.get('currency', s['currency'])} "
-                            f"(you asked for below {a['target']:,}).\nTap a date to see the flights 👇",
+                       text=f"🔔 Price drop{'' if live else ' spotted'}! {a['origin']} → {a['dest']} on {nice_date(out)}"
+                            + (f" (back {nice_date(ret)})" if ret else "") + f": {'' if live else 'about '}{price:,} "
+                            f"{a.get('currency', s['currency'])} (you asked for below {a['target']:,})."
+                            + ("" if live else " That's from travellers' recent searches: tap to see today's price.")
+                            + "\nTap a date to see the flights 👇",
                        reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
                     record("alert", f"sent {a['origin']}->{a['dest']} {price}", chat=chat_id)
                     a["target"] = price  # the next message only if it drops again
@@ -3098,7 +3139,17 @@ def _check_firebase_db(s):
     return True, detail
 
 
-HEALTH_CHECKS = {"Telegram": _check_telegram, "SerpApi": _check_serpapi, "Gemini": _check_gemini,
+def _check_travelpayouts(s):
+    if not s.get("travelpayouts_token"):
+        return None, "not set: each price alert check uses a SerpApi search"
+    month = (date.today() + timedelta(days=30)).isoformat()[:7]
+    fares = tp_prices("KUL", "SIN", month + "-01", month + "-28", "myr", None, s["travelpayouts_token"])
+    return True, (f"token works · KL → Singapore next month from RM{fares[0][2]:,} (recent prices)" if fares
+                  else "token works") + " · price alerts are screened free"
+
+
+HEALTH_CHECKS = {"Telegram": _check_telegram, "SerpApi": _check_serpapi, "Travelpayouts": _check_travelpayouts,
+                 "Gemini": _check_gemini,
                  "Firebase login": _check_firebase_login, "Firebase database": _check_firebase_db}
 
 
@@ -3201,6 +3252,7 @@ bell(); setInterval(bell, 30000);
 <div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
 <div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
 <div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
+<div class="f"><label for="tp">Travelpayouts token (optional, free)</label><input id="tp" name="travelpayouts_token" type="password" value="{travelpayouts_token}"><small>travelpayouts.com → Profile → API token. Price alerts are checked free with recent Aviasales prices; SerpApi only confirms a drop.</small></div>
 <div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
 <div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
 <small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
@@ -3339,7 +3391,7 @@ class Dashboard(BaseHTTPRequestHandler):
                               for n, h in health.items()) or '<tr><td colspan="3"><small>Checking… refresh in a moment.</small></td></tr>'
         alerts = sum(len(read_json(f, [])) for f in USERS_DIR.glob("*/alerts.json"))
         health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
-                        f"<td>{alert_note(alerts)}</td></tr>")
+                        f"<td>{alert_note(alerts, s)}</td></tr>")
         health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
         new = new_customers()
         new_rows = "".join(
