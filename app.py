@@ -44,6 +44,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
         "you book on the airline's official site or Google Flights.\n\n"
         "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
+        "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
         "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
         "Or tap the buttons below 👇")
 
@@ -1443,7 +1444,7 @@ def add_alert(chat_id, slots, low, s):
     if len(alerts) >= ALERTS_PER_CUSTOMER:
         return f"You already have {ALERTS_PER_CUSTOMER} price alerts 🔔 Say \"my alerts\" to see them, or \"stop alerts\" to clear them."
     alerts.append({"origin": origin, "dest": dest, "start": start, "end": end, "days": trip_days(slots),
-                   "target": target, "created": date.today().isoformat(), "checked": ""})
+                   "target": target, "currency": s["currency"], "created": date.today().isoformat(), "checked": ""})
     _save_alerts(chat_id, alerts)
     record("alert", f"new {origin}->{dest} below {target}", chat=chat_id)
     when = nice_date(start) if start == end else f"{nice_date(start)[:-5]} – {nice_date(end)}"
@@ -1472,7 +1473,8 @@ def check_alerts(s):
                 continue
             if a.get("checked") != today.isoformat():
                 try:
-                    days = calendar(a["origin"], a["dest"], max(a["start"], tomorrow), a["end"], s, {}, a.get("days"))
+                    days = calendar(a["origin"], a["dest"], max(a["start"], tomorrow), a["end"],
+                                    dict(s, currency=a.get("currency", s["currency"])), {}, a.get("days"))
                 except Exception:  # SerpApi down or out of searches: try again next hour
                     log_error()
                     keep.append(a)
@@ -1482,7 +1484,7 @@ def check_alerts(s):
                     out, ret, price = days[0]
                     tg(s["bot_token"], "sendMessage", chat_id=chat_id,
                        text=f"🔔 Price drop! {a['origin']} → {a['dest']} on {nice_date(out)}"
-                            + (f" (back {nice_date(ret)})" if ret else "") + f": {price:,} {s['currency']} "
+                            + (f" (back {nice_date(ret)})" if ret else "") + f": {price:,} {a.get('currency', s['currency'])} "
                             f"(you asked for below {a['target']:,}).\nTap a date to see the flights 👇",
                        reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
                     record("alert", f"sent {a['origin']}->{a['dest']} {price}", chat=chat_id)
@@ -2003,6 +2005,9 @@ def promo_reply(chat_id, slots, s, buttons):
         return "Which city do you fly from? I'll find the deals from there 😊 (e.g. KL, Penang, Singapore)", False
     slots["origin"] = origin  # so "what about Bali" next is read as the destination
     dest = slots.get("dest")
+    if dest and dest == origin:  # "deals MNL -> MNL" helps no one: deals from there instead
+        slots.pop("dest")
+        dest = None
     question = stay_question(slots) if dest else None
     if question:
         slots["mode"] = "promo"
@@ -2175,6 +2180,40 @@ MENU = {"keyboard": [[{"text": "🔎 New search"}, {"text": "📍 My places"}],
         "resize_keyboard": True, "is_persistent": True}
 
 
+# "change currency to Philippine peso", "prices in SGD": that customer's prices in their currency (SerpApi converts)
+CURRENCIES = {"MYR": r"myr|rm|ringgit", "PHP": r"php|peso|pesos|philippine peso", "SGD": r"sgd|singapore dollars?",
+              "USD": r"usd|us dollars?|dollars?", "IDR": r"idr|rupiah", "THB": r"thb|baht", "VND": r"vnd|dong",
+              "BND": r"bnd|brunei dollars?", "JPY": r"jpy|yen", "KRW": r"krw|won", "CNY": r"cny|rmb|yuan",
+              "HKD": r"hkd|hong kong dollars?", "TWD": r"twd|taiwan dollars?", "INR": r"inr|rupees?", "AUD": r"aud|australian dollars?",
+              "NZD": r"nzd|new zealand dollars?", "EUR": r"eur|euros?", "GBP": r"gbp|pounds?|sterling",
+              "SAR": r"sar|riyals?", "AED": r"aed|dirhams?"}
+_CURRENCY_ASK_RE = re.compile(r"\b(currency|currencies|mata ?wang|prices? in|show (?:me )?(?:the )?(?:prices? )?in|convert (?:it )?to|in (?:"
+                              + "|".join(CURRENCIES) .lower() + r")\b)")
+
+
+def currency_request(low):
+    """"change currency to philippine peso" -> "PHP"; "" if they asked but named none we know; None if not asked."""
+    if not _CURRENCY_ASK_RE.search(low):
+        return None
+    named = [(m.start(), code) for code, words in CURRENCIES.items()
+             for m in re.finditer(rf"\b(?:{words})\b", low)]
+    named.sort(key=lambda x: (x[0], x[1] == "USD"))  # first named wins: "singapore dollar" is SGD, not USD
+    return named[0][1] if named else ""
+
+
+def user_currency(chat_id):
+    return read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("currency")
+
+
+def set_user_currency(chat_id, code):
+    pf = USERS_DIR / str(int(chat_id)) / "profile.json"
+    with _users_lock:  # log_chat updates the same file
+        p = read_json(pf, {"id": int(chat_id), "messages": 0})
+        p["currency"] = code
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        write_json(pf, p)
+
+
 def word_command(text):
     """"my places", "📍 My places", "login" -> "/places", "/login"; "home penang" -> "/home pen"; else None."""
     plain = re.sub(r"[^\w\s]", " ", text.lower()).strip()
@@ -2225,6 +2264,7 @@ def handle(token, msg, s):
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return send(f"Not allowed. Your chat ID is {chat_id}.")
+    s = dict(s, currency=user_currency(chat_id) or s["currency"])  # their own currency, if they chose one
     if text and (chat_id in login_steps or text.lower() in ("/login", "/logout")):
         try:
             return send(login_reply(token, chat_id, msg, text, s))
@@ -2283,6 +2323,21 @@ def handle(token, msg, s):
             remember_home(chat_id, m[1].upper())
             return send(f"Saved: you usually fly from {m[1].upper()}.")
         return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Change it by saying e.g. \"home KUL\"")
+    code = currency_request(low)
+    if code is not None:  # before the trip words: "philippine peso" is not Manila
+        rest = _CURRENCY_ASK_RE.sub(" ", low)
+        for words in CURRENCIES.values():
+            rest = re.sub(rf"\b(?:{words})\b", " ", rest)
+        trip_too = _places(rest, rest) or _DATE_RE.search(rest) or _CHEAP_RE.search(rest) or PROMO_RE.search(rest)
+        if not code and not trip_too:
+            return send("Which currency? 💱 e.g. \"currency PHP\", \"prices in SGD\", \"currency ringgit\"")
+        if code:
+            set_user_currency(chat_id, code)
+            s = dict(s, currency=code)
+        if not trip_too:
+            return send(f"💱 Done! I'll show prices in {code} from now on. Search again to see them "
+                        "(say \"currency MYR\" to change back).")
+        text, low = rest.strip(), rest.strip()  # "cheapest to bali in sgd": search on, in SGD
     typing()
     waiting = []
 

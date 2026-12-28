@@ -1178,6 +1178,29 @@ with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(ge
 assert voice_models and not any(m.startswith("gemma") for m in voice_models), "voice notes skip text-only Gemma"
 app._resting.clear()
 
+# real chat: "Change currency to Philippine Peso" showed "Deals MNL -> MNL"; now it sets that customer's currency
+for words, code in (("Change currency to Philippine Peso", "PHP"), ("prices in sgd please", "SGD"),
+                    ("show me in singapore dollar", "SGD"), ("tukar mata wang ke baht", "THB"), ("currency", "")):
+    assert app.currency_request(words.lower()) == code, words
+assert app.currency_request("kl to manila 20 jan") is None and app.currency_request("promo to philippines") is None
+app.homes["1979"] = "MNL"
+r = say(1979, "Change currency to Philippine Peso")
+assert "prices in PHP" in r and app.user_currency(1979) == "PHP" and "Deals" not in r, r
+urls.clear()
+say(1979, "cheapest flight to japan")
+assert any("travel_explore" in u and "currency=PHP" in u for u in urls), urls
+urls.clear()
+app.homes["1978"] = "KUL"
+say(1978, "cheapest flight to japan")
+assert any("travel_explore" in u and "currency=MYR" in u for u in urls), "other customers keep the default"
+urls.clear()
+say(1979, "cheapest flight to korea in sgd")
+assert app.user_currency(1979) == "SGD" and "Korea" in sent[-1][1]["text"] and any("currency=SGD" in u for u in urls), "set and search in one go"
+assert "Which currency" in say(1979, "what currency?")
+# deals never go from a place to itself
+app.trips[1979] = {"origin": "MNL", "dest": "MNL", "mode": "promo"}
+assert "MNL → MNL" not in say(1979, "any promo?")
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
