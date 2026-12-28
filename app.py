@@ -1437,6 +1437,48 @@ def hotels(city, check_in, check_out, adults, s):
     return sorted(found, key=price), data.get("search_metadata", {}).get("google_hotels_url", "")
 
 
+last_hotels = {}  # chat id -> (hotels shown [(name, token)], check-in, check-out, adults): for "Compare prices"
+
+
+def hotel_prices(token, check_in, check_out, adults, s):
+    """One hotel's price on every booking site Google Hotels knows (Agoda, Booking.com, Traveloka, Trip.com, Expedia,
+    the hotel's own site...): one SerpApi search. Returns (name, [(site, price per night, link)]) cheapest first."""
+    data = http_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(
+        {"engine": "google_hotels", "q": "hotel", "property_token": token, "check_in_date": check_in,
+         "check_out_date": check_out, "adults": adults, "currency": s["currency"], "hl": "en", "gl": "my",
+         "api_key": s["serpapi_key"]}))
+    if data.get("error"):
+        raise RuntimeError(f"Hotel prices failed: {data['error']}")
+    sites = {}
+    for x in data.get("featured_prices", []) + data.get("prices", []):
+        price, site = (x.get("rate_per_night") or {}).get("extracted_lowest"), str(x.get("source") or "")[:40]
+        if price and site and (site not in sites or price < sites[site][0]):
+            sites[site] = (price, x["link"] if str(x.get("link", "")).startswith("https://") else "")
+    return str(data.get("name") or "")[:60], sorted(((k, v[0], v[1]) for k, v in sites.items()), key=lambda r: r[1])
+
+
+def hotel_compare(chat_id, i, s):
+    """The "💰 Compare prices" button: that hotel's price per booking site. Returns HTML."""
+    shown = last_hotels.get(chat_id)
+    if not shown or i >= len(shown[0]):
+        return "That list has expired 🙏 Ask for hotels again, e.g. \"hotel in Tokyo 20 to 23 Jan\"."
+    (name, token), check_in, check_out, adults = shown[0][i], *shown[1:]
+    searching()
+    title, sites = hotel_prices(token, check_in, check_out, adults, s)
+    e, cur = html.escape, s["currency"]
+    if not sites:
+        return f"I couldn't get prices for {e(title or name)} right now 😕 Try the Google Hotels link above."
+    lines = [f"💰 <b>{e(title or name)}</b> · {nice_date(check_in)[:-5]} → {nice_date(check_out)[:-5]} · price per night on each site:", ""]
+    for n, (site, price, link) in enumerate(sites[:10]):
+        lines.append(f"   • {e(site)} · <b>{price:,} {e(cur)}</b>" + ("  ⭐ cheapest" if n == 0 else "")
+                     + (f' · <a href="{e(link, quote=True)}">open</a>' if link else ""))
+    if len(sites) > 1:
+        lines += ["", f"Save {sites[-1][1] - sites[0][1]:,} {e(cur)} a night by booking on {e(sites[0][0])} 👍"]
+    lines.append("🔒 Prices change fast: check the final price on the site. I never ask for payment or card details.")
+    record("hotel", f"compared {name[:40]}: {len(sites)} sites", chat=chat_id)
+    return "\n".join(lines)
+
+
 def hotel_reply(chat_id, slots, s):
     """Ask for the city, dates and nights, then show the cheapest good hotels. Returns (reply, as_html)."""
     slots["mode"] = "hotel"
@@ -1471,6 +1513,10 @@ def hotel_reply(chat_id, slots, s):
                   + (f" · {total:,} {e(cur)} total" if total else "") + site, ""]
     if link:
         lines.append(f'<a href="{e(link, quote=True)}">See all and book on Google Hotels</a> (official)')
+    shown = [(h["name"], h["property_token"]) for h in found[:3] if h.get("property_token")]
+    if shown:  # Agoda, Booking.com, Traveloka... side by side, one tap (one search) per hotel
+        last_hotels[chat_id] = (shown, slots["out"], check_out, adults)
+        lines.append("💰 Tap <b>Compare</b> below to see a hotel's price on Agoda, Booking.com, Traveloka, Trip.com and more.")
     lines.append("🔒 I never ask for payment or card details: you book with the hotel or booking site directly.")
     lines.append("Say \"1 adult\" or other dates to change it." + ("" if slots.get("origin") else ' Need flights too? Say "flights from KL".'))
     return "\n".join(lines), True
@@ -3018,8 +3064,10 @@ def handle(token, msg, s):
                 reply = add_alert(chat_id, slots, low, s)
             elif _HOTEL_RE.search(low) or (slots.get("mode") == "hotel" and got and not _FLIGHT_RE.search(low)):
                 reply, as_html = hotel_reply(chat_id, slots, s)
-                if slots.get("done"):  # hotels shown: offer the trip plan for the same dates
-                    buttons["reply_markup"] = next_steps(slots, skip="h")
+                if slots.get("done"):  # hotels shown: compare prices per site, and the trip plan for the same dates
+                    compare = [[{"text": f"💰 Compare {i + 1}: {n[:22]}", "callback_data": f"hc:{i}"}]
+                               for i, (n, _) in enumerate(last_hotels.get(chat_id, ([],))[0])]
+                    buttons["reply_markup"] = {"inline_keyboard": compare + next_steps(slots, skip="h")["inline_keyboard"]}
             elif _PLAN_RE.search(low) or (slots.get("mode") == "plan" and got and not _FLIGHT_RE.search(low)):
                 reply, as_html = plan_reply(chat_id, slots, text, low, s)
                 if chat_id in last_plan and "mode" not in slots:  # plan shown: as a file, and hotels for the dates
@@ -3188,6 +3236,14 @@ def handle_button(token, cq, s):
         trips[chat_id] = {"dest": trip[1], "out": trip[2], "ret": trip[3], "origin": old.get("origin"),
                           **{k: old[k] for k in ("adults", "children") if old.get(k)}}
         return handle(token, {"chat": {"id": chat_id}, "text": "plan my trip", "from": cq.get("from")}, s)
+    if re.fullmatch(r"hc:\d", cq.get("data", "")):  # "Compare prices" under hotels
+        try:
+            text = hotel_compare(chat_id, int(cq["data"][3:]), s)
+        except (RuntimeError, ValueError, OSError) as e:
+            log_error()
+            text = html.escape(f"Couldn't get the prices right now 😕 ({e})")
+        log_chat(chat_id, "bot", html.unescape(re.sub(r"<[^>]+>", "", text)))
+        return tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", disable_web_page_preview=True)
     if cq.get("data") == "all":  # "Show all flights" under "none match": the same trip without budget/stops/time
         trip_of(chat_id).pop("done", None)  # "show all flights" drops the filters (so it counts as understood)
         return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from")}, s)
