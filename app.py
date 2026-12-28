@@ -30,8 +30,11 @@ GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier l
     ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
     ("gemini-flash-latest", "Flash latest - always Google's newest Flash"),
 ]
-HELP = ("Here's what you can ask me 👇\n\n"
+HELP = ("💬 Just talk to me like a friend: any words, any language (English, Malay, Manglish, 中文...), "
+        "typos are fine. I'll understand 😊\n\n"
+        "For example 👇\n"
         "✈️ \"KL to Perth 8 Dec for 5 days, direct, 2 adults\"\n"
+        "🗣️ \"nak pergi jepun bulan depan, yang murah2 je\"\n"
         "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
         "🎤 or just send a voice message\n\n"
@@ -1910,7 +1913,8 @@ def handle(token, msg, s):
         if str(chat_id) not in homes:
             trips[chat_id] = {"ask_home": True}
             return send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
-                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n\n"
+                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
+                        "Talk to me freely, any words or language, I'll understand 😊\n\n"
                         "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)")
         return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}")
     if low == "/help":
