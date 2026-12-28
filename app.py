@@ -1592,20 +1592,55 @@ def alerts_text(chat_id, s):
         + f" · below {a['target']:,} {s['currency']}" for a in alerts) + "\n\nSay \"stop alerts\" to stop them all"
 
 
-def check_alerts(s):
-    """Each alert once a day: one calendar search; a message when it's below their price."""
+ALERT_RESERVE = 30  # SerpApi searches kept for customers' own searches: alerts pause below this
+alert_mode = {"every": 1, "left": None}  # for the dashboard
+
+
+def alert_every(left):
+    """Days between checks of one alert: daily with plenty of searches left, every 3 days when low, paused near zero."""
+    return 1 if left is None or left >= 100 else 3 if left >= ALERT_RESERVE else None
+
+
+def alert_note(alerts):
+    left = f" ({alert_mode['left']:,} searches left)" if alert_mode["left"] is not None else ""
+    if not alert_mode["every"]:
+        return f"⏸️ paused{left}: customers' own searches come first. Top up SerpApi or swap the key to restart them"
+    return (f"checked {'daily' if alert_mode['every'] == 1 else 'every ' + str(alert_mode['every']) + ' days'}{left}: "
+            f"at most {alerts} searches per check, fewer when customers watch the same trip "
+            f"(max {ALERTS_PER_CUSTOMER} per customer, {ALERT_DAYS} days)")
+
+
+def serpapi_left(s):
+    try:  # account.json is free: it doesn't use a search
+        a = _get("https://serpapi.com/account.json?" + urllib.parse.urlencode({"api_key": s["serpapi_key"]}))
+        return int(a.get("total_searches_left", a.get("plan_searches_left")))
+    except Exception:
+        return None
+
+
+def check_alerts(s, left=None):
+    """Each alert once a day (less often when SerpApi searches run low): one calendar search, shared by every
+    alert on the same trip; a message when it's below their price."""
     today, tomorrow = date.today(), (date.today() + timedelta(days=1)).isoformat()
     oldest = (today - timedelta(days=ALERT_DAYS)).isoformat()
+    every = alert_every(left)
+    if every != alert_mode["every"]:
+        record("alert", f"checks every {every} days ({left} searches left)" if every else f"paused: only {left} searches left")
+    alert_mode.update(every=every, left=left)
+    due_before = every and (today - timedelta(days=every - 1)).isoformat()
+    shared = {}  # same trip, same currency: one search for all of them
     for f in USERS_DIR.glob("*/alerts.json"):
         chat_id, keep, changed = int(f.parent.name), [], False
         for a in read_json(f, []):
             if a["end"] < tomorrow or a["created"] < oldest:  # the trip's dates passed, or 30 days are up
                 changed = True
                 continue
-            if a.get("checked") != today.isoformat():
+            if every and a.get("checked", "") < due_before:
+                trip = (a["origin"], a["dest"], max(a["start"], tomorrow), a["end"], a.get("currency", s["currency"]), a.get("days"))
                 try:
-                    days = calendar(a["origin"], a["dest"], max(a["start"], tomorrow), a["end"],
-                                    dict(s, currency=a.get("currency", s["currency"])), {}, a.get("days"))
+                    if trip not in shared:
+                        shared[trip] = calendar(*trip[:4], dict(s, currency=trip[4]), {}, trip[5])
+                    days = shared[trip]
                 except Exception:  # SerpApi down or out of searches: try again next hour
                     log_error()
                     keep.append(a)
@@ -1694,8 +1729,8 @@ def check_deals(s, hour=None):
         p, chat_id = read_json(pf, {}), int(pf.parent.name)
         if not homes.get(str(chat_id)):
             continue
-        if p.get("deals"):
-            if p.get("deals_sent", "") <= (today - timedelta(days=DEALS_EVERY)).isoformat():
+        if p.get("deals"):  # not while SerpApi is nearly out: customers' own searches come first
+            if alert_mode["every"] and p.get("deals_sent", "") <= (today - timedelta(days=DEALS_EVERY)).isoformat():
                 send_deals(s["bot_token"], chat_id, p["deals"], s)
                 update_profile(chat_id, deals_sent=today.isoformat())
                 record("deals", "weekly sent " + ",".join(p["deals"]), chat=chat_id)
@@ -1757,7 +1792,7 @@ def alert_loop():
         try:
             s = load_settings()
             if s["bot_token"] and s["serpapi_key"]:
-                check_alerts(s)
+                check_alerts(s, serpapi_left(s))
                 check_deals(s)
         except Exception:
             log_error()
@@ -3304,8 +3339,7 @@ class Dashboard(BaseHTTPRequestHandler):
                               for n, h in health.items()) or '<tr><td colspan="3"><small>Checking… refresh in a moment.</small></td></tr>'
         alerts = sum(len(read_json(f, [])) for f in USERS_DIR.glob("*/alerts.json"))
         health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
-                        f"<td>about {alerts} SerpApi searches a day (1 per alert, max {ALERTS_PER_CUSTOMER} per customer, "
-                        f"{ALERT_DAYS} days)</td></tr>")
+                        f"<td>{alert_note(alerts)}</td></tr>")
         health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
         new = new_customers()
         new_rows = "".join(

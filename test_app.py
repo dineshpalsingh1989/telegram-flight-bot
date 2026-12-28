@@ -1041,6 +1041,23 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
     app.check_alerts(dict(s, bot_token="t"))  # same day: not searched or sent again
 assert len(sent) == 1 and "Price drop" in sent[0][1]["text"] and "420" in sent[0][1]["text"], sent
 assert app.alerts_of(1999)[0]["target"] == 420, "next message only if it drops again"
+assert [app.alert_every(n) for n in (None, 500, 100, 99, 30, 29, 0)] == [1, 1, 1, 3, 3, None, None]
+both = [dict(app.alerts_of(1999)[0], target=400, checked="")]
+app._save_alerts(1999, both)
+app._save_alerts(1998, both)
+calls = []
+with mock.patch.object(app, "tg", side_effect=fake_tg), \
+     mock.patch.object(app, "http_json", side_effect=lambda u, *a, **k: calls.append(u) or cal):
+    app.check_alerts(dict(s, bot_token="t"), left=10)
+    assert not calls and "paused" in app.alert_note(2), "few searches left: customers' searches first"
+    app.check_alerts(dict(s, bot_token="t"), left=50)
+    assert len(calls) == 1, "two customers watching the same trip: one search"
+    app._save_alerts(1999, [dict(app.alerts_of(1999)[0], checked=(app.date.today() - app.timedelta(days=2)).isoformat())])
+    app.check_alerts(dict(s, bot_token="t"), left=50)
+    assert len(calls) == 1 and "every 3 days" in app.alert_note(2), "low on searches: every 3 days"
+    app.check_alerts(dict(s, bot_token="t"), left=500)
+    assert len(calls) == 2, "plenty again: daily"
+app._save_alerts(1998, [])
 app._save_alerts(1999, [dict(app.alerts_of(1999)[0], end="2000-01-01")])
 app.check_alerts(dict(s, bot_token="t"))
 assert app.alerts_of(1999) == [], "a trip whose dates passed stops being watched"
