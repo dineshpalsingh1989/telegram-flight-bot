@@ -18,6 +18,9 @@ from google.genai import errors as genai_errors, types as genai_types
 from pydantic import BaseModel, Field
 
 PORT = 8000
+# DASHBOARD_LAN=192.168.0.116 (comma list): also open the dashboard to the home network at those addresses (no password!)
+LAN_NAMES = [x.strip() for x in os.environ.get("DASHBOARD_LAN", "").split(",") if x.strip()]
+OK_HOSTS = {f"{h}:{PORT}" for h in ["127.0.0.1", "localhost", *LAN_NAMES]}
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
 DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "auto",
             "nearby_days": True,  # nearby_days: also compare the days around each search (+1 SerpApi search)
@@ -3446,7 +3449,7 @@ class Dashboard(BaseHTTPRequestHandler):
 
     def local_only(self):
         # the page shows your keys: refuse any Host but this PC (stops DNS-rebinding sites from reading it)
-        if self.headers.get("Host") not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+        if self.headers.get("Host") not in OK_HOSTS:
             self.send_error(403)
             return False
         return True
@@ -3475,7 +3478,7 @@ class Dashboard(BaseHTTPRequestHandler):
         if not self.local_only():
             return
         origin = self.headers.get("Origin")
-        if origin and origin not in (f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"):
+        if origin and origin not in {"http://" + h for h in OK_HOSTS}:
             return self.send_error(403)  # block other websites posting to this local dashboard
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -3618,5 +3621,5 @@ if __name__ == "__main__":
     threading.Thread(target=bot_loop, daemon=True).start()
     _io.submit(check_health, load_settings())
     threading.Thread(target=alert_loop, daemon=True).start()
-    print(f"Dashboard: http://127.0.0.1:{PORT}")
-    ThreadingHTTPServer(("127.0.0.1", PORT), Dashboard).serve_forever()
+    print(f"Dashboard: http://{(LAN_NAMES or ['127.0.0.1'])[0]}:{PORT}")
+    ThreadingHTTPServer(("0.0.0.0" if LAN_NAMES else "127.0.0.1", PORT), Dashboard).serve_forever()

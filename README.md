@@ -324,7 +324,7 @@ Then copy your private files from the bot folder on your PC (PowerShell; Windows
 scp -r settings.json homes.json ai_usage.json brain users logs pi@raspberrypi.local:~/telegram-flight-bot/
 ```
 
-On the Pi run `sudo systemctl restart flightbot`. **Stop the bot on your PC first**: two copies fight over Telegram messages. The bot starts by itself when the Pi powers on, restarts if it crashes, and uses Malaysia time for its daytime-only messages. Logs: `journalctl -u flightbot -f`. The dashboard stays private on the Pi: from your PC run `ssh -L 8000:127.0.0.1:8000 pi@raspberrypi.local` and open http://127.0.0.1:8000. To update later: `git pull && sudo systemctl restart flightbot`.
+On the Pi run `sudo systemctl restart flightbot`. **Stop the bot on your PC first**: two copies fight over Telegram messages. The bot starts by itself when the Pi powers on, restarts if it crashes, and uses Malaysia time for its daytime-only messages. Logs: `journalctl -u flightbot -f`. The dashboard stays private on the Pi: from your PC run `ssh -L 8000:127.0.0.1:8000 pi@raspberrypi.local` and open http://127.0.0.1:8000. To update later: `git pull && sudo systemctl restart flightbot`. To open the dashboard to your home network instead (no password, so only on a network you trust): add `Environment=DASHBOARD_LAN=192.168.0.116` (the Pi's address) to `/etc/systemd/system/flightbot.service`, then `sudo systemctl daemon-reload && sudo systemctl restart flightbot` and open http://192.168.0.116:8000.
 
 ## Safeguards
 
