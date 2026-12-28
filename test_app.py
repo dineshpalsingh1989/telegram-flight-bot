@@ -828,6 +828,23 @@ assert "Deals KUL → Japan" in sent[-1][1]["text"], sent[-1][1]["text"]
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
     app.handle("t", {"chat": {"id": 991}, "text": "kl to china 20 jan"}, s)  # a date: the trip, not the country list
 assert "Cheapest places to fly in" not in sent[-1][1]["text"], sent[-1][1]["text"]
+# "cheapest flight to china" with no date: the whole country, not 30 days to Beijing; "malaysia" is not Malatya (MLX)
+for chat, ask, where in ((992, "check cheapest flight to china", "China"), (993, "cheapest flight to malaysia", "Malaysia")):
+    app.homes[str(chat)] = "KUL"
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+        app.handle("t", {"chat": {"id": chat}, "text": ask}, s)
+    assert f"Cheapest places to fly in {where}" in sent[-1][1]["text"], sent[-1][1]["text"]
+assert u("cheapest flight to japan next month")["flex_from"] == "2027-01-01", "next month, not the next 30 days"
+assert u("find me cheap flight to tokyo").get("flex_from"), "cheap = show the cheap days, not 'what date?'"
+# the free brain learns country words: once "中国" -> china, the next customer gets China's cities with no Gemini
+assert app.learn("中国", "china", "Gemini") == "中国" and app.BRAIN["words"]["中国"]["means"] == "china"
+assert app._agrees("china", app.TripAI(country="China"), {}, date.today())
+assert not app._agrees("china", app.TripAI(country="Japan"), {}, date.today()), "Gemini must agree before it is learned"
+app.homes["994"] = "KUL"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+    app.handle("t", {"chat": {"id": 994}, "text": "最便宜 中国"}, s)
+assert "Cheapest places to fly in China" in sent[-1][1]["text"], sent[-1][1]["text"]
+app.forget("中国")
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

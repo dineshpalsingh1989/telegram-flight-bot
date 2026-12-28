@@ -475,7 +475,7 @@ _WORLD_RE = _names_re(n for n in WORLD["cities"] if n not in CITIES) if WORLD["c
 # words that follow "to"/"from" but are not places, so the typo fixer leaves them alone
 _NOT_PLACES = {"book", "find", "check", "travel", "visit", "know", "make", "help", "home", "there", "where",
                "fly", "flight", "flights", "ticket", "tickets", "the", "my", "go", "see", "back", "balik",
-               "pergi", "cari", "beli", "tiket", "next", "this", "that", "come", "somewhere", "anywhere",
+               "pergi", "cari", "beli", "tiket", "malaysia", "next", "this", "that", "come", "somewhere", "anywhere",
                "everywhere", "where", "there", "here", "have", "with", "your", "ask", "buy", "know", "bercuti",
                "holiday", "vacation", "jalan", "melancong", "honeymoon", "overseas", "oversea", "airport", "work",
                "office", "school", "kampung", "rumah", "bandar", "town", "city", "abroad", "luar", "negara"}
@@ -772,7 +772,8 @@ def understand(text, slots, today=None):
         slots.pop("oneway", None)
     if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and "out" not in slots):
         month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
-        flex_range(slots, today, month=_month(month[1]) if month else None)
+        when = None if month else _period(low, today) or (None, None)  # "cheapest next month"
+        flex_range(slots, today, month=_month(month[1]) if month else None, start=when and when[0], end=when and when[1])
         got = True
     elif slots.get("done") and slots.get("out") and not dated and _CHEAPER_RE.search(low):
         flex_range(slots, today)  # "anything cheaper?" after a search: the days around it
@@ -806,7 +807,7 @@ _ROUND_RE = re.compile(r"\b(both ways?|go (?:and|&) back|round ?trip|return (?:t
 # "cheapest day/date to fly", "when is it cheapest", "bila paling murah", "any date": search a whole month
 _CHEAP_DAY_RE = re.compile(r"\b(cheapest|cheaper|murah|termurah)\s+(date|dates|day|days|time|week|tarikh|hari)\b"
                            r"|\bwhen\b.*\bcheap|\bbila\b.*\bmurah|\b(flexible|fleksibel|any ?date|any ?day)\b")
-_CHEAP_RE = re.compile(r"\b(cheapest|lowest|termurah|paling murah)\b")  # with no date given: show the cheap days
+_CHEAP_RE = re.compile(r"\b(cheapest|cheap|lowest|termurah|paling murah|murah)\b")  # with no date given: show the cheap days
 
 
 def flex_range(slots, today, month=None, start=None, end=None):
@@ -933,7 +934,7 @@ def learn(word, means, source):
         return None
     if re.fullmatch(r"[A-Za-z]{3}", means) and means.upper() in CODES:
         kind, entry = "places", {"code": means.upper()}
-    elif means.lower() in MEANINGS or re.fullmatch(r"([1-9]|[1-5]\d) days", means.lower()):
+    elif means.lower() in MEANINGS or means.lower() in COUNTRY_IDS or re.fullmatch(r"([1-9]|[1-5]\d) days", means.lower()):
         kind, entry = "words", {"means": means.lower()}
     else:
         return None
@@ -1060,7 +1061,7 @@ def load_chat(chat_id, limit=500):
 
 class WordMeaning(BaseModel):
     text: str = Field(description="the word(s) exactly as written in the message")
-    means: str = Field(description="an airport code, or one of the listed meanings")
+    means: str = Field(description="an airport code, a country in English, or one of the listed meanings")
 
 
 class TripAI(BaseModel):
@@ -1111,7 +1112,8 @@ Return only what THIS message says; leave everything else null.
   an emoji is fine, ask for what's missing naturally. Never invent prices or flight times.
 - learned_words: teach a simple keyword bot this message's words, copied exactly as written (any language,
   slang or spelling), one word or short phrase each, with what it means:
-  a place name -> its 3-letter airport code; or one of: one way, direct, back (= the return trip), to, from,
+  a city or airport name -> its 3-letter airport code; a country name -> the country in lowercase English
+  (e.g. 中国 -> china, 日本 -> japan); or one of: one way, direct, back (= the return trip), to, from,
   today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length),
   cheapest (= asking for the cheapest day), round trip (= both ways).
   Use ignore for other non-English filler words with no trip meaning (like "I want", "please").
@@ -1275,6 +1277,9 @@ def _agrees(means, t, slots, today):
               "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
     if m in checks:
         return bool(checks[m])
+    if m in COUNTRY_IDS:  # "中国" -> china only if Gemini read the message as China too
+        return COUNTRY_IDS.get((t.country or "").strip().lower()) == COUNTRY_IDS[m] or CITIES.get(m) == t.destination
+
     return len(m) == 3 and m.upper() in (slots.get("origin"), slots.get("dest"))
 
 
@@ -1781,12 +1786,17 @@ def handle(token, msg, s):
                     reply = not_understood(slots)
             anywhere = slots.pop("anywhere", False) or (  # Gemini or the free brain: no place in mind
                 _ANYWHERE_RE.search(low) and not _places(apply_brain(text), apply_brain(text).lower()))
-            country = _COUNTRY_RE.search(low)  # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart
+            low_b = apply_brain(text).lower()  # learned words too: "中国" counts as china
+            country = _COUNTRY_RE.search(low_b)  # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart
             area = slots.pop("area", None) or (country and not anywhere and country[1])
-            dated = [slots.get(k) for k in ("out", "ret", "flex_from")] != dates_before  # "japan next month"
+            # "cheapest to china" with no date: the country's cheapest cities, not the next 30 days to Beijing
+            cheap_only = (_CHEAP_RE.search(low_b) and not _DATE_RE.search(low) and not re.search(r"\b" + _MON, low)
+                          and not _period(low, date.today()))
+            dated = [slots.get(k) for k in ("out", "ret", "flex_from")] != dates_before and not cheap_only
             if reply is None and area and not dated and slots.get("dest") in (None, CITIES.get(area)):
                 # "how about china", "around japan": the country's cheapest cities, not only its main airport
-                slots.pop("dest", None)
+                for key in ("dest", "flex_from", "flex_to", "flex_range"):
+                    slots.pop(key, None)
                 slots["area"] = area
                 reply, as_html = promo_reply(chat_id, slots, s, buttons)
             if reply is None and anywhere and not _DATE_RE.search(low):  # "promo other places", "where can I fly cheap"
