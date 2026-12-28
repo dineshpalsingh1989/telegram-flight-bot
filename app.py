@@ -45,6 +45,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
         "you book on the airline's official site or Google Flights.\n\n"
         "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
+        "🎁 \"deal alerts\": the cheapest flights to Asia, Japan, Europe... every week\n"
         "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
         "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
         "Or tap the buttons below 👇")
@@ -1096,6 +1097,8 @@ def log_chat(chat_id, who, text, sender=None):
                 p.update(name=name, username=sender.get("username", ""), language=sender.get("language_code", ""))
             p["messages"] += who == "user"
             p["last_seen"] = now
+            if who == "user":  # bot messages (like the weekly deals) don't count as them being around
+                p["last_user"] = now
             pf.write_text(json.dumps(p, ensure_ascii=False), "utf-8")
     except (OSError, ValueError):  # a full disk must never stop the bot answering
         log_error()
@@ -1622,12 +1625,140 @@ def check_alerts(s):
             write_json(f, keep)
 
 
+# ---------- deal alerts: a quiet customer is asked once; then the cheapest places in the regions they pick, weekly ----------
+QUIET_DAYS, DEALS_EVERY, DEAL_REGIONS_MAX = 3, 7, 3
+DEAL_REGIONS = [("🌏 Asia", "asia"), ("🇯🇵 Japan", "japan"), ("🇰🇷 Korea", "korea"), ("🇹🇭 Thailand", "thailand"),
+                ("🇨🇳 China", "china"), ("🇦🇺 Australia", "australia"), ("🇪🇺 Europe", "europe"), ("🌍 Anywhere", "anywhere")]
+_REGION_NAME = {r: label.split(" ", 1)[1] for label, r in DEAL_REGIONS}
+_deal_cache = {}  # (origin, region, currency, day) -> places: customers from the same city share one search a day
+
+
+def region_keys(chosen):
+    keys = [{"text": ("✅ " if r in chosen else "") + label, "callback_data": "dr:" + r} for label, r in DEAL_REGIONS]
+    rows = [keys[i:i + 2] for i in range(0, len(keys), 2)]
+    return {"inline_keyboard": rows + ([[{"text": "🔕 Stop deal alerts", "callback_data": "deals:stop"}]] if chosen else [])}
+
+
+def deals_menu(chat_id):
+    chosen = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("deals", [])
+    return (f"🎁 Where would you like cheap flight deals to? Tap up to {DEAL_REGIONS_MAX}, and every week I'll send you "
+            "the cheapest places there 👇 (free, stop any time)"), region_keys(chosen)
+
+
+def deals_text(origin, region, s, currency):
+    """This week's cheapest return trips from origin to a region: (html, buttons), or (None, None)."""
+    day = date.today().isoformat()
+    key = (origin, region, currency, day)
+    if key not in _deal_cache:
+        for old in [k for k in _deal_cache if k[3] != day]:
+            del _deal_cache[old]
+        _deal_cache[key] = explore(origin, dict(s, currency=currency), None if region == "anywhere" else region)
+    places = [x for x in _deal_cache[key] if x["code"] != origin][:4]
+    if not places:
+        return None, None
+    e = html.escape
+    lines = [f"🎁 <b>Cheap flights to {e(_REGION_NAME[region])} this week</b> from {e(origin)} (return, about a week)"]
+    lines += [f"   • {e(x['name'])}" + (f", {e(x['country'])}" if x["country"] and x["country"] != x["name"] else "")
+              + f" · {nice_date(x['out'])[:-5]} → {nice_date(x['ret'])[:-5]} · <b>{x['price']:,} {e(currency)}</b>"
+              for x in places]
+    lines += ["", "Tap one to see its flights 👇 · say \"deal alerts\" to change places, \"stop deals\" to stop"]
+    keys = [{"text": f"{x['name'][:14]} · {x['price']:,}", "callback_data": f"f{origin}{x['code']}{x['out']}{x['ret']}"}
+            for x in places]
+    return "\n".join(lines), {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+
+def send_deals(token, chat_id, regions, s):
+    """One message per region; True if any was sent."""
+    origin = homes.get(str(chat_id))
+    currency = user_currency(chat_id) or s["currency"]
+    sent_any = False
+    for region in regions:
+        try:
+            text, keys = deals_text(origin, region, s, currency)
+            if text:
+                tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keys,
+                   disable_web_page_preview=True)
+                sent_any = True
+        except Exception:  # SerpApi out of searches, or they blocked the bot: try again next week
+            log_error()
+    return sent_any
+
+
+def check_deals(s, hour=None):
+    """Hourly, in the daytime: ask quiet customers once if they want deals; send the weekly deals."""
+    if not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:  # never wake anyone up
+        return
+    today = date.today()
+    quiet = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - QUIET_DAYS * 86400))
+    for pf in USERS_DIR.glob("*/profile.json"):
+        p, chat_id = read_json(pf, {}), int(pf.parent.name)
+        if not homes.get(str(chat_id)):
+            continue
+        if p.get("deals"):
+            if p.get("deals_sent", "") <= (today - timedelta(days=DEALS_EVERY)).isoformat():
+                send_deals(s["bot_token"], chat_id, p["deals"], s)
+                update_profile(chat_id, deals_sent=today.isoformat())
+                record("deals", "weekly sent " + ",".join(p["deals"]), chat=chat_id)
+        elif not p.get("deals_asked") and p.get("messages", 0) >= 2 and p.get("last_user", p.get("last_seen", "9")) < quiet:
+            name = (p.get("name") or "").split(" ")[0]
+            try:
+                tg(s["bot_token"], "sendMessage", chat_id=chat_id,
+                   text=f"👋 Hi{' ' + name if name else ''}! Haven't seen you for a while 😊\n"
+                        f"Shall I send you cheap flight deals from {homes[str(chat_id)]} once a week? 🎁 "
+                        "Free, and you can stop any time.",
+                   reply_markup={"inline_keyboard": [[{"text": "✅ Yes please", "callback_data": "deals:yes"},
+                                                      {"text": "No thanks", "callback_data": "deals:no"}]]})
+            except Exception:  # they blocked the bot: don't ask again
+                log_error()
+            update_profile(chat_id, deals_asked=today.isoformat())
+            record("deals", "asked a quiet customer", chat=chat_id)
+
+
+def deals_button(token, chat_id, data, message_id, s):
+    """deals:yes / deals:no / deals:stop, and dr:<region> to add or remove a region."""
+    say = lambda text, **kw: tg(token, "sendMessage", chat_id=chat_id, text=text, **kw)
+    chosen = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("deals", [])
+    if data == "deals:no":
+        update_profile(chat_id, deals_asked=date.today().isoformat())
+        return say("No problem 👍 Say \"deal alerts\" any time if you change your mind.")
+    if data == "deals:stop":
+        update_profile(chat_id, deals=[])
+        record("deals", "stopped", chat=chat_id)
+        return say("🔕 Deal alerts stopped. Say \"deal alerts\" any time to start again.")
+    if data == "deals:yes":
+        text, keys = deals_menu(chat_id)
+        return say(text, reply_markup=keys)
+    region = data[3:]
+    if region not in _REGION_NAME:
+        return None
+    if not homes.get(str(chat_id)):
+        return say("Which city do you fly from first? Say e.g. \"home KL\", then pick your places again 😊")
+    if region in chosen:
+        chosen = [r for r in chosen if r != region]
+        note = f"Removed {_REGION_NAME[region]} 👍"
+    elif len(chosen) >= DEAL_REGIONS_MAX:
+        return say(f"You can pick up to {DEAL_REGIONS_MAX} places 🙏 Tap one with ✅ to remove it first.")
+    else:
+        chosen = chosen + [region]
+        note = f"✅ {_REGION_NAME[region]} added! Every week I'll send you its cheapest flights. Here's this week's 👇"
+    update_profile(chat_id, deals=chosen, **({"deals_sent": date.today().isoformat()} if chosen else {}))
+    record("deals", "regions " + (",".join(chosen) or "none"), chat=chat_id)
+    try:  # tick the button they tapped
+        tg(token, "editMessageReplyMarkup", chat_id=chat_id, message_id=message_id, reply_markup=region_keys(chosen))
+    except Exception:
+        log_error()
+    say(note)
+    if region in chosen and not send_deals(token, chat_id, [region], s):
+        say("I couldn't find deals there right now 😕 I'll try again next week.")
+
+
 def alert_loop():
     while True:
         try:
             s = load_settings()
             if s["bot_token"] and s["serpapi_key"]:
                 check_alerts(s)
+                check_deals(s)
         except Exception:
             log_error()
         time.sleep(3600)  # hourly; each alert is searched once a day
@@ -2042,7 +2173,7 @@ COUNTRY_IDS = {
     "turki": "/m/01znc_", "egypt": "/m/02k54", "mesir": "/m/02k54", "saudi arabia": "/m/01z215", "saudi": "/m/01z215",
     "arab saudi": "/m/01z215", "uae": "/m/0j1z8", "qatar": "/m/0697s", "usa": "/m/09c7w0", "america": "/m/09c7w0",
     "united states": "/m/09c7w0", "canada": "/m/0d060g", "malaysia": "/m/09pmkv",
-    "europe": "/m/02j9z", "eropah": "/m/02j9z", "eropa": "/m/02j9z"}  # regions work too (checked: Europe)
+    "europe": "/m/02j9z", "eropah": "/m/02j9z", "eropa": "/m/02j9z", "asia": "/m/0j0k"}  # regions work too (checked: Europe, Asia)
 _COUNTRY_RE = re.compile(r"\b(" + "|".join(sorted(map(re.escape, COUNTRY_IDS), key=len, reverse=True)) + r")\b")
 
 
@@ -2397,11 +2528,12 @@ def not_understood(slots):
 
 # what customers type (or tap on the menu) instead of /commands: the whole message must be just this
 WORD_COMMANDS = [("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
-                 ("/places", r"(my |saved )?places|tempat saya"), ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
+                 ("/places", r"(my |saved )?places|tempat saya"), ("/stopdeals", r"(stop|cancel|batal|no more) (my )?deals?( alerts?)?"), ("/deals", r"deals? alerts?|weekly deals|send me deals"),
+                 ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
                  ("/alerts", r"(my |price )?alerts?"), ("/help", r"help|menu|tolong|commands?"),
                  ("/reset", r"reset|start over|new search|mula semula|restart"), ("/cancel", r"cancel|batal")]
-MENU = {"keyboard": [[{"text": "🔎 New search"}, {"text": "📍 My places"}],
-                     [{"text": "🔔 My alerts"}, {"text": "🔐 Login"}, {"text": "❓ Help"}]],
+MENU = {"keyboard": [[{"text": "🔎 New search"}, {"text": "🎁 Deal alerts"}],
+                     [{"text": "📍 My places"}, {"text": "🔔 My alerts"}, {"text": "🔐 Login"}, {"text": "❓ Help"}]],
         "resize_keyboard": True, "is_persistent": True}
 
 
@@ -2431,10 +2563,14 @@ def user_currency(chat_id):
 
 
 def set_user_currency(chat_id, code):
+    update_profile(chat_id, currency=code)
+
+
+def update_profile(chat_id, **fields):
     pf = USERS_DIR / str(int(chat_id)) / "profile.json"
     with _users_lock:  # log_chat updates the same file
         p = read_json(pf, {"id": int(chat_id), "messages": 0})
-        p["currency"] = code
+        p.update(fields)
         pf.parent.mkdir(parents=True, exist_ok=True)
         write_json(pf, p)
 
@@ -2534,6 +2670,12 @@ def handle(token, msg, s):
         return send(text_, **({"reply_markup": keys} if keys else {}))
     if low == "/alerts":
         return send(alerts_text(chat_id, s))
+    if low == "/deals":
+        text_, keys = deals_menu(chat_id)
+        return send(text_, reply_markup=keys)
+    if low == "/stopdeals":
+        update_profile(chat_id, deals=[])
+        return send("🔕 Deal alerts stopped. Say \"deal alerts\" any time to start again.")
     if low == "/stopalerts":
         _save_alerts(chat_id, [])
         return send("🔕 All your price alerts are stopped.")
@@ -2767,6 +2909,8 @@ def handle_button(token, cq, s):
         trips[chat_id] = {"dest": trip[1], "out": trip[2], "ret": trip[3], "origin": old.get("origin"),
                           **{k: old[k] for k in ("adults", "children") if old.get(k)}}
         return handle(token, {"chat": {"id": chat_id}, "text": "plan my trip", "from": cq.get("from")}, s)
+    if cq.get("data", "").startswith(("deals:", "dr:")):
+        return deals_button(token, chat_id, cq["data"], cq["message"].get("message_id"), s)
     if cq.get("data", "") in ("file:pdf", "file:docx"):
         if chat_id not in last_plan:
             return tg(token, "sendMessage", chat_id=chat_id, text="That plan has expired 🙏 Ask me again, e.g. \"plan 4 days in Tokyo\".")

@@ -1286,6 +1286,57 @@ assert keys[0][0]["callback_data"] == "fKULCTS2027-01-122027-01-19" and keys[0][
 assert any("departure_id=KUL&arrival_id=CTS" in x for x in urls) and any("arrival_area_id=%2Fm%2F06mzp" in x for x in urls)
 assert app.trips[2101]["origin"] == "KUL" and "choices" not in app.trips[2101] and "dest" not in app.trips[2101]
 
+# deal alerts: a quiet customer is asked once, picks regions from buttons, and gets the cheapest places weekly
+assert app.word_command("🎁 Deal alerts") == "/deals" and app.word_command("stop deals") == "/stopdeals"
+assert app.word_command("stop alerts") == "/stopalerts" and app.word_command("my alerts") == "/alerts"
+for cid in (2201, 2202, 2203):
+    (app.USERS_DIR / str(cid)).mkdir(parents=True, exist_ok=True)
+for cid in (2201, 2202):
+    app.homes[str(cid)] = "KUL"
+    app.write_json(app.USERS_DIR / str(cid) / "profile.json", {"id": cid, "name": "Zatul A", "messages": 5,
+                                                            "last_seen": "2020-01-01 10:00:00"})
+app.write_json(app.USERS_DIR / "2203" / "profile.json", {"id": 2203, "messages": 5, "last_seen": "2020-01-01 10:00:00"})
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.check_deals(s, hour=3)
+    assert not sent, "never at night"
+    app.check_deals(s, hour=12)
+    app.check_deals(s, hour=13)
+offers = [m for m in sent if m[1].get("chat_id") in (2201, 2202, 2203)]
+assert len(offers) == 2 and "Hi Zatul!" in offers[0][1]["text"] and "from KUL once a week" in offers[0][1]["text"], offers
+assert offers[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "deals:yes", "asked once, only with a home city"
+calls = []
+def by_engine_deals(url, *a, **k):
+    calls.append(url)
+    return explore_data
+def tap(cid, data):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine_deals):
+        app.handle_button("t", {"id": "q", "data": data, "message": {"chat": {"id": cid}, "message_id": 7}}, s)
+tap(2201, "deals:yes")
+assert "Tap up to 3" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"][0][1]["callback_data"] == "dr:japan"
+tap(2201, "dr:japan")
+prof = app.read_json(app.USERS_DIR / "2201" / "profile.json", {})
+assert prof["deals"] == ["japan"] and prof["deals_sent"] == app.date.today().isoformat(), prof
+assert "Cheap flights to Japan this week" in sent[-1][1]["text"] and "1,389 MYR" in sent[-1][1]["text"], sent[-1]
+assert sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"].startswith("fKUL")
+assert any(m[0] == "editMessageReplyMarkup" and m[1]["reply_markup"]["inline_keyboard"][0][1]["text"] == "✅ 🇯🇵 Japan" for m in sent)
+assert len(calls) == 1 and "arrival_area_id=%2Fm%2F03_3d" in calls[0]
+for r in ("asia", "europe", "korea"):
+    tap(2201, "dr:" + r)
+assert "up to 3" in sent[-1][1]["text"] and app.read_json(app.USERS_DIR / "2201" / "profile.json", {})["deals"] == ["japan", "asia", "europe"]
+tap(2201, "dr:europe")
+assert app.read_json(app.USERS_DIR / "2201" / "profile.json", {})["deals"] == ["japan", "asia"], "tapping again removes it"
+tap(2202, "dr:japan")
+assert len(calls) == 3, "same city, same day: Japan deals are searched once (Japan + Asia = 2 searches, not 3)"
+app.update_profile(2201, deals_sent="2020-01-01")
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine_deals):
+    app.check_deals(s, hour=12)
+weekly = [m[1]["text"] for m in sent if m[1].get("chat_id") == 2201]
+assert len(weekly) == 2 and "Japan" in weekly[0] and "Asia" in weekly[1] and len(calls) == 3, (weekly, calls)
+tap(2201, "deals:stop")
+assert app.read_json(app.USERS_DIR / "2201" / "profile.json", {})["deals"] == [] and "stopped" in sent[-1][1]["text"]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
