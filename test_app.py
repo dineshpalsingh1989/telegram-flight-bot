@@ -136,7 +136,7 @@ assert json.loads((app.BRAIN_DIR / "words.json").read_text("utf-8"))["单程"]["
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), \
      mock.patch.object(app.genai, "Client", no_ai):
     app.handle("t", {"chat": {"id": 85}, "text": "kl 明天 单程 珀斯"}, s_ai)  # all learned: no Gemini needed
-assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": True, "done": True}, app.trips[85]
+assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": True, "last_price": 489, "done": True}, app.trips[85]
 assert app.understand("nak balik 回来 5 jan", {"out": "2027-01-01"}, T) and app.learn("回来", "back", "you") == "回来"
 assert app.understand("回来 5 jan", sl := {"out": "2026-12-20", "dest": "PER"}, T) and sl["ret"] == "2027-01-05"
 assert app.learn("一周", "7 days", "you") == "一周" and app.understand("kl to perth 8 dec 一周", sl := {}, T) and sl["ret"] == "2026-12-15"
@@ -173,7 +173,7 @@ with mock.patch.object(app.genai, "Client", return_value=auto_client):
     assert tried == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], "one smart try, then Flash-Lite"
     tried[:] = ["skip the 429"]
     app.generate(s_ai, hard=True, contents="x")
-    assert tried[-1] == "gemini-3.8-flash", "hydrogen is resting: the next smart model"
+    assert tried[-1] == "gemini-helium", "hydrogen is resting: the next smart model"
     tried.clear()
     app.generate(s_ai, contents="x")  # easy: Flash-Lite first
     assert tried[0] == "gemini-3.5-flash-lite", tried
@@ -714,6 +714,9 @@ assert u("fly to bangkok on january fifth")["out"].endswith("-01-05") and u("5th
 assert "out" not in u("first class to tokyo"), "an ordinal only counts next to a month"
 assert u("kl to seoul south korea") == {"origin": "KUL", "dest": "ICN"}, "korea inside south korea is one place"
 assert u("to the philippines")["dest"] == "MNL" and u("uk")["dest"] == "LHR" and u("maldives")["dest"] == "MLE"
+assert u("kl to perth australia") == {"origin": "KUL", "dest": "PER"}, "the city's country is not a second place (was from SYD)"
+assert [u(f"kl to {x}")["dest"] for x in ("kelantan", "pahang", "jepang", "singapura", "macau")] == ["KBR", "KUA", "NRT", "SIN", "MFM"], \
+    "not Kuantan, Pohang, Sepang, nothing, Macas"
 
 # what the human-style tester found (tests/human/play.py); today in u() = Mon 7 Dec 2026
 done = lambda d: dict(d, done=True)
@@ -731,6 +734,13 @@ assert "out" not in u("1st class to perth") and "out" not in u("at 10.12")
 assert u("kl to perth 2027-01-05")["out"] == "2027-01-05" and u("10-12 jan") == {"out": "2027-01-10", "ret": "2027-01-12"}
 assert u("kl to perth in 2 weeks")["out"] == "2026-12-21" and "days" not in u("kl to perth in 2 weeks")
 assert (u("kl to perth next week")["flex_from"], u("kl to perth next week")["flex_to"]) == ("2026-12-14", "2026-12-20")
+assert u("kl ke penang jumaat minggu depan")["out"] == "2026-12-18" and u("friday next week")["out"] == "2026-12-18"
+assert u("kl to perth 15 jan, go back on friday")["ret"] == "2027-01-22", "go back friday = after departure"
+sl = done(u("kl to bali 18 feb back 22 feb")); app.understand("actually make it friday", sl, T)
+assert sl["out"] == "2027-02-19", "that trip's friday, not this week's (a 1-year trip)"
+assert u("kl to tokyo 20 jan 3d2n")["ret"] == "2027-01-22"
+sl = done(u("kl to perth 15 jan one way")); app.understand("cheapest", sl, T)
+assert sl["flex_from"] == "2027-01-08", "cheapest after a search = the days around it, not 'didn't get that'"
 assert u("nak pergi jepun bulan depan")["flex_from"] == "2027-01-01" and u("nak pergi jepun bulan depan")["dest"] == "NRT"
 assert u("kl to perth jan 2027")["flex_to"] == "2027-01-31" and "flex_from" not in u("i may go to perth")
 assert u("kl to bali next weekend")["out"] == "2026-12-18" and u("kl to bali this weekend")["out"] == "2026-12-11"
@@ -828,6 +838,368 @@ assert "Deals KUL → Japan" in sent[-1][1]["text"], sent[-1][1]["text"]
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
     app.handle("t", {"chat": {"id": 991}, "text": "kl to china 20 jan"}, s)  # a date: the trip, not the country list
 assert "Cheapest places to fly in" not in sent[-1][1]["text"], sent[-1][1]["text"]
+# "cheapest flight to china" with no date: the whole country, not 30 days to Beijing; "malaysia" is not Malatya (MLX)
+for chat, ask, where in ((992, "check cheapest flight to china", "China"), (993, "cheapest flight to malaysia", "Malaysia")):
+    app.homes[str(chat)] = "KUL"
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+        app.handle("t", {"chat": {"id": chat}, "text": ask}, s)
+    assert f"Cheapest places to fly in {where}" in sent[-1][1]["text"], sent[-1][1]["text"]
+assert u("cheapest flight to japan next month")["flex_from"] == "2027-01-01", "next month, not the next 30 days"
+assert u("find me cheap flight to tokyo").get("flex_from"), "cheap = show the cheap days, not 'what date?'"
+# the free brain learns country words: once "中国" -> china, the next customer gets China's cities with no Gemini
+assert app.learn("中国", "china", "Gemini") == "中国" and app.BRAIN["words"]["中国"]["means"] == "china"
+assert app._agrees("china", app.TripAI(country="China"), {}, date.today())
+assert not app._agrees("china", app.TripAI(country="Japan"), {}, date.today()), "Gemini must agree before it is learned"
+app.homes["994"] = "KUL"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+    app.handle("t", {"chat": {"id": 994}, "text": "最便宜 中国"}, s)
+assert "Cheapest places to fly in China" in sent[-1][1]["text"], sent[-1][1]["text"]
+app.forget("中国")
+assert not app._agrees("weekend", app.TripAI(depart_date="2027-03-10"), {}, T), "raya (March) is not 'weekend'"
+assert app._agrees("weekend", app.TripAI(depart_date="2026-12-11"), {}, T)
+# a new customer (no home): "cheapest to china" -> "kl" still shows China; "from malaysia" is where they are, not the trip;
+# "ke mana murah" is anywhere, not an unknown place "mana"; "2 pax" after Japan's cities stays in Japan
+app.homes.pop("995", None)
+for chat, msgs, want in ((995, ["cheapest flight to china", "kl"], "Cheapest places to fly in China"),
+                         (996, ["cheapest flight from malaysia to japan"], "Cheapest places to fly in Japan"),
+                         (997, ["nak pergi ke mana yang murah"], "Cheapest places to fly</b>"),
+                         (998, ["cheapest flight to japan", "2 pax"], "Cheapest places to fly in Japan")):
+    if chat != 995:
+        app.homes[str(chat)] = "KUL"
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+        for m in msgs:
+            app.handle("t", {"chat": {"id": chat}, "text": m}, s)
+    assert want in sent[-1][1]["text"], (msgs, sent[-1][1]["text"])
+
+# /login: email, then password (deleted from the chat at once); a new email types the password twice to register
+from concurrent.futures import Future
+def run_now(f, *a, **k):  # background saves run inline, inside the mocks (never a real Firebase call)
+    fut = Future()
+    try:
+        fut.set_result(f(*a, **k))
+    except Exception as e:
+        fut.set_exception(e)
+    return fut
+s_fb = dict(s, firebase_api_key="k", firebase_db_url="https://db.test/")
+auth_calls, db_calls, accounts = [], [], {}
+def fake_firebase(url, body, form=False):
+    auth_calls.append(url)
+    if "securetoken" in url:
+        return {"id_token": "tok2", "refresh_token": "r2"}, None
+    if "signUp" in url:
+        if body["email"] in accounts:
+            return None, "EMAIL_EXISTS"
+        accounts[body["email"]] = body["password"]
+    elif accounts.get(body["email"]) != body["password"]:
+        return None, "INVALID_LOGIN_CREDENTIALS"  # Firebase hides whether the email exists
+    return {"idToken": "tok", "refreshToken": "r1", "localId": "uid-" + body["email"]}, None
+cloud = {}
+def fake_db(chat_id, token, s_, data=None):
+    db_calls.append((chat_id, token, data))
+    return cloud.setdefault(chat_id, {}).update(data) if data is not None else cloud.get(chat_id)
+def say(chat, text, mid=1):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "_firebase", side_effect=fake_firebase), \
+         mock.patch.object(app, "_db", side_effect=fake_db), mock.patch.object(app._io, "submit", side_effect=run_now), \
+         mock.patch.object(app, "http_json", side_effect=by_engine5):
+        app.handle("t", {"chat": {"id": chat}, "message_id": mid, "text": text}, s_fb)
+    return sent[-1][1].get("text", "")
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle("t", {"chat": {"id": 1995}, "text": "/login"}, s)
+assert "isn't switched on" in sent[-1][1]["text"], "no Firebase settings: login is off"
+assert "email" in say(1995, "/login")
+assert "doesn't look like an email" in say(1995, "kl to perth")
+assert "password" in say(1995, "Ali@Gmail.com")
+assert "If this email is new" in say(1995, "secret123", mid=41)
+assert ("deleteMessage", {"chat_id": 1995, "message_id": 41}) in sent, "the password is deleted from the chat"
+assert "don't match" in say(1995, "secret999", mid=42)
+assert "If this email is new" in say(1995, "secret123", mid=43)
+assert "Account created" in say(1995, "secret123", mid=44) and accounts == {"ali@gmail.com": "secret123"}
+me = app.login_of(1995)
+assert me["uid"] == "uid-ali@gmail.com" and me["refresh"] == "r1" and "secret" not in json.dumps(me)
+chat_log = (app.USERS_DIR / "1995" / "chat.jsonl").read_text("utf-8")
+assert "secret" not in chat_log and "[password, deleted]" in chat_log, "a password never reaches the logs or Gemini"
+assert cloud[1995]["uid"] == "uid-ali@gmail.com" and cloud[1995]["email"] == "ali@gmail.com"
+assert "already logged in" in say(1995, "/login")
+# a logged-in search saves the place under their Telegram id
+app.homes["1995"] = "KUL"
+say(1995, "cheapest flight to china")
+assert cloud[1995]["places"] == ["China"] and cloud[1995]["home"] == "KUL", cloud[1995]
+assert "Logged out" in say(1995, "/logout") and not app.login_of(1995).get("uid")
+# the same account from another Telegram: wrong password first, then right; cloud places and home come back
+cloud[1996] = {"uid": "uid-ali@gmail.com", "home": "PEN", "places": ["NRT"]}
+say(1996, "/login"), say(1996, "ali@gmail.com")
+assert "If this email is new" in say(1996, "wrong", mid=7)
+assert "so that password was wrong" in say(1996, "wrong", mid=8), "an existing email is never registered twice"
+reply = say(1996, "secret123", mid=9)
+assert "Welcome back" in reply and "NRT" in reply and app.homes["1996"] == "PEN", reply
+assert "Okay, no login" in (say(1997, "/login"), say(1997, "/cancel"))[1] and 1997 not in app.login_steps
+say(1997, "/login")
+assert "Hi" in say(1997, "/start") and 1997 not in app.login_steps, "a command in the middle of a login cancels it"
+# the tip comes once, only after a few messages and a result, and never for someone logged in
+for i in range(3):
+    say(1998, "hi")
+app.homes["1998"] = "KUL"
+assert "say \"login\"" in say(1998, "cheapest flight to china") and "say \"login\"" not in say(1998, "cheapest flight to japan")
+assert not app.offer_login(1995, s)
+
+# Health panel: each key checked with free calls; red when a key is bad, so it can be swapped
+import urllib.error
+assert all(h["ok"] is None for h in app.check_health(dict(app.DEFAULTS)).values()), "no keys: all off, none red"
+def fake_get(url, timeout=20):
+    if "serpapi" in url:
+        return {"total_searches_left": 0, "plan_name": "Free Plan"}
+    if "generativelanguage" in url:
+        raise urllib.error.HTTPError(url, 400, "bad", {}, None)
+    return {"users": True}  # the database answered with no login: rules missing
+s_all = dict(s_fb, bot_token="b", serpapi_key="k", gemini_key="g")
+with mock.patch.object(app, "_get", side_effect=fake_get), mock.patch.object(app, "_firebase", return_value=(None, "INVALID_LOGIN_CREDENTIALS")), \
+     mock.patch.object(app, "tg", return_value={"username": "testbot"}):
+    h = app.check_health(s_all)
+assert h["Telegram"]["ok"] and "@testbot" in h["Telegram"]["detail"] and h["Firebase login"]["ok"]
+assert h["SerpApi"]["ok"] is False and "no searches left" in h["SerpApi"]["detail"]
+assert h["Gemini"]["ok"] is False and "swap the key" in h["Gemini"]["detail"]
+assert h["Firebase database"]["ok"] is False and "OPEN TO EVERYONE" in h["Firebase database"]["detail"]
+locked = lambda url, timeout=20: (_ for _ in ()).throw(urllib.error.HTTPError(url, 401, "no", {}, None))
+app.cloud_status.update(ok=False, time="now", error="HTTP Error 401: Unauthorized")
+with mock.patch.object(app, "_get", side_effect=locked):
+    assert "last save failed" in app._check_firebase_db(s_fb)[1], "saves refused: the rules need fixing"
+app.cloud_status.clear()
+with mock.patch.object(app, "_get", side_effect=locked):
+    assert app._check_firebase_db(s_fb)[0] is True
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert "<td>SerpApi</td><td>❌ problem</td>" in dash and "Check now" in dash and "Last checked" in dash
+
+# real chat: "chepest flight in china" went to Gemini, whose smart model hung 45 s; typos are read for free now
+assert app.understand("chepest flight in china", {}) and app._CHEAP_RE.search("cheapst") and not app._CHEAP_RE.search("chest")
+class ReadTimeout(Exception):  # stands in for httpx2's
+    pass
+tried = []
+def slow_then_fast(model, **kw):
+    tried.append((model, kw["config"].http_options))
+    if len(tried) == 1:
+        raise ReadTimeout("slow")
+    return mock.Mock(usage_metadata=None)
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=slow_then_fast))):
+    app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
+assert len(tried) == 2 and tried[0][1].timeout == 15_000, "a slow model hands over after 15 s"
+app._resting.clear()
+
+# holidays without Gemini: the days around the next one
+from datetime import date as _d
+for words, first in (("kl to bali raya", "2027-03-06"), ("cheapest to penang cny", "2027-02-03"),
+                     ("kl ke langkawi raya haji", "2027-05-14"), ("bangkok cuti sekolah", "2027-03-06"),
+                     ("kl to perth christmas", "2027-12-19")):
+    assert app.understand(words, sl := {}, _d(2026, 12, 28)) and sl.get("flex_from") == first, (words, sl)
+assert app._period("cuti sekolah", _d(2027, 4, 1))[0] == _d(2027, 5, 22), "the next school break, not a past one"
+# regions: "cheapest flight to europe" = Europe's cheapest cities (Google's Europe id), not "don't know europe"
+app.homes["1999"] = "KUL"
+say(1999, "cheapest flight to europe")
+assert "Cheapest places to fly in Europe" in sent[-1][1]["text"] and any("%2Fm%2F02j9z" in x for x in urls), sent[-1][1]["text"]
+# "checking every airline..." comes first and is deleted when the answer arrives
+sent.clear()
+real_fake_tg = fake_tg
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or ({"message_id": 77} if method == "sendMessage" else {})
+say(1999, "cheapest flight to japan")
+methods = [(m, kw.get("text", "")[:20]) for m, kw in sent]
+assert methods[1][1].startswith("🔎 Checking") and ("deleteMessage", "") in methods and "Japan" in sent[-1][1]["text"], methods
+fake_tg = real_fake_tg
+say(1999, "hi")
+assert sum(m == "sendMessage" for m, _ in sent[-2:]) == 1 or "Checking" not in sent[-2][1].get("text", ""), "no search, no 'checking'"
+# trust: free, no card details, official sites
+assert "never charge you or ask for card" in app.HELP
+o = fake["other_flights"][0]
+assert 'href="https://www.flyscoot.com"' in app.details_text(o, "MYR", "https://example.test", None)
+# saved places for logged-in customers: /places buttons, a tap = that place's cheapest days
+assert "Say \"login\"" in say(1999, "/places")
+app._save_login(1999, {"uid": "u", "email": "a@b.c", "refresh": "r", "places": ["NRT", "China"]})
+say(1999, "/places")
+keys = sent[-1][1]["reply_markup"]["inline_keyboard"][0]
+assert [k["text"] for k in keys] == ["Tokyo (NRT)", "China"] and keys[1]["callback_data"] == "p:China", keys
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5), \
+     mock.patch.object(app, "_db", side_effect=fake_db), mock.patch.object(app, "_firebase", side_effect=fake_firebase), \
+     mock.patch.object(app._io, "submit", side_effect=run_now):
+    app.handle_button("t", {"id": "q", "data": "p:China", "message": {"chat": {"id": 1999}}}, s_fb)
+assert "Cheapest places to fly in China" in sent[-1][1]["text"]
+# price alerts: "alert me below 800" after a search; checked once a day; one message per drop
+app.trips[1999] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "done": True, "last_price": 489}
+assert "below 800" in say(1999, "alert me below 800") and app.alerts_of(1999)[0]["target"] == 800
+assert "below 488" in say(1999, "notify me if cheaper"), "no price: anything under the price just shown"
+assert len(app.alerts_of(1999)) == 1, "the same route replaces its alert"
+assert "Search a trip first" in say(1990, "alert me")
+assert "KUL → PER" in say(1999, "/alerts")
+app._save_alerts(1999, [dict(app.alerts_of(1999)[0], target=500)])
+cal = {"prices": [{"outbound_date": "2099-01-15", "price": 420}]}
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=cal):
+    app.check_alerts(dict(s, bot_token="t"))
+    app.check_alerts(dict(s, bot_token="t"))  # same day: not searched or sent again
+assert len(sent) == 1 and "Price drop" in sent[0][1]["text"] and "420" in sent[0][1]["text"], sent
+assert app.alerts_of(1999)[0]["target"] == 420, "next message only if it drops again"
+app._save_alerts(1999, [dict(app.alerts_of(1999)[0], end="2000-01-01")])
+app.check_alerts(dict(s, bot_token="t"))
+assert app.alerts_of(1999) == [], "a trip whose dates passed stops being watched"
+assert "stopped" in say(1999, "/stopalerts")
+
+# no slash needed: words and menu buttons work as commands; a trip sentence is never a command
+for words, cmd in (("my places", "/places"), ("📍 My places", "/places"), ("login", "/login"), ("Log in", "/login"),
+                   ("🔔 My alerts", "/alerts"), ("stop alerts", "/stopalerts"), ("start over", "/reset"),
+                   ("🔎 New search", "/reset"), ("help", "/help"), ("home penang", "/home pen"), ("cancel", "/cancel")):
+    assert app.word_command(words) == cmd, (words, app.word_command(words))
+for trip in ("login to book kl to perth", "places to visit in japan", "hotel alerts tokyo", "kl to penang"):
+    assert app.word_command(trip) is None, trip
+say(1999, "help")
+assert sent[-1][1]["reply_markup"] == app.MENU and "hotel in Tokyo" in sent[-1][1]["text"]
+assert "Starting over" in say(1999, "🔎 New search") or "starting over" in sent[-1][1]["text"]
+# hotels: "hotel in tokyo 20 to 23 jan" = cheapest good hotels; asks for what's missing; 1 SerpApi search
+hotel_data = {"search_metadata": {"google_hotels_url": "https://www.google.com/travel/search?q=Tokyo+hotels"},
+              "properties": [{"name": "Cheap Inn", "rate_per_night": {"extracted_lowest": 120}, "total_rate": {"extracted_lowest": 360},
+                              "overall_rating": 4.1, "reviews": 300, "extracted_hotel_class": 3, "link": "https://cheapinn.example"},
+                             {"name": "Few Reviews", "rate_per_night": {"extracted_lowest": 50}, "overall_rating": 4.9, "reviews": 3},
+                             {"name": "Nice Hotel", "rate_per_night": {"extracted_lowest": 200}, "overall_rating": 4.5, "reviews": 900,
+                              "link": "javascript:alert(1)"}]}
+hurls = []
+def hotel_http(url, *a, **k):
+    hurls.append(url)
+    return hotel_data
+def hsay(chat, text):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http):
+        app.handle("t", {"chat": {"id": chat}, "text": text}, s)
+    return sent[-1][1]["text"]
+assert "which dates" in hsay(1989, "any good hotel in tokyo?") and not hurls
+r = hsay(1989, "20 to 23 jan")
+assert "Hotels in Tokyo" in r and "Cheap Inn" in r and "Few Reviews" not in r and r.index("Cheap Inn") < r.index("Nice Hotel"), r
+assert 'href="https://cheapinn.example"' in r and "javascript" not in r, "only real https links"
+assert "never ask for payment" in r and len(hurls) == 1 and "engine=google_hotels" in hurls[0] and "check_out_date=2027-01-23" in hurls[0]
+assert "How many nights" in hsay(1988, "hotel kat bangkok 5 feb")
+assert "Hotels in Bangkok" in hsay(1988, "3 nights")
+# a return-trip search offers hotels for the same dates, one tap
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 1987}, "text": "kl to perth 15 jan back 20 jan"}, s)
+rows = sent[-1][1]["reply_markup"]["inline_keyboard"]
+assert rows[-1][0]["callback_data"] == "hPER2027-01-152027-01-20" and "Perth" in rows[-1][0]["text"], rows[-1]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http):
+    app.handle_button("t", {"id": "q", "data": "hPER2027-01-152027-01-20", "message": {"chat": {"id": 1987}}}, s)
+assert "Hotels in Perth" in sent[-1][1]["text"] and "5 nights" in sent[-1][1]["text"], sent[-1][1]["text"]
+
+# dashboard 🔔: customers who first messaged after "Mark all as seen"
+app.seen_file().unlink(missing_ok=True)
+assert app.new_customers() == [] and app.seen_file().exists(), "first time: nobody counts as new"
+app.write_json(app.seen_file(), {"seen": "2000-01-01 00:00:00"})
+assert len(app.new_customers()) == len(app.load_users()) > 0
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert f'id="newcount">{len(app.load_users())}<' in dash and "open chat" in dash and 'action="/seen"' in dash
+app.mark_seen()
+assert app.new_customers() == []
+d.headers, d.path = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell"
+d.do_GET()
+assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}
+
+# Gemini table: every free model listed as a backup, with whether it can answer now
+app._resting.clear()
+app._resting["gemini-4-hydrogen"] = app.time.time() + 300
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s_ai):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert all(f"<td>{m}</td>" in dash for m in app.SMART + app.LITE), "unused free models show as backups"
+assert "😴 resting until" in dash and "✅ ready" in dash
+app._resting.clear()
+# a 504 from the first model: the next free one answers, the customer never sees the error
+calls_made = []
+def busy_first(model, **kw):
+    calls_made.append(model)
+    if len(calls_made) == 1:
+        raise app.genai_errors.ServerError(504, {"error": {"message": "Deadline expired"}})
+    return mock.Mock(usage_metadata=None)
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=busy_first))):
+    app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
+assert calls_made[0] == app.SMART[0] and calls_made[1] == app.LITE[0] and app._resting[app.SMART[0]] > app.time.time()
+app._resting.clear()
+
+# trip planner (BETA): asks for what's missing, then Gemini writes the plan (markdown stripped)
+prompts = []
+def fake_generate(s_, hard=False, **kw):
+    prompts.append(kw["contents"])
+    return mock.Mock(text="**📍 Day 1 · Old town**\n🌅 Morning: temple\n## tips")
+def psay(chat, text, settings=s_ai):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=fake_generate):
+        app.handle("t", {"chat": {"id": chat}, "text": text}, settings)
+    return sent[-1][1]["text"]
+assert "needs the Gemini key" in psay(1980, "plan 3 days in tokyo", s) and not prompts
+assert "How many days in Japan" in psay(1981, "itinerary for japan pls")
+r = psay(1981, "5 days")
+assert "Japan: 5-day plan (BETA)" in r and "📍 Day 1 · Old town" in r and "**" not in r and "#" not in r, r
+assert "Japan, 5 days" in prompts[-1]
+assert "Where do you want to go" in psay(1982, "can you plan my trip?")
+r = psay(1983, "plan 3 days in tokyo with 2 kids, halal food")
+assert "Tokyo, 3 days" in prompts[-1] and "2 children" in prompts[-1] and "halal food" in prompts[-1], prompts[-1]
+assert app.trips[1983].get("mode") is None, "after the plan, the next message is a normal one"
+
+# every free model is used: Flash-Lite, then Gemma (14,400 a day), then the smart ones; Gemma gets the rules and
+# the JSON schema inside the message, and its ```json answer is still read
+order, seen_calls = [], []
+def all_busy_but_gemma(model, **kw):
+    order.append(model)
+    if not model.startswith("gemma"):
+        raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
+    seen_calls.append(kw)
+    return mock.Mock(parsed=None, text='```json\n{"destination": "NRT", "one_way": true}\n```')
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=all_busy_but_gemma))):
+    sl = {}
+    got, _ = app.ai_understand("nak pergi tokyo sehala", sl, s_ai)
+assert order == app.LITE + ["gemma-4-31b-it"], order
+assert got and sl["dest"] == "NRT" and sl["oneway"], sl
+cfg = seen_calls[0]["config"]
+assert cfg.system_instruction is None and cfg.response_schema is None and "JSON schema" in seen_calls[0]["contents"]
+assert "nak pergi tokyo sehala" in seen_calls[0]["contents"]
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=lambda model, **kw: mock.Mock(parsed=None, text="sorry, no idea")))):
+    assert app.ai_understand("hmm", {}, s_ai)[0] is False, "an answer that isn't JSON: nothing understood, no crash"
+voice_models = []
+def voice(model, **kw):
+    voice_models.append(model)
+    raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=voice))):
+    try:
+        app.generate(dict(s_ai, gemini_model="auto"), contents=["audio part"])
+    except app.genai_errors.APIError:
+        pass
+assert voice_models and not any(m.startswith("gemma") for m in voice_models), "voice notes skip text-only Gemma"
+app._resting.clear()
+
+# real chat: "Change currency to Philippine Peso" showed "Deals MNL -> MNL"; now it sets that customer's currency
+for words, code in (("Change currency to Philippine Peso", "PHP"), ("prices in sgd please", "SGD"),
+                    ("show me in singapore dollar", "SGD"), ("tukar mata wang ke baht", "THB"), ("currency", "")):
+    assert app.currency_request(words.lower()) == code, words
+assert app.currency_request("kl to manila 20 jan") is None and app.currency_request("promo to philippines") is None
+app.homes["1979"] = "MNL"
+r = say(1979, "Change currency to Philippine Peso")
+assert "prices in PHP" in r and app.user_currency(1979) == "PHP" and "Deals" not in r, r
+urls.clear()
+say(1979, "cheapest flight to japan")
+assert any("travel_explore" in u and "currency=PHP" in u for u in urls), urls
+urls.clear()
+app.homes["1978"] = "KUL"
+say(1978, "cheapest flight to japan")
+assert any("travel_explore" in u and "currency=MYR" in u for u in urls), "other customers keep the default"
+urls.clear()
+say(1979, "cheapest flight to korea in sgd")
+assert app.user_currency(1979) == "SGD" and "Korea" in sent[-1][1]["text"] and any("currency=SGD" in u for u in urls), "set and search in one go"
+assert "Which currency" in say(1979, "what currency?")
+# deals never go from a place to itself
+app.trips[1979] = {"origin": "MNL", "dest": "MNL", "mode": "promo"}
+assert "MNL → MNL" not in say(1979, "any promo?")
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

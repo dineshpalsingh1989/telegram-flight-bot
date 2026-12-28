@@ -21,21 +21,32 @@ PORT = 8000
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
 DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "auto",
             "nearby_days": True,  # nearby_days: also compare the days around each search (+1 SerpApi search)
-            "ai_always": False}  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
+            "ai_always": False,  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
+            "firebase_api_key": "", "firebase_db_url": ""}  # optional /login: customers' places saved in Firebase
 GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier limits, checked Dec 2026
     ("auto", "Auto - easy messages to Flash-Lite, hard ones to Gemini 4; switches when one hits its limit"),
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen - smartest free, only 20 a day"),
     ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
     ("gemini-flash-latest", "Flash latest - always Google's newest Flash"),
+    ("gemma-4-31b-it", "Gemma 4 31B - free 14,400 a day, often busy"),
 ]
-HELP = ("Here's what you can ask me 👇\n\n"
+HELP = ("💬 Just talk to me like a friend: any words, any language (English, Malay, Manglish, 中文...), "
+        "typos are fine. I'll understand 😊\n\n"
+        "For example 👇\n"
         "✈️ \"KL to Perth 8 Dec for 5 days, direct, 2 adults\"\n"
+        "🗣️ \"nak pergi jepun bulan depan, yang murah2 je\"\n"
         "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
+        "🏨 \"hotel in Tokyo 20 to 23 Jan\" (cheapest good hotels)\n"
+        "🗺️ \"plan 4 days in Tokyo\" (day-by-day trip plan, BETA)\n"
         "🎤 or just send a voice message\n\n"
-        "/home KUL sets the city you fly from · /reset starts over\n"
-        "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)")
+        "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
+        "you book on the airline's official site or Google Flights.\n\n"
+        "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
+        "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
+        "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
+        "Or tap the buttons below 👇")
 
 status = {"bot": "not started"}
 _io = ThreadPoolExecutor(16)  # for running searches side by side (never waits on itself, so it can't jam)
@@ -369,8 +380,9 @@ def tg_results(trip, options, link, ret, s):
         fp = option_parts(f, cur)
         lines.append(f"Fastest: {fp['dur']} with {e(fp['airlines'])} ({e(fp['price'])})")
     if link:
-        lines.append(f'<a href="{e(link, quote=True)}">See all options and book on Google Flights</a>')
+        lines.append(f'<a href="{e(link, quote=True)}">See all options and book on Google Flights</a> (official)')
     lines.append("Tap a number below for flight details and layovers.")
+    lines.append("🔒 Book only on official sites. I never ask for payment or card details.")
     return "\n".join(lines)
 
 
@@ -402,8 +414,24 @@ def details_text(o, currency, link, ret):
     if ret:
         lines += ["", "This is the outbound flight. Pick your return flight on Google Flights."]
     if link:
-        lines += ["", f'<a href="{e(link, quote=True)}">Book on Google Flights</a>']
+        lines += ["", f'<a href="{e(link, quote=True)}">Book on Google Flights</a> (official: it sends you to the airline)']
+    sites = {AIRLINE_SITES[a]: a for a in dict.fromkeys(leg.get("airline", "") for leg in o["flights"]) if a in AIRLINE_SITES}
+    lines += [f'✈️ Or go straight to <a href="https://{site}">{e(a)}\'s official site</a>' for site, a in sites.items()]
+    lines.append("🔒 I never ask for payment or card details: you pay the airline directly.")
     return "\n".join(lines)
+
+
+# official airline websites (only well-known domains: a wrong link would be a safety problem). Checked Dec 2026
+AIRLINE_SITES = {"AirAsia": "www.airasia.com", "AirAsia X": "www.airasia.com", "Thai AirAsia": "www.airasia.com",
+                 "Indonesia AirAsia": "www.airasia.com", "Philippines AirAsia": "www.airasia.com",
+                 "Malaysia Airlines": "www.malaysiaairlines.com", "Firefly": "www.fireflyz.com.my",
+                 "Singapore Airlines": "www.singaporeair.com", "Scoot": "www.flyscoot.com",
+                 "Cathay Pacific": "www.cathaypacific.com", "Emirates": "www.emirates.com",
+                 "Qatar Airways": "www.qatarairways.com", "Etihad": "www.etihad.com", "Jetstar": "www.jetstar.com",
+                 "Qantas": "www.qantas.com", "Thai Airways": "www.thaiairways.com", "Thai": "www.thaiairways.com",
+                 "Vietnam Airlines": "www.vietnamairlines.com", "Korean Air": "www.koreanair.com",
+                 "Turkish Airlines": "www.turkishairlines.com", "British Airways": "www.britishairways.com",
+                 "KLM": "www.klm.com", "Lufthansa": "www.lufthansa.com", "Cebu Pacific": "www.cebupacificair.com"}
 
 
 def option_buttons(options, currency, sid):
@@ -432,6 +460,11 @@ CITIES = {  # name people type -> airport code; checked first, matched anywhere 
     "filipina": "MNL", "kemboja": "PNH", "sabah": "BKI", "sarawak": "KCH", "klia2": "KUL", "hatyai": "HDY",
     "hat yai": "HDY", "hokkaido": "CTS", "sapporo": "CTS", "lombok": "LOP", "jogja": "YIA", "yogyakarta": "YIA",
     "bandung": "BDO", "da nang": "DAD", "danang": "DAD",
+    # Malay/Indonesian names and states: without them the typo fixer picks a wrong airport
+    # (jepang -> Sepang KUL, pahang -> Pohang KPO, kelantan -> Kuantan, macau -> Macas XMS)
+    "cina": "PEK", "jepang": "NRT", "singapura": "SIN", "johor": "JHB", "melaka": "MKZ", "kelantan": "KBR",
+    "terengganu": "TGG", "pahang": "KUA", "kedah": "AOR", "selangor": "KUL", "macau": "MFM", "nagoya": "NGO",
+    "okinawa": "OKA", "jeju": "CJU",
     "penang": "PEN", "pulau pinang": "PEN", "langkawi": "LGK", "kota kinabalu": "BKI", "kk": "BKI",
     "kuching": "KCH", "johor bahru": "JHB", "jb": "JHB", "singapore": "SIN", "alor setar": "AOR",
     "kota bharu": "KBR", "kuala terengganu": "TGG", "kuantan": "KUA", "ipoh": "IPH", "miri": "MYY",
@@ -475,7 +508,7 @@ _WORLD_RE = _names_re(n for n in WORLD["cities"] if n not in CITIES) if WORLD["c
 # words that follow "to"/"from" but are not places, so the typo fixer leaves them alone
 _NOT_PLACES = {"book", "find", "check", "travel", "visit", "know", "make", "help", "home", "there", "where",
                "fly", "flight", "flights", "ticket", "tickets", "the", "my", "go", "see", "back", "balik",
-               "pergi", "cari", "beli", "tiket", "next", "this", "that", "come", "somewhere", "anywhere",
+               "pergi", "cari", "beli", "tiket", "malaysia", "next", "this", "that", "come", "somewhere", "anywhere",
                "everywhere", "where", "there", "here", "have", "with", "your", "ask", "buy", "know", "bercuti",
                "holiday", "vacation", "jalan", "melancong", "honeymoon", "overseas", "oversea", "airport", "work",
                "office", "school", "kampung", "rumah", "bandar", "town", "city", "abroad", "luar", "negara"}
@@ -525,6 +558,7 @@ def _day_this_or_next_month(m, today):
 def _normalize_dates(low, today):
     """Write odd date forms the way _DATE_RE reads them: "fifth of jan", "20dec", "20-12", "20hb", "the 20th"."""
     low = _ordinals(low)
+    low = re.sub(r"\b\d{1,2}\s?d\s?(\d{1,2})\s?n\b", r"\1 nights", low)  # "3d2n" (3 days 2 nights) = back 2 days later
     low = re.sub(r"\b(\d{1,2})(?=" + _MON + ")", r"\1 ", low)  # "20dec"
     low = re.sub(r"(?<!rm)(?<!rm )(?<![$.\d/-])\b(\d{2})-(\d{2})\b(?![./-]?\d)(?!\s+(?:of\s+)?" + _MON + ")",
                  lambda m: f"{m[1]}/{m[2]}" if 0 < int(m[1]) <= 31 and 0 < int(m[2]) <= 12 else m[0], low)  # "20-12"
@@ -547,6 +581,12 @@ def _period(low, today):
         return first_next - timedelta(days=7), first_next - timedelta(days=1)
     if re.search(r"\b(this month|bulan ni|bulan ini)\b", low):
         return today + timedelta(days=1), first_next - timedelta(days=1)
+    for words, spans in HOLIDAYS:  # "raya", "cny", "cuti sekolah": the days around the next one
+        if re.search(rf"\b({words})\b", low):
+            for a, b in spans:
+                if date.fromisoformat(b) > today:
+                    return max(date.fromisoformat(a), today + timedelta(days=1)), date.fromisoformat(b)
+            return None  # past the list: Gemini knows newer dates
     m = (re.search(r"\b" + _FULL_MON + r"\b(?:\s+(\d{4}))?", low)
          or re.search(r"\b(?:in|bulan)\s+" + _MON + r"(?:\s+(\d{4}))?", low)
          or re.search(r"\b" + _MON + r"\s+(\d{4})\b", low))  # "jan 2027"; "may" alone is just a word
@@ -556,6 +596,19 @@ def _period(low, today):
         start = date(year, month, 1)
         return start, (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
     return None
+
+
+# Malaysian holidays -> the days to compare (a few days either side). Islamic dates move with the moon and school
+# breaks are KPM's Group B calendar: checked Dec 2026 (timeanddate.com, cutisekolah.com.my), refresh every year
+HOLIDAYS = [  # "raya haji" before "raya"
+    (r"raya haji|raya korban|aidiladha|hari raya qurban|eid al[- ]?adha", [("2027-05-14", "2027-05-20")]),
+    (r"cny|chinese new year|tahun baru cina", [("2027-02-03", "2027-02-10")]),
+    (r"hari raya|raya puasa|raya aidilfitri|aidilfitri|raya|lebaran|eid", [("2027-03-06", "2027-03-14")]),
+    (r"deepavali|diwali", [("2027-10-25", "2027-10-31")]),
+    (r"christmas|krismas|xmas", [("2027-12-19", "2027-12-27")]),
+    (r"school holidays?|school break|cuti sekolah", [("2027-03-06", "2027-03-14"), ("2027-05-22", "2027-06-06"),
+                                                     ("2027-08-28", "2027-09-05"), ("2027-12-04", "2027-12-31")]),
+]
 
 
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "satu": 1, "dua": 2, "tiga": 3,
@@ -637,7 +690,9 @@ def _places(text, low):
                 break
     kept, reach = [], -1
     for pos in sorted(found):
-        if pos >= reach:  # "korea" inside "south korea" is the same place, not a second one
+        if kept and kept[-1][2] and pos >= reach and low[pos:found[pos][1]] in COUNTRY_IDS and not low[reach:pos].strip(" ,"):
+            reach = found[pos][1]  # "to perth australia": the city's country, not a second place (was: from Sydney)
+        elif pos >= reach:  # "korea" inside "south korea" is the same place, not a second one
             kept.append((pos, found[pos][0], _cue(low, pos, found[pos][1])))
             reach = found[pos][1]
     return kept
@@ -713,8 +768,12 @@ def understand(text, slots, today=None):
         back = re.search(r"\b(return|returning|back|balik|pulang)\b", before)
         try:
             ds = _dates_from(m, today)
-            if m["wd"] and "out" in slots and not going and (back or not slots.get("done")):
-                ds = [_next_weekday(m["wd"], date.fromisoformat(slots["out"]))]  # "back thursday" = after departure
+            if m["wd"] and re.search(r"\b(next week|minggu depan)\b", low):  # "jumaat minggu depan": not this week's
+                ds = [_next_weekday(m["wd"], today + timedelta(days=6 - today.weekday()))]
+            elif m["wd"] and "out" in slots and (back or not going and not slots.get("done")):
+                ds = [_next_weekday(m["wd"], date.fromisoformat(slots["out"]))]  # "(go) back thursday" = after departure
+            elif m["wd"] and going and "out" in slots:  # "make it friday" for a trip months away: that week's friday
+                ds = [max(ds[0], _next_weekday(m["wd"], date.fromisoformat(slots["out"]) - timedelta(days=4)))]
         except (ValueError, KeyError):
             continue
         for i, d in enumerate(ds):
@@ -770,9 +829,13 @@ def understand(text, slots, today=None):
     elif _ROUND_RE.search(low):  # "both ways", "round trip", "pergi balik"
         slots["roundtrip"], got = True, True
         slots.pop("oneway", None)
-    if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and "out" not in slots):
+    # "cheapest" after a search too: the days around it, or "next month" (it used to say "didn't get that");
+    # not a plain "cheap" there ("ok cheap, thanks" must not pay for a search)
+    after = slots.get("done") and re.search(r"\b(cheapest|lowest|termurah|paling murah)\b", low)
+    if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and ("out" not in slots or after)):
         month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
-        flex_range(slots, today, month=_month(month[1]) if month else None)
+        when = None if month else _period(low, today) or (None, None)  # "cheapest next month"
+        flex_range(slots, today, month=_month(month[1]) if month else None, start=when and when[0], end=when and when[1])
         got = True
     elif slots.get("done") and slots.get("out") and not dated and _CHEAPER_RE.search(low):
         flex_range(slots, today)  # "anything cheaper?" after a search: the days around it
@@ -806,7 +869,7 @@ _ROUND_RE = re.compile(r"\b(both ways?|go (?:and|&) back|round ?trip|return (?:t
 # "cheapest day/date to fly", "when is it cheapest", "bila paling murah", "any date": search a whole month
 _CHEAP_DAY_RE = re.compile(r"\b(cheapest|cheaper|murah|termurah)\s+(date|dates|day|days|time|week|tarikh|hari)\b"
                            r"|\bwhen\b.*\bcheap|\bbila\b.*\bmurah|\b(flexible|fleksibel|any ?date|any ?day)\b")
-_CHEAP_RE = re.compile(r"\b(cheapest|lowest|termurah|paling murah)\b")  # with no date given: show the cheap days
+_CHEAP_RE = re.compile(r"\b(che+a?pe?st|cheap|lowest|termurah|paling murah|murah)\b")  # typos too: chepest, cheapst  # with no date given: show the cheap days
 
 
 def flex_range(slots, today, month=None, start=None, end=None):
@@ -933,7 +996,7 @@ def learn(word, means, source):
         return None
     if re.fullmatch(r"[A-Za-z]{3}", means) and means.upper() in CODES:
         kind, entry = "places", {"code": means.upper()}
-    elif means.lower() in MEANINGS or re.fullmatch(r"([1-9]|[1-5]\d) days", means.lower()):
+    elif means.lower() in MEANINGS or means.lower() in COUNTRY_IDS or re.fullmatch(r"([1-9]|[1-5]\d) days", means.lower()):
         kind, entry = "words", {"means": means.lower()}
     else:
         return None
@@ -1056,11 +1119,408 @@ def load_chat(chat_id, limit=500):
     return [json.loads(line) for line in f.read_text("utf-8").splitlines()[-limit:] if line.strip()]
 
 
+# ---------- optional login: a customer's home and places saved in Firebase, under their Telegram id ----------
+# Firebase Auth (email + password) and the Realtime Database, over their REST APIs: no extra library.
+
+cloud_status = {}  # how the last save to Firebase went: shown on the dashboard's Health panel
+login_steps = {}  # chat id -> {"step": "email" | "password" | "confirm", ...}: in memory only, never on disk
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
+LOGIN_PROBLEMS = {"TOO_MANY_ATTEMPTS_TRY_LATER": "Too many tries 🙏 Please wait a few minutes, then say \"login\" again.",
+                  "USER_DISABLED": "This account is switched off. Please contact us.",
+                  "PASSWORD_LOGIN_DISABLED": "Login isn't ready yet 🙏 You can still search as normal.",
+                  "OPERATION_NOT_ALLOWED": "Login isn't ready yet 🙏 You can still search as normal."}
+
+
+def login_on(s):
+    return bool(s.get("firebase_api_key") and s.get("firebase_db_url"))
+
+
+def _firebase(url, body, form=False):
+    """POST to Firebase Auth. Returns (answer, None) or (None, its error code, e.g. EMAIL_NOT_FOUND)."""
+    data = urllib.parse.urlencode(body).encode() if form else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/x-www-form-urlencoded" if form else "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read()), None
+    except urllib.error.HTTPError as e:
+        try:
+            code = json.loads(e.read())["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            code = f"HTTP_{e.code}"
+        return None, str(code).split(" ")[0]  # "WEAK_PASSWORD : Password should be..." -> WEAK_PASSWORD
+
+
+def _auth(action, email, password, s):  # action: signInWithPassword or signUp
+    return _firebase(f"https://identitytoolkit.googleapis.com/v1/accounts:{action}?key={s['firebase_api_key']}",
+                     {"email": email, "password": password, "returnSecureToken": True})
+
+
+def login_of(chat_id):
+    """users/<id>/login.json: email, uid, refresh token (a credential: private like all of users/), places."""
+    return read_json(USERS_DIR / str(int(chat_id)) / "login.json", {})
+
+
+def _save_login(chat_id, me):
+    (USERS_DIR / str(int(chat_id))).mkdir(parents=True, exist_ok=True)
+    write_json(USERS_DIR / str(int(chat_id)) / "login.json", me)
+
+
+def _db(chat_id, token, s, data=None):
+    """Read (data None) or update the record at users/<telegram id> in the Realtime Database."""
+    url = f"{s['firebase_db_url'].rstrip('/')}/users/{int(chat_id)}.json?auth={urllib.parse.quote(token)}"
+    req = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
+                                 method="GET" if data is None else "PATCH", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def cloud_save(chat_id, slots, s, token=None):
+    """Save their home, the place they just looked at and the trip, if they logged in. Runs in the background."""
+    try:
+        me = login_of(chat_id)
+        if not me.get("uid") or not login_on(s):
+            return
+        if not token:  # shortcut: a new ID token per save (+1 small call); cache it for an hour if saves get busy
+            got, err = _firebase(f"https://securetoken.googleapis.com/v1/token?key={s['firebase_api_key']}",
+                                 {"grant_type": "refresh_token", "refresh_token": me["refresh"]}, form=True)
+            if err:
+                return record("problem", f"login token: {err}", chat=chat_id)
+            token, me["refresh"] = got["id_token"], got["refresh_token"]
+        place = slots.get("dest") or (slots.get("last_area") or "").title()
+        if place and slots.get("done"):
+            me["places"] = [place] + [x for x in me.get("places", []) if x != place][:19]
+        _save_login(chat_id, me)
+        trip = {k: slots[k] for k in ("origin", "dest", "out", "ret", "last_area") if slots.get(k)}
+        _db(chat_id, token, s, {"uid": me["uid"], "email": me["email"], "home": homes.get(str(chat_id), ""),
+                                "places": me.get("places", []), "last_trip": trip or None,
+                                "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
+        cloud_status.update(ok=True, time=time.strftime("%Y-%m-%d %H:%M"), error="")
+    except Exception as e:  # the cloud copy is a bonus: never stop the bot over it
+        cloud_status.update(ok=False, time=time.strftime("%Y-%m-%d %H:%M"), error=str(e)[:200])
+        log_error()
+
+
+def _logged_in(chat_id, email, got, s, new):
+    login_steps.pop(chat_id, None)
+    me = dict(login_of(chat_id), email=email, uid=got["localId"], refresh=got["refreshToken"], offered=True)
+    cloud = {}
+    try:
+        cloud = _db(chat_id, got["idToken"], s) or {}
+    except Exception:  # e.g. the database rules aren't set: still logged in, the report shows it
+        log_error()
+    me["places"] = list(dict.fromkeys(me.get("places", []) + (cloud.get("places") or [])))[:20]
+    if cloud.get("home") and str(chat_id) not in homes:  # a home saved before: no need to ask again
+        remember_home(chat_id, cloud["home"])
+    _save_login(chat_id, me)
+    _io.submit(cloud_save, chat_id, {}, s, got["idToken"])
+    record("login", "signed up" if new else "logged in", chat=chat_id)
+    lines = ["🎉 Account created! You're logged in ✅" if new else "Welcome back! You're logged in ✅",
+             "I'll remember your home city and the places you look at, even if you change phone 💾"]
+    if me["places"]:
+        lines.append("Your places: " + ", ".join(me["places"][:8]))
+    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (say \"my places\" for your places, \"logout\" to log out)"])
+
+
+def login_reply(token, chat_id, msg, text, s):
+    """/login, /logout, /cancel and the email and password steps. A password is deleted from the chat at once
+    and never reaches the logs, Gemini or the brain."""
+    low = text.strip().lower()
+    if not login_on(s):
+        login_steps.pop(chat_id, None)
+        return "Login isn't switched on yet 🙏 You can still search as normal."
+    if low == "/logout":
+        login_steps.pop(chat_id, None)
+        _save_login(chat_id, {"offered": True})
+        return "Logged out 👋 Your places stay saved in your account: say \"login\" to get them back."
+    if low in ("/cancel", "cancel", "batal"):
+        login_steps.pop(chat_id, None)
+        return "Okay, no login. Where do you want to fly? ✈️"
+    if low == "/login":
+        me = login_of(chat_id)
+        if me.get("uid"):
+            return f"You're already logged in as {me['email']} ✅ (say \"logout\" to log out)"
+        login_steps[chat_id] = {"step": "email"}
+        return "Let's log you in 🔐 What's your email?\n(new email? I'll create your account) · say \"cancel\" to stop"
+    st = login_steps[chat_id]
+    if st["step"] == "email":
+        if not _EMAIL_RE.fullmatch(text.strip()):
+            return "That doesn't look like an email 🤔 Try again, e.g. ali@gmail.com (or say \"cancel\")"
+        st.update(step="password", email=text.strip().lower())
+        return "Thanks! Now type your password (at least 6 characters).\nI'll delete your message right after I read it 🔒"
+    try:  # a password: off the screen right away
+        tg(token, "deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+    except Exception:  # already gone, or no message id
+        pass
+    if st["step"] == "password":
+        got, err = _auth("signInWithPassword", st["email"], text, s)
+        if got:
+            return _logged_in(chat_id, st["email"], got, s, new=False)
+        if err == "INVALID_PASSWORD":
+            return "Wrong password 🙏 Type it again (or say \"cancel\")."
+        if err in ("EMAIL_NOT_FOUND", "INVALID_LOGIN_CREDENTIALS"):  # the 2nd: Firebase hides which one it is
+            st.update(step="confirm", password=text)
+            return ("🆕 This email is new here. To create your account, type the same password again." if err == "EMAIL_NOT_FOUND"
+                    else "🆕 If this email is new, type the same password again to create your account.\n"
+                         "(Already have an account? Then that password was wrong: say \"login\" to try again.)")
+    elif st["step"] == "confirm":
+        if text != st.pop("password", None):
+            st["step"] = "password"
+            return "The passwords don't match 🙏 Type your password again."
+        got, err = _auth("signUp", st["email"], text, s)
+        if got:
+            return _logged_in(chat_id, st["email"], got, s, new=True)
+        if err == "EMAIL_EXISTS":
+            st["step"] = "password"
+            return "This email already has an account, so that password was wrong 🙏 Type the right one (or say \"cancel\")."
+        if err == "WEAK_PASSWORD":
+            st["step"] = "password"
+            return "Please use at least 6 characters 🙏 Type a new password."
+    login_steps.pop(chat_id, None)
+    record("problem", f"login: {err}", chat=chat_id)
+    return LOGIN_PROBLEMS.get(err, f"Login didn't work ({err}) 🙏 Please say \"login\" again later.")
+
+
+def place_label(place):
+    """"NRT" -> "Tokyo (NRT)"; a country stays as it is."""
+    if not re.fullmatch(r"[A-Z]{3}", place):
+        return place
+    name = next((k for k, v in CITIES.items() if v == place and len(k) > 3 and k not in COUNTRY_IDS), None) \
+        or next((k for k, v in WORLD["cities"].items() if v == place), None)
+    return f"{name.title()} ({place})" if name else place
+
+
+def places_reply(chat_id):
+    """/places: a logged-in customer's places as buttons (tap = its cheapest days). Returns (text, reply_markup)."""
+    me = login_of(chat_id)
+    if not me.get("uid"):
+        return "Say \"login\" and I'll keep the places you look at 💾", None
+    if not me.get("places"):
+        return "No saved places yet. Search a trip and I'll remember it ✈️", None
+    keys = [{"text": place_label(x)[:30], "callback_data": f"p:{x}"[:64]} for x in me["places"][:8]]
+    return "📍 Your places. Tap one to see its cheapest days:", {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+
+# ---------- hotels: "hotel in Tokyo 20 to 23 Jan" (SerpApi Google Hotels: 1 search) ----------
+_HOTEL_RE = re.compile(r"\b(hotels?|hostels?|resorts?|homestay|accommodation|penginapan|tempat (?:tidur|menginap)|motel)\b")
+_FLIGHT_RE = re.compile(r"\b(flights?|fly|tiket|tickets?|terbang|kapal terbang)\b")
+
+
+def hotels(city, check_in, check_out, adults, s):
+    """The cheapest well-rated hotels (3.5+ stars, 20+ reviews), cheapest first. Returns (list, Google Hotels link)."""
+    data = http_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(
+        {"engine": "google_hotels", "q": f"{city} hotels", "check_in_date": check_in, "check_out_date": check_out,
+         "adults": adults, "currency": s["currency"], "hl": "en", "gl": "my", "sort_by": 3, "rating": 7,
+         "api_key": s["serpapi_key"]}))
+    if data.get("error"):
+        raise RuntimeError(f"Hotel search failed: {data['error']}")
+    price = lambda h: (h.get("rate_per_night") or {}).get("extracted_lowest")
+    found = [h for h in data.get("properties", []) if price(h) and (h.get("reviews") or 0) >= 20]
+    return sorted(found, key=price), data.get("search_metadata", {}).get("google_hotels_url", "")
+
+
+def hotel_reply(chat_id, slots, s):
+    """Ask for the city, dates and nights, then show the cheapest good hotels. Returns (reply, as_html)."""
+    slots["mode"] = "hotel"
+    if not slots.get("dest"):
+        return "Which city do you want a hotel in? 🏨 (e.g. \"hotel in Tokyo 20 to 23 Jan\")", False
+    city = place_label(slots["dest"]).split(" (")[0]
+    if not slots.get("out"):
+        return f"🏨 Hotels in {city}: which dates? (e.g. \"20 to 23 Jan\")", False
+    nights = day_diff(slots["out"], slots["ret"]) if slots.get("ret") else slots.get("days")
+    if not nights or nights < 1:
+        return f"🏨 How many nights in {city}? (e.g. \"3 nights\")", False
+    check_out = (date.fromisoformat(slots["out"]) + timedelta(days=nights)).isoformat()
+    adults = slots.get("adults") or 2
+    searching()
+    found, link = hotels(city, slots["out"], check_out, adults, s)
+    slots.pop("mode", None)
+    slots["done"] = True
+    history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": f"🏨 {city} {slots['out']} · {nights} nights",
+                       "found": len(found), "cheapest": (found[0]["rate_per_night"]["extracted_lowest"] if found else None)})
+    del history[50:]
+    e, cur = html.escape, s["currency"]
+    lines = [f"🏨 <b>Hotels in {e(city)}</b> · {nice_date(slots['out'])[:-5]} → {nice_date(check_out)[:-5]} · "
+             f"{plural(nights, 'night')} · {plural(adults, 'adult')}", "Cheapest first, rated 3.5★ and up", ""]
+    if not found:
+        lines.append("I couldn't find hotels for those dates 😕 Try other dates or a nearby city.")
+    for i, h in enumerate(found[:6], 1):
+        night, total = h["rate_per_night"]["extracted_lowest"], (h.get("total_rate") or {}).get("extracted_lowest")
+        stars = f" · {h['extracted_hotel_class']}-star" if h.get("extracted_hotel_class") else ""
+        site = f' · <a href="{e(h["link"], quote=True)}">website</a>' if str(h.get("link", "")).startswith("https://") else ""
+        lines += [f"<b>{i}. {night:,} {e(cur)}/night</b> · {e(h['name'][:50])}",
+                  f"     ⭐ {h.get('overall_rating', '?')} ({h.get('reviews', 0):,} reviews){stars}"
+                  + (f" · {total:,} {e(cur)} total" if total else "") + site, ""]
+    if link:
+        lines.append(f'<a href="{e(link, quote=True)}">See all and book on Google Hotels</a> (official)')
+    lines.append("🔒 I never ask for payment or card details: you book with the hotel or booking site directly.")
+    lines.append(f"Say \"1 adult\" or other dates to change it.{'' if slots.get('origin') else ' Need flights too? Say \"flights from KL\".'}")
+    return "\n".join(lines), True
+
+
+# ---------- trip planner (BETA): "plan 4 days in Tokyo" -> a day-by-day plan written by Gemini ----------
+_PLAN_RE = re.compile(r"\b(itinerary|itenary|itinery|plan (?:my |a |the |our )?(?:trip|holiday|vacation|days?|\d+ days?)|"
+                      r"trip plan|day by day|places to (?:visit|go|see)|things to do|what to do in|tempat menarik|"
+                      r"jadual (?:trip|percutian|jalan)|rancang (?:trip|percutian)|plan (?:\d+ )?(?:hari|days?))\b")
+PLAN_PROMPT = """You plan trips for a Telegram travel bot. Most users are from Malaysia.
+Write a day-by-day plan for: {place}, {days} days{when}{who}.
+What the traveller said (use it for their interests, budget and pace): "{text}"
+Rules:
+- Plain text only, no markdown, no asterisks or # signs. Telegram chat style, short lines, a few emojis.
+- Start each day with a line like "📍 Day 1 · <theme>", then 3-4 lines: 🌅 morning, ☀️ afternoon, 🌙 evening.
+  Put places close together on the same day, and say how to get around (train, bus, walk, Grab).
+- Mention one food idea a day, with a halal option where it is easy to find.
+- At most 70 words a day. End with 2-3 short tips (transport pass, money, weather that month).
+- Never invent prices, opening hours or bookings. If the place is unclear, plan for its best-known city."""
+
+
+def plan_reply(chat_id, slots, text, low, s):
+    """BETA: ask where and how many days, then let Gemini write the plan (free models, auto-swapping). (reply, as_html)"""
+    slots["mode"] = "plan"
+    if not s["gemini_key"]:
+        slots.pop("mode", None)
+        return "The trip planner needs the Gemini key 🙏 (the owner can add it in the dashboard).", False
+    country = next((c[1] for c in _COUNTRY_RE.finditer(apply_brain(text).lower())), None) or slots.get("plan_country")
+    place = (next(k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[country]).title() if country
+             else slots.get("dest") and place_label(slots["dest"]).split(" (")[0])
+    if not place:
+        return "Where do you want to go? 🗺️ (e.g. \"plan 4 days in Tokyo\")", False
+    slots["plan_country"] = country  # "5 days" next keeps "Japan", not only Tokyo
+    days = (day_diff(slots["out"], slots["ret"]) + 1 if slots.get("out") and slots.get("ret") else slots.get("days"))
+    if not days:
+        return f"🗺️ How many days in {place}? (e.g. \"4 days\")", False
+    days = min(max(days, 1), 10)
+    when = f", in {date.fromisoformat(slots['out']):%B %Y}" if slots.get("out") else ""
+    people = [plural(slots["adults"], "adult")] if slots.get("adults") else []
+    people += [plural(slots["children"], "child").replace("childs", "children")] if slots.get("children") else []
+    searching()
+    resp = generate(s, contents=PLAN_PROMPT.format(place=place, days=days, when=when, text=text[:300],
+                                                   who=(", for " + " and ".join(people)) if people else ""),
+                    config=genai_types.GenerateContentConfig(max_output_tokens=2000, temperature=0.7))
+    plan = re.sub(r"[*#`]+", "", (resp.text or "").strip())  # in case a model still sends markdown
+    if not plan:
+        raise RuntimeError("The planner couldn't write a plan right now 🙏 Please try again in a minute.")
+    for key in ("mode", "plan_country"):
+        slots.pop(key, None)
+    record("plan", f"{place} {days} days", chat=chat_id)
+    return (f"🗺️ {place}: {days}-day plan (BETA)\n\n{plan}\n\n"
+            "🧪 BETA: made by AI, so check opening hours and tickets before you go.\n"
+            f"Next: say \"cheapest flight to {place}\" or \"hotel in {place} 20 to 23 Jan\" ✈️🏨"), False
+
+
+# ---------- price alerts: "alert me below 800" after a search; checked once a day (1 SerpApi search each) ----------
+_ALERT_RE = re.compile(r"\b(alert|notify|price drops?|tell me when|bagitau bila|beritahu bila|inform me)\b")
+ALERTS_PER_CUSTOMER, ALERT_DAYS = 3, 30
+
+
+def alerts_of(chat_id):
+    return read_json(USERS_DIR / str(int(chat_id)) / "alerts.json", [])
+
+
+def _save_alerts(chat_id, alerts):
+    (USERS_DIR / str(int(chat_id))).mkdir(parents=True, exist_ok=True)
+    write_json(USERS_DIR / str(int(chat_id)) / "alerts.json", alerts)
+
+
+def add_alert(chat_id, slots, low, s):
+    """Watch the trip they're looking at; message them when it's below their price (or the price just shown)."""
+    origin, dest = slots.get("origin") or homes.get(str(chat_id)), slots.get("dest")
+    if not (origin and dest):
+        return "Search a trip first (e.g. \"KL to Tokyo in March\"), then say \"alert me below 800\" 🔔"
+    m = re.search(r"(?:below|under|bawah|less than|kurang|<)\s*(?:rm|myr|\$)?\s*(\d[\d,]{1,6})", low)
+    target = int(m[1].replace(",", "")) if m else (slots.get("last_price") or 0) - 1
+    if m and slots.get("max_price") == target:
+        slots.pop("max_price")  # "below 800" was the alert price, not a filter for the next search
+    if target <= 0:
+        return "What price should I watch for? e.g. \"alert me below 800\" 🔔"
+    tomorrow = date.today() + timedelta(days=1)
+    if slots.get("out"):
+        start = end = slots["out"]
+    elif slots.get("flex_range"):
+        start, end = slots["flex_range"]
+    else:
+        start, end = tomorrow.isoformat(), (tomorrow + timedelta(days=30)).isoformat()
+    alerts = [a for a in alerts_of(chat_id) if (a["origin"], a["dest"]) != (origin, dest)]  # a new one replaces the old
+    if len(alerts) >= ALERTS_PER_CUSTOMER:
+        return f"You already have {ALERTS_PER_CUSTOMER} price alerts 🔔 Say \"my alerts\" to see them, or \"stop alerts\" to clear them."
+    alerts.append({"origin": origin, "dest": dest, "start": start, "end": end, "days": trip_days(slots),
+                   "target": target, "currency": s["currency"], "created": date.today().isoformat(), "checked": ""})
+    _save_alerts(chat_id, alerts)
+    record("alert", f"new {origin}->{dest} below {target}", chat=chat_id)
+    when = nice_date(start) if start == end else f"{nice_date(start)[:-5]} – {nice_date(end)}"
+    return (f"🔔 Done! I'll check {origin} → {dest} ({when}) once a day for {ALERT_DAYS} days, and message you "
+            f"when it's below {target:,} {s['currency']}.\nSay \"my alerts\" to see them · \"stop alerts\" to stop them")
+
+
+def alerts_text(chat_id, s):
+    alerts = alerts_of(chat_id)
+    if not alerts:
+        return "No price alerts yet 🔔 Search a trip, then say \"alert me below 800\"."
+    return "🔔 Your price alerts (checked once a day):\n" + "\n".join(
+        f"• {a['origin']} → {a['dest']} · {a['start']}" + (f" to {a['end']}" if a["end"] != a["start"] else "")
+        + f" · below {a['target']:,} {s['currency']}" for a in alerts) + "\n\nSay \"stop alerts\" to stop them all"
+
+
+def check_alerts(s):
+    """Each alert once a day: one calendar search; a message when it's below their price."""
+    today, tomorrow = date.today(), (date.today() + timedelta(days=1)).isoformat()
+    oldest = (today - timedelta(days=ALERT_DAYS)).isoformat()
+    for f in USERS_DIR.glob("*/alerts.json"):
+        chat_id, keep, changed = int(f.parent.name), [], False
+        for a in read_json(f, []):
+            if a["end"] < tomorrow or a["created"] < oldest:  # the trip's dates passed, or 30 days are up
+                changed = True
+                continue
+            if a.get("checked") != today.isoformat():
+                try:
+                    days = calendar(a["origin"], a["dest"], max(a["start"], tomorrow), a["end"],
+                                    dict(s, currency=a.get("currency", s["currency"])), {}, a.get("days"))
+                except Exception:  # SerpApi down or out of searches: try again next hour
+                    log_error()
+                    keep.append(a)
+                    continue
+                a["checked"], changed = today.isoformat(), True
+                if days and days[0][2] < a["target"]:
+                    out, ret, price = days[0]
+                    tg(s["bot_token"], "sendMessage", chat_id=chat_id,
+                       text=f"🔔 Price drop! {a['origin']} → {a['dest']} on {nice_date(out)}"
+                            + (f" (back {nice_date(ret)})" if ret else "") + f": {price:,} {a.get('currency', s['currency'])} "
+                            f"(you asked for below {a['target']:,}).\nTap a date to see the flights 👇",
+                       reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
+                    record("alert", f"sent {a['origin']}->{a['dest']} {price}", chat=chat_id)
+                    a["target"] = price  # the next message only if it drops again
+            keep.append(a)
+        if changed:
+            write_json(f, keep)
+
+
+def alert_loop():
+    while True:
+        try:
+            s = load_settings()
+            if s["bot_token"] and s["serpapi_key"]:
+                check_alerts(s)
+        except Exception:
+            log_error()
+        time.sleep(3600)  # hourly; each alert is searched once a day
+
+
+def offer_login(chat_id, s):
+    """Once, after they've chatted a bit and seen results: a tip that /login keeps their places."""
+    me = login_of(chat_id)
+    if not login_on(s) or me.get("uid") or me.get("offered"):
+        return False
+    if read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("messages", 0) < 4:
+        return False
+    _save_login(chat_id, dict(me, offered=True))
+    return True
+
+
 # ---------- Gemini: translator for what the free brain can't read, and voice notes ----------
 
 class WordMeaning(BaseModel):
     text: str = Field(description="the word(s) exactly as written in the message")
-    means: str = Field(description="an airport code, or one of the listed meanings")
+    means: str = Field(description="an airport code, a country in English, or one of the listed meanings")
 
 
 class TripAI(BaseModel):
@@ -1111,7 +1571,8 @@ Return only what THIS message says; leave everything else null.
   an emoji is fine, ask for what's missing naturally. Never invent prices or flight times.
 - learned_words: teach a simple keyword bot this message's words, copied exactly as written (any language,
   slang or spelling), one word or short phrase each, with what it means:
-  a place name -> its 3-letter airport code; or one of: one way, direct, back (= the return trip), to, from,
+  a city or airport name -> its 3-letter airport code; a country name -> the country in lowercase English
+  (e.g. 中国 -> china, 日本 -> japan); or one of: one way, direct, back (= the return trip), to, from,
   today, tomorrow, lusa (= the day after tomorrow), morning, afternoon, evening, weekend, "N days" (trip length),
   cheapest (= asking for the cheapest day), round trip (= both ways).
   Use ignore for other non-English filler words with no trip meaning (like "I want", "please").
@@ -1130,10 +1591,13 @@ def gemini(s):
     return _clients[s["gemini_key"]]
 
 
-SMART = ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
+# every free text model on the key (AI Studio rate limits page, checked Dec 2026); Auto hands over between them
+SMART = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
 LITE = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]  # free: 10-15 a minute
+BIG = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]  # free: 30 a minute, 14,400 a day each: the safety net when the rest run out
 _resting = {}  # model -> time to try it again (out of free quota, or gone)
-FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free requests a day
+FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-helium": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free a day
+                "gemma-4-31b-it": 14400, "gemma-4-26b-a4b-it": 14400,
                 "gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-2.5-flash-lite": 20}
 USAGE_FILE = Path(__file__).with_name("ai_usage.json")  # day -> model -> calls, tokens, failed (for the dashboard)
 ai_usage, _usage_lock = read_json(USAGE_FILE, {}), threading.Lock()
@@ -1166,13 +1630,24 @@ def generate(s, hard=False, **kw):
     if pick == "auto":
         smart = [m for m in SMART if _resting.get(m, 0) <= now] or SMART
         lite = [m for m in LITE if _resting.get(m, 0) <= now] or LITE
-        # one smart try, then Flash-Lite: smart models are often busy and slow, a customer shouldn't wait for all 3
-        chain = smart[:1] + lite + smart[1:] if hard else lite + smart
+        big = [m for m in BIG if _resting.get(m, 0) <= now] or BIG
+        # one smart try, then Flash-Lite (fast, 500 a day), then Gemma (14,400 a day), then the other smart ones
+        chain = smart[:1] + lite + big + smart[1:] if hard else lite + big + smart
     else:
         chain = [pick, pick]
     for i, model in enumerate(chain):
+        call = dict(kw)
+        if model.startswith("gemma") and not isinstance(kw.get("contents"), str):
+            continue  # voice notes: Gemma reads text only
+        if pick == "auto" and i < len(chain) - 1 and isinstance(kw.get("config"), genai_types.GenerateContentConfig):
+            # a slow model hands over after 15 s, not 45: a customer waited 55 s once for a busy smart model.
+            # Gemma gets 35 s: it's the safety net once Flash-Lite failed, and it often takes ~30 s
+            wait = 35_000 if model.startswith("gemma") else 15_000
+            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=wait)})
+        if model.startswith("gemma") and isinstance(call.get("config"), genai_types.GenerateContentConfig):
+            call.update(_for_gemma(call["config"], call["contents"]))
         try:
-            resp = gemini(s).models.generate_content(model=model, **kw)
+            resp = gemini(s).models.generate_content(model=model, **call)
             count_ai(model, resp)
             return resp
         except genai_errors.APIError as e:
@@ -1185,6 +1660,22 @@ def generate(s, hard=False, **kw):
                 _resting[model] = now + {404: 86400, 429: 600}.get(e.code, 300)
             if pick != "auto":
                 time.sleep(2)
+        except Exception as e:  # the HTTP library's own ReadTimeout / TimeoutError (its class depends on the transport)
+            if "timeout" not in type(e).__name__.lower() or i == len(chain) - 1:
+                raise
+            record("gemini", f"{model} timed out")
+            _resting[model] = now + 300
+    raise RuntimeError("The chosen AI model can't read voice notes: pick Auto in the dashboard.")  # every model skipped
+
+
+def _for_gemma(cfg, contents):
+    """Gemma (open model) may refuse system instructions and JSON mode: put both into the message itself."""
+    rules = cfg.system_instruction or ""
+    if cfg.response_schema is not None:
+        schema = cfg.response_schema.model_json_schema() if isinstance(cfg.response_schema, type) else cfg.response_schema
+        rules += "\n\nReply with only one JSON object (no code fences) that fits this JSON schema:\n" + json.dumps(schema)
+    return {"config": cfg.model_copy(update={"system_instruction": None, "response_mime_type": None, "response_schema": None}),
+            "contents": f"{rules}\n\n--- Message ---\n{contents}" if rules else contents}
 
 
 def ai_understand(text, slots, s, today=None, learned=None, context="", hard=False):
@@ -1198,7 +1689,11 @@ def ai_understand(text, slots, s, today=None, learned=None, context="", hard=Fal
             system_instruction=AI_PROMPT.format(today=f"{today:%A} {today.isoformat()}", currency=s["currency"], known=known,
                                               context=(context or "nothing yet")[-2500:]),
             response_mime_type="application/json", response_schema=TripAI))
-    t = resp.parsed if isinstance(resp.parsed, TripAI) else TripAI.model_validate_json(resp.text or "{}")
+    try:  # Gemma answers JSON as text, sometimes inside ```json fences
+        t = resp.parsed if isinstance(resp.parsed, TripAI) else TripAI.model_validate_json(
+            re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "{}").strip()) or "{}")
+    except ValueError:
+        t = TripAI()  # an answer that isn't the JSON asked for: nothing understood, the bot asks again
     got = False
 
     def put(key, value):  # Gemini's answer is checked like any other outside input
@@ -1265,16 +1760,25 @@ def _agrees(means, t, slots, today):
     offsets = {"today": 0, "tomorrow": 1, "lusa": 2}
     if m in offsets:
         return (today + timedelta(days=offsets[m])).isoformat() in (t.depart_date, t.return_date)
+    if m == "weekend":  # a Fri-Sun in the next 2 weeks, so "raya" (a date in March) is not learned as "weekend"
+        try:
+            d = date.fromisoformat(t.depart_date)
+            return d.weekday() >= 4 and 0 <= (d - today).days < 14
+        except (TypeError, ValueError):
+            return False
     if re.fullmatch(r"\d{1,2} days", m):
         try:
             return (date.fromisoformat(t.return_date) - date.fromisoformat(t.depart_date)).days == int(m.split()[0])
         except (TypeError, ValueError):
             return False
     checks = {"ignore": True, "cheapest": t.cheapest_dates, "round trip": t.round_trip, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
-              "from": t.origin, "weekend": t.depart_date, "morning": t.time_of_day == "morning",
+              "from": t.origin, "morning": t.time_of_day == "morning",
               "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
     if m in checks:
         return bool(checks[m])
+    if m in COUNTRY_IDS:  # "中国" -> china only if Gemini read the message as China too
+        return COUNTRY_IDS.get((t.country or "").strip().lower()) == COUNTRY_IDS[m] or CITIES.get(m) == t.destination
+
     return len(m) == 3 and m.upper() in (slots.get("origin"), slots.get("dest"))
 
 
@@ -1374,7 +1878,7 @@ _MY_AIRPORTS = {"KUL", "PEN", "BKI", "KCH", "LGK", "JHB", "AOR", "KBR", "TGG", "
 # a country typed with no date ("how about china", "around japan"): its cheapest cities, not just its main airport.
 # Google's country ids (Wikidata Freebase ids, checked Dec 2026)
 COUNTRY_IDS = {
-    "china": "/m/0d05w3", "cina": "/m/0d05w3", "japan": "/m/03_3d", "jepun": "/m/03_3d", "korea": "/m/06qd3",
+    "china": "/m/0d05w3", "cina": "/m/0d05w3", "japan": "/m/03_3d", "jepun": "/m/03_3d", "jepang": "/m/03_3d", "korea": "/m/06qd3",
     "south korea": "/m/06qd3", "korea selatan": "/m/06qd3", "thailand": "/m/07f1x", "vietnam": "/m/01crd5",
     "indonesia": "/m/03ryn", "philippines": "/m/05v8c", "filipina": "/m/05v8c", "cambodia": "/m/01xbgx",
     "kemboja": "/m/01xbgx", "myanmar": "/m/04xn_", "laos": "/m/04hhv", "taiwan": "/m/06f32", "india": "/m/03rk0",
@@ -1384,7 +1888,8 @@ COUNTRY_IDS = {
     "netherlands": "/m/059j2", "holland": "/m/059j2", "switzerland": "/m/06mzp", "turkey": "/m/01znc_",
     "turki": "/m/01znc_", "egypt": "/m/02k54", "mesir": "/m/02k54", "saudi arabia": "/m/01z215", "saudi": "/m/01z215",
     "arab saudi": "/m/01z215", "uae": "/m/0j1z8", "qatar": "/m/0697s", "usa": "/m/09c7w0", "america": "/m/09c7w0",
-    "united states": "/m/09c7w0", "canada": "/m/0d060g", "malaysia": "/m/09pmkv"}
+    "united states": "/m/09c7w0", "canada": "/m/0d060g", "malaysia": "/m/09pmkv",
+    "europe": "/m/02j9z", "eropah": "/m/02j9z", "eropa": "/m/02j9z"}  # regions work too (checked: Europe)
 _COUNTRY_RE = re.compile(r"\b(" + "|".join(sorted(map(re.escape, COUNTRY_IDS), key=len, reverse=True)) + r")\b")
 
 
@@ -1500,6 +2005,9 @@ def promo_reply(chat_id, slots, s, buttons):
         return "Which city do you fly from? I'll find the deals from there 😊 (e.g. KL, Penang, Singapore)", False
     slots["origin"] = origin  # so "what about Bali" next is read as the destination
     dest = slots.get("dest")
+    if dest and dest == origin:  # "deals MNL -> MNL" helps no one: deals from there instead
+        slots.pop("dest")
+        dest = None
     question = stay_question(slots) if dest else None
     if question:
         slots["mode"] = "promo"
@@ -1507,10 +2015,12 @@ def promo_reply(chat_id, slots, s, buttons):
     stay = trip_days(slots)
     tomorrow = date.today() + timedelta(days=1)
     prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+    searching()
     # the next 6 months, 2 months per SerpApi call (its limit), side by side: which month is cheapest
     fares = [_io.submit(calendar, origin, dest, (tomorrow + timedelta(days=60 * i)).isoformat(),
                         (tomorrow + timedelta(days=60 * i + 59)).isoformat(), s, prefs, stay) for i in range(3)] if dest else []
-    area = None if dest else slots.pop("area", None)  # "how about china": that country's cities
+    area = None if dest else slots.pop("area", None) or slots.get("last_area")  # "how about china": that country's cities
+    slots["last_area"] = area  # so "2 pax" or "direct" next redoes China, not the whole world
     english = area and next(k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[area])  # jepun -> japan
     where = english and (english.title() if len(english) > 3 else english.upper())
     places = None if dest else _io.submit(explore, origin, s, area)  # no place in mind: where is it cheap to go?
@@ -1578,6 +2088,19 @@ def promo_reply(chat_id, slots, s, buttons):
     return "\n".join(lines), True
 
 
+_reply = threading.local()  # the message being answered: lets a slow search say "searching..." first
+
+
+def searching():
+    """Tell the customer a search started, once per message: searches take 5-20 s."""
+    say, _reply.say = getattr(_reply, "say", None), None
+    if say:
+        try:
+            say()
+        except Exception:  # only a hint: never lose the search over it
+            log_error()
+
+
 def trip_search(chat_id, slots, s, found, buttons=None):
     """Ask the next question, or search when the trip is complete. Returns (reply, as_html).
     Puts the cheapest-day buttons in buttons["reply_markup"] when it shows cheapest days."""
@@ -1588,12 +2111,14 @@ def trip_search(chat_id, slots, s, found, buttons=None):
     question = next_question(slots)
     if question:
         return note + question, False
+    searching()
     if "flex_from" in slots:
         start, end = slots.pop("flex_from"), slots.pop("flex_to")
         slots["mode"], slots["flex_range"] = "flex", (start, end)  # so "both ways" or "for 5 days" redoes this
         days = trip_days(slots)
         prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
         found_days = calendar(slots["origin"], slots["dest"], start, end, s, prefs, days)
+        slots["last_price"] = found_days[0][2] if found_days else None  # "alert me" = tell me when it's cheaper
         slots["done"] = True  # next date they type = their pick
         remember_home(chat_id, slots["origin"])
         if found_days and buttons is not None:
@@ -1615,8 +2140,9 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                           (out + timedelta(days=3)).isoformat(), s, prefs, days)
     try:
         found.append(run_search(query, s, prefs))
+        slots["last_price"] = min((o["price"] for o in found[-1][1] if o.get("price")), default=None)
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
-        raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
+        raise ValueError(f"{e} Send the corrected detail, or say \"start over\".") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     slots.pop("mode", None)
     remember_home(chat_id, slots["origin"])
@@ -1628,6 +2154,10 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                 buttons["extra_rows"] = calendar_buttons(slots["origin"], slots["dest"], pick)["inline_keyboard"]
         except Exception:  # the nearby check is a bonus: never lose the main results over it
             log_error()
+    if slots.get("ret") and buttons is not None and found[-1][1]:  # a return trip: hotels for the same dates, one tap
+        city = place_label(slots["dest"]).split(" (")[0]
+        buttons["extra_rows"] = buttons.get("extra_rows", []) + [[{
+            "text": f"🏨 Hotels in {city[:20]}, same dates", "callback_data": f"h{slots['dest']}{slots['out']}{slots['ret']}"}]]
     return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
 
 
@@ -1638,6 +2168,62 @@ def not_understood(slots):
                 "\"direct only\" or a new date.")
     question = next_question(slots) if slots else None
     return f"Sorry, I didn't get that 🙏 {question}" if question else "Sorry, I didn't get that. " + HELP
+
+
+# what customers type (or tap on the menu) instead of /commands: the whole message must be just this
+WORD_COMMANDS = [("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
+                 ("/places", r"(my |saved )?places|tempat saya"), ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
+                 ("/alerts", r"(my |price )?alerts?"), ("/help", r"help|menu|tolong|commands?"),
+                 ("/reset", r"reset|start over|new search|mula semula|restart"), ("/cancel", r"cancel|batal")]
+MENU = {"keyboard": [[{"text": "🔎 New search"}, {"text": "📍 My places"}],
+                     [{"text": "🔔 My alerts"}, {"text": "🔐 Login"}, {"text": "❓ Help"}]],
+        "resize_keyboard": True, "is_persistent": True}
+
+
+# "change currency to Philippine peso", "prices in SGD": that customer's prices in their currency (SerpApi converts)
+CURRENCIES = {"MYR": r"myr|rm|ringgit", "PHP": r"php|peso|pesos|philippine peso", "SGD": r"sgd|singapore dollars?",
+              "USD": r"usd|us dollars?|dollars?", "IDR": r"idr|rupiah", "THB": r"thb|baht", "VND": r"vnd|dong",
+              "BND": r"bnd|brunei dollars?", "JPY": r"jpy|yen", "KRW": r"krw|won", "CNY": r"cny|rmb|yuan",
+              "HKD": r"hkd|hong kong dollars?", "TWD": r"twd|taiwan dollars?", "INR": r"inr|rupees?", "AUD": r"aud|australian dollars?",
+              "NZD": r"nzd|new zealand dollars?", "EUR": r"eur|euros?", "GBP": r"gbp|pounds?|sterling",
+              "SAR": r"sar|riyals?", "AED": r"aed|dirhams?"}
+_CURRENCY_ASK_RE = re.compile(r"\b(currency|currencies|mata ?wang|prices? in|show (?:me )?(?:the )?(?:prices? )?in|convert (?:it )?to|in (?:"
+                              + "|".join(CURRENCIES) .lower() + r")\b)")
+
+
+def currency_request(low):
+    """"change currency to philippine peso" -> "PHP"; "" if they asked but named none we know; None if not asked."""
+    if not _CURRENCY_ASK_RE.search(low):
+        return None
+    named = [(m.start(), code) for code, words in CURRENCIES.items()
+             for m in re.finditer(rf"\b(?:{words})\b", low)]
+    named.sort(key=lambda x: (x[0], x[1] == "USD"))  # first named wins: "singapore dollar" is SGD, not USD
+    return named[0][1] if named else ""
+
+
+def user_currency(chat_id):
+    return read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("currency")
+
+
+def set_user_currency(chat_id, code):
+    pf = USERS_DIR / str(int(chat_id)) / "profile.json"
+    with _users_lock:  # log_chat updates the same file
+        p = read_json(pf, {"id": int(chat_id), "messages": 0})
+        p["currency"] = code
+        pf.parent.mkdir(parents=True, exist_ok=True)
+        write_json(pf, p)
+
+
+def word_command(text):
+    """"my places", "📍 My places", "login" -> "/places", "/login"; "home penang" -> "/home pen"; else None."""
+    plain = re.sub(r"[^\w\s]", " ", text.lower()).strip()
+    plain = re.sub(r"\s+", " ", plain)
+    for cmd, words in WORD_COMMANDS:
+        if re.fullmatch(words, plain):
+            return cmd
+    m = re.fullmatch(r"(?:home|set home|my home is) ([a-z ]+)", plain)
+    code = m and (CITIES.get(m[1]) or (m[1].upper() if m[1].upper() in CODES else None))
+    return f"/home {code.lower()}" if code else None
 
 
 def handle(token, msg, s):
@@ -1668,11 +2254,24 @@ def handle(token, msg, s):
 
     if not text and msg.get("caption"):  # a photo with words: read the words
         text = msg["caption"].strip()
-    log_chat(chat_id, "user", text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"),
-             msg.get("from"))
+    if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
+        text = word_command(text) or text
+    if chat_id in login_steps and text.startswith("/") and text.lower() not in ("/login", "/logout", "/cancel"):
+        login_steps.pop(chat_id)  # /start, /help... in the middle of a login: they changed their mind
+    secret = login_steps.get(chat_id, {}).get("step") in ("password", "confirm") and text
+    log_chat(chat_id, "user", "[password, deleted]" if secret
+             else text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"), msg.get("from"))
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return send(f"Not allowed. Your chat ID is {chat_id}.")
+    s = dict(s, currency=user_currency(chat_id) or s["currency"])  # their own currency, if they chose one
+    if text and (chat_id in login_steps or text.lower() in ("/login", "/logout")):
+        try:
+            return send(login_reply(token, chat_id, msg, text, s))
+        except (urllib.error.URLError, OSError):
+            login_steps.pop(chat_id, None)
+            log_error()
+            return send("I couldn't reach the login server 🙏 Please say \"login\" again in a minute.")
     heard = ""
     voice = msg.get("voice") or msg.get("audio")
     if voice and not text:
@@ -1698,11 +2297,23 @@ def handle(token, msg, s):
         if str(chat_id) not in homes:
             trips[chat_id] = {"ask_home": True}
             return send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
-                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n\n"
-                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)")
-        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}")
+                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
+                        "Talk to me freely, any words or language, I'll understand 😊\n"
+                        "🔒 It's free: I never ask for money or card details. You book on the official airline site.\n\n"
+                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)", reply_markup=MENU)
+        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}", reply_markup=MENU)
     if low == "/help":
-        return send(f"{HELP}\n\nYour chat ID: {chat_id}")
+        return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
+    if low == "/places":
+        text_, keys = places_reply(chat_id)
+        return send(text_, **({"reply_markup": keys} if keys else {}))
+    if low == "/alerts":
+        return send(alerts_text(chat_id, s))
+    if low == "/stopalerts":
+        _save_alerts(chat_id, [])
+        return send("🔕 All your price alerts are stopped.")
+    if low == "/cancel":  # "cancel" with no login going on: same as starting over
+        low = "/reset"
     if low == "/reset":
         trips.pop(chat_id, None)
         return send("Okay, starting over. Where do you want to fly?")
@@ -1711,8 +2322,28 @@ def handle(token, msg, s):
         if m:
             remember_home(chat_id, m[1].upper())
             return send(f"Saved: you usually fly from {m[1].upper()}.")
-        return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Set it with /home KUL")
+        return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Change it by saying e.g. \"home KUL\"")
+    code = currency_request(low)
+    if code is not None:  # before the trip words: "philippine peso" is not Manila
+        rest = _CURRENCY_ASK_RE.sub(" ", low)
+        for words in CURRENCIES.values():
+            rest = re.sub(rf"\b(?:{words})\b", " ", rest)
+        trip_too = _places(rest, rest) or _DATE_RE.search(rest) or _CHEAP_RE.search(rest) or PROMO_RE.search(rest)
+        if not code and not trip_too:
+            return send("Which currency? 💱 e.g. \"currency PHP\", \"prices in SGD\", \"currency ringgit\"")
+        if code:
+            set_user_currency(chat_id, code)
+            s = dict(s, currency=code)
+        if not trip_too:
+            return send(f"💱 Done! I'll show prices in {code} from now on. Search again to see them "
+                        "(say \"currency MYR\" to change back).")
+        text, low = rest.strip(), rest.strip()  # "cheapest to bali in sgd": search on, in SGD
     typing()
+    waiting = []
+
+    def say_wait():
+        waiting.append(tg(token, "sendMessage", chat_id=chat_id, text="🔎 Checking every airline for you… about 10 seconds ⏳"))
+    _reply.say = say_wait
     found = []  # searches made while answering this message
     as_html = False
     buttons = {}
@@ -1727,8 +2358,8 @@ def handle(token, msg, s):
                 trip_words = _DATE_RE.search(low) or any(cue == "dest" for _, _, cue in here)  # "perth 8 dec" is a trip
                 if len({code for _, code, _ in here}) == 1 and not PROMO_RE.search(low) and not trip_words:
                     remember_home(chat_id, here[0][1])
-                    if slots.get("mode") == "promo":  # they asked for deals: show them now
-                        trips[chat_id] = slots = {"origin": here[0][1], "mode": "promo"}
+                    if slots.get("mode") == "promo":  # they asked for deals: show them now (keep "to bali" / "china")
+                        slots["origin"] = here[0][1]
                     else:
                         trips[chat_id] = {}
                         return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
@@ -1741,14 +2372,22 @@ def handle(token, msg, s):
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
             missed_place = unexplained_foreign(text)
             unknown_word = None
-            if "dest" not in slots:  # "to hokkaido": a place the brain doesn't know (yet)
+            if "dest" not in slots and not _ANYWHERE_RE.search(low):  # "to hokkaido": a place the brain doesn't know (yet)
                 w = re.search(r"\b(?:to|ke|pergi)\s+([a-z]{4,})\b", low)
-                if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS:
+                if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS \
+                        and w[1] not in COUNTRY_IDS:
                     unknown_word = w[1]
                     missed_place = True
             reply, asked_ai = None, False
-            if not got and GREETING.fullmatch(low):
+            if _ALERT_RE.search(low):  # "alert me below 800" after a search
+                reply = add_alert(chat_id, slots, low, s)
+            elif _HOTEL_RE.search(low) or (slots.get("mode") == "hotel" and got and not _FLIGHT_RE.search(low)):
+                reply, as_html = hotel_reply(chat_id, slots, s)
+            elif _PLAN_RE.search(low) or (slots.get("mode") == "plan" and got and not _FLIGHT_RE.search(low)):
+                reply, as_html = plan_reply(chat_id, slots, text, low, s)
+            elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
+                buttons["reply_markup"] = MENU
             elif not got and THANKS.fullmatch(low):
                 reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
                          if slots.get("done") or not slots else "👍 " + (next_question(slots) or ""))
@@ -1781,18 +2420,24 @@ def handle(token, msg, s):
                     reply = not_understood(slots)
             anywhere = slots.pop("anywhere", False) or (  # Gemini or the free brain: no place in mind
                 _ANYWHERE_RE.search(low) and not _places(apply_brain(text), apply_brain(text).lower()))
-            country = _COUNTRY_RE.search(low)  # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart
+            low_b = apply_brain(text).lower()  # learned words too: "中国" counts as china
+            # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart; not "from malaysia" (where they are)
+            country = next((c for c in _COUNTRY_RE.finditer(low_b) if _cue(low_b, c.start(), c.end()) != "origin"), None)
             area = slots.pop("area", None) or (country and not anywhere and country[1])
-            dated = [slots.get(k) for k in ("out", "ret", "flex_from")] != dates_before  # "japan next month"
+            # "cheapest to china" with no date: the country's cheapest cities, not the next 30 days to Beijing
+            cheap_only = (_CHEAP_RE.search(low_b) and not _DATE_RE.search(low) and not re.search(r"\b" + _MON, low)
+                          and not _period(low, date.today()))
+            dated = [slots.get(k) for k in ("out", "ret", "flex_from")] != dates_before and not cheap_only
             if reply is None and area and not dated and slots.get("dest") in (None, CITIES.get(area)):
                 # "how about china", "around japan": the country's cheapest cities, not only its main airport
-                slots.pop("dest", None)
+                for key in ("dest", "flex_from", "flex_to", "flex_range"):
+                    slots.pop(key, None)
                 slots["area"] = area
                 reply, as_html = promo_reply(chat_id, slots, s, buttons)
             if reply is None and anywhere and not _DATE_RE.search(low):  # "promo other places", "where can I fly cheap"
                 if slots.get("dest"):
                     slots["skip"] = slots["dest"]  # "other places" = not the one we just showed
-                for key in ("dest", "out", "ret", "days", "roundtrip", "oneway", "flex_from", "flex_to", "flex_range"):
+                for key in ("dest", "out", "ret", "days", "roundtrip", "oneway", "flex_from", "flex_to", "flex_range", "last_area"):
                     slots.pop(key, None)
                 slots["abroad"] = slots.get("abroad") or bool(_ABROAD_RE.search(low))
                 reply, as_html = promo_reply(chat_id, slots, s, buttons)
@@ -1814,7 +2459,7 @@ def handle(token, msg, s):
                                        "next": "same question again: Gemini " + ("understood" if got2 else "couldn't tell")})
                     del unknown[50:]
                     if got2 and slots.pop("anywhere", False):  # "somewhere else lah": the cheapest places
-                        slots.pop("dest", None)
+                        slots.pop("dest", None), slots.pop("last_area", None)
                         reply, as_html = promo_reply(chat_id, slots, s, buttons)
                     elif got2:
                         reply, as_html = trip_search(chat_id, slots, s, found, buttons)
@@ -1849,8 +2494,18 @@ def handle(token, msg, s):
     if as_html:
         extra["parse_mode"] = "HTML"
         reply = html.escape(heard) + reply
+        if login_of(chat_id).get("uid"):
+            _io.submit(cloud_save, chat_id, dict(trips.get(chat_id, {})), s)
+        elif offer_login(chat_id, s):
+            reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Just say \"login\"</i>"
     else:
         reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
+    _reply.say = None
+    if waiting and isinstance(waiting[0], dict) and waiting[0].get("message_id"):
+        try:  # the answer replaces "checking every airline..."
+            tg(token, "deleteMessage", chat_id=chat_id, message_id=waiting[0]["message_id"])
+        except Exception:
+            pass
     send(reply, disable_web_page_preview=True, **extra)
 
 
@@ -1867,6 +2522,16 @@ def handle_button(token, cq, s):
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}  # keep "direct", "2 adults"...
         words = f"from {origin} to {dest} {out}" + (f" back {ret}" if ret else " one way")
         return handle(token, {"chat": {"id": chat_id}, "text": words, "from": cq.get("from")}, s)
+    hotel = re.fullmatch(r"h([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)", cq.get("data", ""))
+    if hotel:  # "hotels, same dates" under a return-trip search
+        old = trip_of(chat_id)
+        trips[chat_id] = {"dest": hotel[1], "out": hotel[2], "ret": hotel[3], "origin": old.get("origin"),
+                          **({"adults": old["adults"]} if old.get("adults") else {})}
+        return handle(token, {"chat": {"id": chat_id}, "text": "hotels", "from": cq.get("from")}, s)
+    if cq.get("data", "").startswith("p:"):  # a saved place from /places
+        old = trip_of(chat_id)
+        trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}
+        return handle(token, {"chat": {"id": chat_id}, "text": f"cheapest flight to {cq['data'][2:]}", "from": cq.get("from")}, s)
     m = re.fullmatch(r"d(\d+):(\d+)", cq.get("data", ""))
     saved = last.get(chat_id, {}).get(int(m[1])) if m else None
     if not saved or int(m[2]) >= len(saved[0]):
@@ -1941,6 +2606,98 @@ def bot_loop():
             time.sleep(5)
 
 
+# ---------- health: is each key working? (all free calls: no SerpApi search, no Gemini tokens) ----------
+
+health = {}  # service -> {"ok": True/False/None (not set), "detail", "time"}
+
+
+def _get(url, timeout=20):
+    with urllib.request.urlopen(url, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def _check_telegram(s):
+    if not s["bot_token"]:
+        return None, "no bot token set"
+    return True, "running as @" + tg(s["bot_token"], "getMe")["username"]
+
+
+def _check_serpapi(s):
+    if not s["serpapi_key"]:
+        return None, "no key set: searches can't run"
+    a = _get("https://serpapi.com/account.json?" + urllib.parse.urlencode({"api_key": s["serpapi_key"]}))
+    left = a.get("total_searches_left", a.get("plan_searches_left"))
+    if left is not None and int(left) <= 0:
+        return False, f"no searches left on this key ({a.get('plan_name', 'plan')}): swap the key"
+    return True, f"{left:,} searches left · {a.get('plan_name', '')}".strip(" ·") if left is not None else "key works"
+
+
+def _check_gemini(s):
+    if not s["gemini_key"]:
+        return None, "no key set: only the free brain reads messages"
+    _get("https://generativelanguage.googleapis.com/v1beta/models?" + urllib.parse.urlencode(
+        {"key": s["gemini_key"], "pageSize": 1}))
+    return True, "key works"
+
+
+def _check_firebase_login(s):
+    if not s["firebase_api_key"]:
+        return None, "not set: /login is off"
+    _, err = _auth("signInWithPassword", "health-check@example.invalid", "not-a-password", s)  # creates nothing
+    if err in ("INVALID_LOGIN_CREDENTIALS", "EMAIL_NOT_FOUND", "INVALID_PASSWORD", "INVALID_EMAIL"):
+        return True, "email + password login works"
+    if err in ("PASSWORD_LOGIN_DISABLED", "OPERATION_NOT_ALLOWED"):
+        return False, "turn on Authentication → Sign-in method → Email/Password"
+    return False, "API key not valid: swap it" if str(err).startswith("API") else f"Firebase said {err}"
+
+
+def _check_firebase_db(s):
+    if not s["firebase_db_url"]:
+        return None, "not set: /login is off"
+    try:
+        _get(s["firebase_db_url"].rstrip("/") + "/.json?shallow=true")
+        return False, "OPEN TO EVERYONE: paste the database rules from the README"  # read with no login: no rules
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            return False, f"HTTP {e.code}: check the database URL"
+    users = sum(1 for f in USERS_DIR.glob("*/login.json") if read_json(f, {}).get("uid"))
+    detail = f"reachable, not open to the public · {users} logged in"
+    if cloud_status.get("time"):
+        if not cloud_status["ok"]:
+            return False, f"last save failed {cloud_status['time']} ({cloud_status['error'][:80]}): check the rules"
+        detail += f" · last save {cloud_status['time']}"
+    else:
+        detail += " · the rules are tested at the first customer save"
+    return True, detail
+
+
+HEALTH_CHECKS = {"Telegram": _check_telegram, "SerpApi": _check_serpapi, "Gemini": _check_gemini,
+                 "Firebase login": _check_firebase_login, "Firebase database": _check_firebase_db}
+
+
+def check_health(s):
+    """Check every key side by side (about a second). Fills `health`."""
+    def one(fn):
+        for again in (True, False):
+            try:
+                return fn(s)
+            except urllib.error.HTTPError as e:
+                return False, {400: "rejected (bad key?)", 401: "key rejected", 403: "key not allowed",
+                               429: "too many requests / limit reached"}.get(e.code, f"HTTP {e.code}") + ": swap the key"
+            except Exception as e:  # offline, timeout, a DNS blip: one more try before showing red
+                if not again:
+                    return False, f"can't reach it ({str(e)[:80]})"
+    jobs = {name: _io.submit(one, fn) for name, fn in HEALTH_CHECKS.items()}
+    now = time.strftime("%Y-%m-%d %H:%M")
+    for name, job in jobs.items():
+        ok, detail = job.result()
+        health[name] = {"ok": ok, "detail": detail, "time": now}
+    bad = [n for n, h in health.items() if h["ok"] is False]
+    if bad:
+        record("problem", "health check: " + ", ".join(f"{n} - {health[n]['detail']}" for n in bad))
+    return health
+
+
 # ---------- dashboard ----------
 
 PAGE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Flight Bot</title>
@@ -1977,9 +2734,34 @@ button.small{{min-height:32px;padding:0 12px;background:#64748b;font-size:14px}}
 th{{text-align:left;font-size:13px;color:#475569}} th,td{{padding:8px 6px;border-bottom:1px solid #e8edf4}} .n{{text-align:right}}
 a{{color:#0b5cd5}}
 @media(max-width:600px){{.opt{{grid-template-columns:1fr auto}}.opt .price{{grid-column:1/-1}}}}
+.hr{{display:flex;align-items:center;gap:14px}}
+.bell{{position:relative}} .bell summary{{list-style:none;cursor:pointer;font-size:28px;padding:4px 8px;border-radius:999px}}
+.bell summary::-webkit-details-marker{{display:none}} .bell summary:focus-visible{{outline:3px solid #7cc4ff}}
+.badge{{position:absolute;top:-4px;right:-6px;min-width:22px;height:22px;padding:0 6px;border-radius:999px;background:#ef4444;
+color:#fff;font:700 13px/22px system-ui,sans-serif;text-align:center}} .badge:empty{{display:none}}
+.drop{{position:absolute;right:0;top:48px;z-index:9;width:min(360px,90vw);background:#fff;color:#0f172a;border-radius:12px;
+box-shadow:0 12px 40px #0004;padding:16px}} .drop h3{{margin:0 0 10px;font-size:17px}}
+.drop .u{{padding:8px 0;border-top:1px solid #e2e8f0;font-size:14px}}
 </style></head><body>
 <header><div><h1>Flight search bot</h1><p class="sub">Admin dashboard · only you can open this page</p></div>
-<div class="pill"><span class="dot"></span><span>{bot}</span></div></header>
+<div class="hr"><details class="bell"><summary aria-label="New customers">🔔<span class="badge" id="newcount">{new_count}</span></summary>
+<div class="drop"><h3>New customers</h3>{new_rows}
+<form method="post" action="/seen" style="margin-top:12px"><button class="small">Mark all as seen</button></form></div></details>
+<div class="pill"><span class="dot"></span><span>{bot}</span></div></div></header>
+<script>
+// check for new customers every 30 s without reloading the page (forms keep what you typed)
+const base = document.title;
+async function bell() {{
+  try {{
+    const n = (await (await fetch("/bell")).json()).count;
+    const b = document.getElementById("newcount");
+    if (n > Number(b.textContent || 0)) b.closest("details").querySelector(".drop h3").textContent = "New customers (refresh to see who)";
+    b.textContent = n || "";
+    document.title = n ? `(${{n}}) ${{base}}` : base;
+  }} catch (e) {{}}
+}}
+bell(); setInterval(bell, 30000);
+</script>
 <main>
 <section class="side"><h2>Settings</h2>{saved}
 <form method="post" action="/settings">
@@ -1991,12 +2773,19 @@ a{{color:#0b5cd5}}
 <small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
 <div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
 <div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
+<div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
+<div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
 <div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
 <small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
 <div class="f"><label for="ac">Allowed Telegram chat IDs</label><input id="ac" name="allowed_chat_ids" value="{allowed_chat_ids}">
 <small>Comma-separated. Empty = anyone can use the bot and spend your API credits. Message the bot to see your ID.</small></div>
 <button>Save settings</button></form></section>
 <div class="wide">
+<section id="health"><h2>Health</h2>
+<p><small>Each key, checked with free calls. Something red? Paste a new key in Settings and save, or empty the
+box to switch that part off. The bot picks up new keys within 30 seconds, no restart needed.</small></p>
+<div class="scroll"><table><tr><th>Service</th><th>Status</th><th>Details</th></tr>{health_rows}</table></div>
+<form method="post" action="/health" style="margin-top:14px"><button>Check now</button> <small>{health_time}</small></form></section>
 <section><h2>Test search</h2><form method="post" action="/search"><div class="row">
 <div class="f"><label for="o">From</label><input id="o" name="o" value="{f_o}" maxlength="3" required></div>
 <div class="f"><label for="d">To</label><input id="d" name="d" value="{f_d}" maxlength="3" required></div>
@@ -2005,14 +2794,17 @@ a{{color:#0b5cd5}}
 <button>Search</button></div></form>{result}</section>
 <section><h2>Gemini use today</h2>
 <p><small>Which models answered and how many tokens they used. Free limits reset each day (4 pm Malaysia time).
+With Gemini model <b>Auto</b>, a model that fails, is busy or runs out hands over to the next free one at once
+(a busy one rests 5 minutes, then is tried again), so the customer still gets an answer and every model's free quota gets used.
 Saved in <code>ai_usage.json</code>.</small></p>
 <div class="scroll"><table><tr><th>Model</th><th class="n">Requests / free a day</th><th class="n">Tokens</th>
-<th class="n">Failed</th><th>Last</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
+<th class="n">Failed</th><th>Last</th><th>Now</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
 <section><h2>Recent searches</h2><div class="scroll"><table>
 <tr><th>Time</th><th>Trip</th><th class="n">Options</th><th class="n">Cheapest</th></tr>{rows}</table></div></section>
 <section><h2>Customers</h2>
 <p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
 <div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
+<th>Login</th><th>Saved places</th><th>Price alerts</th>
 <th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
 <section id="brain"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
@@ -2071,6 +2863,24 @@ dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}} d
 <section>{lines}</section></main></body></html>"""
 
 
+def seen_file():  # when you last cleared the 🔔 on the dashboard (looked up each time: tests move USERS_DIR)
+    return USERS_DIR / "dashboard_seen.json"
+
+
+def new_customers():
+    """Customers who first messaged the bot after you last pressed "Mark all as seen", newest first."""
+    seen = read_json(seen_file(), {}).get("seen")
+    if not seen:  # first time: only customers from now on count as new
+        mark_seen()
+        return []
+    return [u for u in load_users() if u.get("first_seen", "") > seen]
+
+
+def mark_seen():
+    USERS_DIR.mkdir(exist_ok=True)
+    write_json(seen_file(), {"seen": time.strftime("%Y-%m-%d %H:%M:%S")})
+
+
 class Dashboard(BaseHTTPRequestHandler):
     def page(self, result="", form=None, saved=False, teach_msg=""):
         s, form = load_settings(), form or {}
@@ -2079,16 +2889,39 @@ class Dashboard(BaseHTTPRequestHandler):
             or '<tr><td colspan="4"><small>No searches yet.</small></td></tr>'
         esc = lambda v: html.escape(str(v), quote=True)
         today = ai_usage.get(date.today().isoformat(), {})
+        zero = {"calls": 0, "tokens": 0, "failed": 0}
+        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in LITE + BIG + SMART if m not in today and s["gemini_key"]]
+
+        def model_status(m, u):  # every free model is a backup: show which can answer right now
+            if u["calls"] >= FREE_PER_DAY.get(m, 10 ** 9):
+                return "⛔ free limit used up today"
+            if _resting.get(m, 0) > time.time():
+                return "😴 resting until " + time.strftime("%H:%M", time.localtime(_resting[m])) + ", others answer"
+            return "✅ ready"
         ai_rows = "".join(
             f"<tr><td>{esc(m)}</td><td class=\"n\">{u['calls']} / {FREE_PER_DAY.get(m, '?')}</td>"
             f"<td class=\"n\">{u['tokens']:,}</td><td class=\"n\">{u['failed']}</td>"
             f"<td>{esc('used ' + u['last_used'] if 'last_used' in u else '')}"
-            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td></tr>"
-            for m, u in sorted(today.items(), key=lambda x: -x[1]["calls"])) \
-            or '<tr><td colspan="5"><small>No Gemini requests today yet.</small></td></tr>'
+            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td><td>{model_status(m, u)}</td></tr>"
+            for m, u in ((m, today.get(m, zero)) for m in models)) \
+            or '<tr><td colspan="6"><small>No Gemini requests today yet.</small></td></tr>'
         ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests, "
                              f"{sum(u['tokens'] for u in day.values()):,} tokens" for d, day in sorted(ai_usage.items()))
-        body = PAGE.format(ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
+        mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
+        health_rows = "".join(f"<tr><td>{esc(n)}</td><td>{mark[h['ok']]}</td><td>{esc(h['detail'])}</td></tr>"
+                              for n, h in health.items()) or '<tr><td colspan="3"><small>Checking… refresh in a moment.</small></td></tr>'
+        alerts = sum(len(read_json(f, [])) for f in USERS_DIR.glob("*/alerts.json"))
+        health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
+                        f"<td>about {alerts} SerpApi searches a day (1 per alert, max {ALERTS_PER_CUSTOMER} per customer, "
+                        f"{ALERT_DAYS} days)</td></tr>")
+        health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
+        new = new_customers()
+        new_rows = "".join(
+            f'<div class="u"><b>{esc(u.get("name") or "Chat " + str(u["id"]))}</b>'
+            f'{esc(" @" + u["username"]) if u.get("username") else ""}<br><small>first message {esc(u.get("first_seen", ""))}'
+            f' · <a href="/user?id={esc(u["id"])}">open chat</a></small></div>' for u in new[:10]) \
+            or '<div class="u"><small>No new customers since you last looked.</small></div>'
+        body = PAGE.format(new_count=len(new) or "", new_rows=new_rows, health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
@@ -2119,6 +2952,9 @@ class Dashboard(BaseHTTPRequestHandler):
             user_rows="".join(
                 f"<tr><td>{esc(p.get('name') or '-')}</td><td>{esc('@' + p['username'] if p.get('username') else '-')}</td>"
                 f"<td>{esc(p['id'])}</td><td>{esc(homes.get(str(p['id']), '-'))}</td><td>{esc(p.get('language') or '-')}</td>"
+                f"<td>{esc(login_of(p['id']).get('email') if login_of(p['id']).get('uid') else '-')}</td>"
+                f"<td>{esc(', '.join(login_of(p['id']).get('places', [])[:4]) or '-')}</td>"
+                f"<td>{esc('; '.join(a['origin'] + '→' + a['dest'] + ' < ' + format(a['target'], ',') for a in alerts_of(p['id'])) or '-')}</td>"
                 f"<td class=\"n\">{esc(p.get('messages', 0))}</td><td>{esc(p.get('last_seen', ''))}</td>"
                 f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in load_users())
             or '<tr><td colspan="8"><small>No one yet.</small></td></tr>',
@@ -2143,6 +2979,12 @@ class Dashboard(BaseHTTPRequestHandler):
         path, _, query = self.path.partition("?")
         if path == "/":
             return self.page(saved=query == "saved=1")
+        if path == "/bell":  # polled by the page every 30 s
+            body = json.dumps({"count": len(new_customers())}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            return self.wfile.write(body)
         chat_id = urllib.parse.parse_qs(query).get("id", [""])[0]
         if path != "/user" or not re.fullmatch(r"-?\d{1,20}", chat_id):
             return self.send_error(404)
@@ -2175,6 +3017,7 @@ class Dashboard(BaseHTTPRequestHandler):
             s["nearby_days"] = form.get("nearby_days") == "on"
             s["ai_always"] = form.get("ai_always") == "on"
             save_settings(s)
+            check_health(s)  # a swapped key shows green or red straight away
             self.send_response(303)
             self.send_header("Location", "/?saved=1")
             self.end_headers()
@@ -2205,6 +3048,16 @@ class Dashboard(BaseHTTPRequestHandler):
             forget(form.get("word", ""))
             self.send_response(303)
             self.send_header("Location", "/#brain")
+            self.end_headers()
+        elif self.path == "/seen":
+            mark_seen()
+            self.send_response(303)
+            self.send_header("Location", "/")
+            self.end_headers()
+        elif self.path == "/health":
+            check_health(load_settings())
+            self.send_response(303)
+            self.send_header("Location", "/#health")
             self.end_headers()
         elif self.path == "/search":
             s = load_settings()
@@ -2251,6 +3104,10 @@ def report(hours=24):
     for e in kinds("serpapi"):
         serp[e["text"]] = serp.get(e["text"], 0) + 1
     out.append(f"SerpApi searches: {sum(serp.values())}" + (f" ({', '.join(f'{k} {v}' for k, v in serp.items())})" if serp else ""))
+    logins = kinds("login")
+    if logins:
+        out.append(f"Logins: {sum(e['text'] == 'signed up' for e in logins)} new accounts, "
+                   f"{sum(e['text'] == 'logged in' for e in logins)} logged in")
     for day, models in sorted(read_json(USAGE_FILE, {}).items()):
         if day >= since[:10]:
             out.append(f"Gemini {day}: " + "; ".join(f"{m} {u['calls']} req, {u['tokens']:,} tokens, {u['failed']} failed"
@@ -2280,5 +3137,7 @@ if __name__ == "__main__":
         raise SystemExit
     record("start", f"bot and dashboard started on port {PORT}")
     threading.Thread(target=bot_loop, daemon=True).start()
+    _io.submit(check_health, load_settings())
+    threading.Thread(target=alert_loop, daemon=True).start()
     print(f"Dashboard: http://127.0.0.1:{PORT}")
     ThreadingHTTPServer(("127.0.0.1", PORT), Dashboard).serve_forever()
