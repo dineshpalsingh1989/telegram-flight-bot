@@ -1103,6 +1103,29 @@ d.headers, d.path = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell"
 d.do_GET()
 assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}
 
+# Gemini table: every free model listed as a backup, with whether it can answer now
+app._resting.clear()
+app._resting["gemini-4-hydrogen"] = app.time.time() + 300
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s_ai):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert all(f"<td>{m}</td>" in dash for m in app.SMART + app.LITE), "unused free models show as backups"
+assert "😴 resting until" in dash and "✅ ready" in dash
+app._resting.clear()
+# a 504 from the first model: the next free one answers, the customer never sees the error
+calls_made = []
+def busy_first(model, **kw):
+    calls_made.append(model)
+    if len(calls_made) == 1:
+        raise app.genai_errors.ServerError(504, {"error": {"message": "Deadline expired"}})
+    return mock.Mock(usage_metadata=None)
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=busy_first))):
+    app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
+assert calls_made[0] == app.SMART[0] and calls_made[1] == app.LITE[0] and app._resting[app.SMART[0]] > app.time.time()
+app._resting.clear()
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")

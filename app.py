@@ -2660,9 +2660,11 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 <button>Search</button></div></form>{result}</section>
 <section><h2>Gemini use today</h2>
 <p><small>Which models answered and how many tokens they used. Free limits reset each day (4 pm Malaysia time).
+With Gemini model <b>Auto</b>, a model that fails, is busy or runs out hands over to the next free one at once
+(a busy one rests 5 minutes, then is tried again), so the customer still gets an answer and every model's free quota gets used.
 Saved in <code>ai_usage.json</code>.</small></p>
 <div class="scroll"><table><tr><th>Model</th><th class="n">Requests / free a day</th><th class="n">Tokens</th>
-<th class="n">Failed</th><th>Last</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
+<th class="n">Failed</th><th>Last</th><th>Now</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
 <section><h2>Recent searches</h2><div class="scroll"><table>
 <tr><th>Time</th><th>Trip</th><th class="n">Options</th><th class="n">Cheapest</th></tr>{rows}</table></div></section>
 <section><h2>Customers</h2>
@@ -2753,13 +2755,22 @@ class Dashboard(BaseHTTPRequestHandler):
             or '<tr><td colspan="4"><small>No searches yet.</small></td></tr>'
         esc = lambda v: html.escape(str(v), quote=True)
         today = ai_usage.get(date.today().isoformat(), {})
+        zero = {"calls": 0, "tokens": 0, "failed": 0}
+        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in LITE + SMART if m not in today and s["gemini_key"]]
+
+        def model_status(m, u):  # every free model is a backup: show which can answer right now
+            if u["calls"] >= FREE_PER_DAY.get(m, 10 ** 9):
+                return "⛔ free limit used up today"
+            if _resting.get(m, 0) > time.time():
+                return "😴 resting until " + time.strftime("%H:%M", time.localtime(_resting[m])) + ", others answer"
+            return "✅ ready"
         ai_rows = "".join(
             f"<tr><td>{esc(m)}</td><td class=\"n\">{u['calls']} / {FREE_PER_DAY.get(m, '?')}</td>"
             f"<td class=\"n\">{u['tokens']:,}</td><td class=\"n\">{u['failed']}</td>"
             f"<td>{esc('used ' + u['last_used'] if 'last_used' in u else '')}"
-            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td></tr>"
-            for m, u in sorted(today.items(), key=lambda x: -x[1]["calls"])) \
-            or '<tr><td colspan="5"><small>No Gemini requests today yet.</small></td></tr>'
+            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td><td>{model_status(m, u)}</td></tr>"
+            for m, u in ((m, today.get(m, zero)) for m in models)) \
+            or '<tr><td colspan="6"><small>No Gemini requests today yet.</small></td></tr>'
         ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests, "
                              f"{sum(u['tokens'] for u in day.values()):,} tokens" for d, day in sorted(ai_usage.items()))
         mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
