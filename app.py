@@ -38,6 +38,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
         "🏨 \"hotel in Tokyo 20 to 23 Jan\" (cheapest good hotels)\n"
+        "🗺️ \"plan 4 days in Tokyo\" (day-by-day trip plan, BETA)\n"
         "🎤 or just send a voice message\n\n"
         "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
         "you book on the airline's official site or Google Flights.\n\n"
@@ -1355,6 +1356,56 @@ def hotel_reply(chat_id, slots, s):
     return "\n".join(lines), True
 
 
+# ---------- trip planner (BETA): "plan 4 days in Tokyo" -> a day-by-day plan written by Gemini ----------
+_PLAN_RE = re.compile(r"\b(itinerary|itenary|itinery|plan (?:my |a |the |our )?(?:trip|holiday|vacation|days?|\d+ days?)|"
+                      r"trip plan|day by day|places to (?:visit|go|see)|things to do|what to do in|tempat menarik|"
+                      r"jadual (?:trip|percutian|jalan)|rancang (?:trip|percutian)|plan (?:\d+ )?(?:hari|days?))\b")
+PLAN_PROMPT = """You plan trips for a Telegram travel bot. Most users are from Malaysia.
+Write a day-by-day plan for: {place}, {days} days{when}{who}.
+What the traveller said (use it for their interests, budget and pace): "{text}"
+Rules:
+- Plain text only, no markdown, no asterisks or # signs. Telegram chat style, short lines, a few emojis.
+- Start each day with a line like "📍 Day 1 · <theme>", then 3-4 lines: 🌅 morning, ☀️ afternoon, 🌙 evening.
+  Put places close together on the same day, and say how to get around (train, bus, walk, Grab).
+- Mention one food idea a day, with a halal option where it is easy to find.
+- At most 70 words a day. End with 2-3 short tips (transport pass, money, weather that month).
+- Never invent prices, opening hours or bookings. If the place is unclear, plan for its best-known city."""
+
+
+def plan_reply(chat_id, slots, text, low, s):
+    """BETA: ask where and how many days, then let Gemini write the plan (free models, auto-swapping). (reply, as_html)"""
+    slots["mode"] = "plan"
+    if not s["gemini_key"]:
+        slots.pop("mode", None)
+        return "The trip planner needs the Gemini key 🙏 (the owner can add it in the dashboard).", False
+    country = next((c[1] for c in _COUNTRY_RE.finditer(apply_brain(text).lower())), None) or slots.get("plan_country")
+    place = (next(k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[country]).title() if country
+             else slots.get("dest") and place_label(slots["dest"]).split(" (")[0])
+    if not place:
+        return "Where do you want to go? 🗺️ (e.g. \"plan 4 days in Tokyo\")", False
+    slots["plan_country"] = country  # "5 days" next keeps "Japan", not only Tokyo
+    days = (day_diff(slots["out"], slots["ret"]) + 1 if slots.get("out") and slots.get("ret") else slots.get("days"))
+    if not days:
+        return f"🗺️ How many days in {place}? (e.g. \"4 days\")", False
+    days = min(max(days, 1), 10)
+    when = f", in {date.fromisoformat(slots['out']):%B %Y}" if slots.get("out") else ""
+    people = [plural(slots["adults"], "adult")] if slots.get("adults") else []
+    people += [plural(slots["children"], "child").replace("childs", "children")] if slots.get("children") else []
+    searching()
+    resp = generate(s, contents=PLAN_PROMPT.format(place=place, days=days, when=when, text=text[:300],
+                                                   who=(", for " + " and ".join(people)) if people else ""),
+                    config=genai_types.GenerateContentConfig(max_output_tokens=2000, temperature=0.7))
+    plan = re.sub(r"[*#`]+", "", (resp.text or "").strip())  # in case a model still sends markdown
+    if not plan:
+        raise RuntimeError("The planner couldn't write a plan right now 🙏 Please try again in a minute.")
+    for key in ("mode", "plan_country"):
+        slots.pop(key, None)
+    record("plan", f"{place} {days} days", chat=chat_id)
+    return (f"🗺️ {place}: {days}-day plan (BETA)\n\n{plan}\n\n"
+            "🧪 BETA: made by AI, so check opening hours and tickets before you go.\n"
+            f"Next: say \"cheapest flight to {place}\" or \"hotel in {place} 20 to 23 Jan\" ✈️🏨"), False
+
+
 # ---------- price alerts: "alert me below 800" after a search; checked once a day (1 SerpApi search each) ----------
 _ALERT_RE = re.compile(r"\b(alert|notify|price drops?|tell me when|bagitau bila|beritahu bila|inform me)\b")
 ALERTS_PER_CUSTOMER, ALERT_DAYS = 3, 30
@@ -2251,6 +2302,8 @@ def handle(token, msg, s):
                 reply = add_alert(chat_id, slots, low, s)
             elif _HOTEL_RE.search(low) or (slots.get("mode") == "hotel" and got and not _FLIGHT_RE.search(low)):
                 reply, as_html = hotel_reply(chat_id, slots, s)
+            elif _PLAN_RE.search(low) or (slots.get("mode") == "plan" and got and not _FLIGHT_RE.search(low)):
+                reply, as_html = plan_reply(chat_id, slots, text, low, s)
             elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
                 buttons["reply_markup"] = MENU

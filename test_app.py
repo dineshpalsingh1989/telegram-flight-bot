@@ -1126,6 +1126,25 @@ with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(ge
 assert calls_made[0] == app.SMART[0] and calls_made[1] == app.LITE[0] and app._resting[app.SMART[0]] > app.time.time()
 app._resting.clear()
 
+# trip planner (BETA): asks for what's missing, then Gemini writes the plan (markdown stripped)
+prompts = []
+def fake_generate(s_, hard=False, **kw):
+    prompts.append(kw["contents"])
+    return mock.Mock(text="**📍 Day 1 · Old town**\n🌅 Morning: temple\n## tips")
+def psay(chat, text, settings=s_ai):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=fake_generate):
+        app.handle("t", {"chat": {"id": chat}, "text": text}, settings)
+    return sent[-1][1]["text"]
+assert "needs the Gemini key" in psay(1980, "plan 3 days in tokyo", s) and not prompts
+assert "How many days in Japan" in psay(1981, "itinerary for japan pls")
+r = psay(1981, "5 days")
+assert "Japan: 5-day plan (BETA)" in r and "📍 Day 1 · Old town" in r and "**" not in r and "#" not in r, r
+assert "Japan, 5 days" in prompts[-1]
+assert "Where do you want to go" in psay(1982, "can you plan my trip?")
+r = psay(1983, "plan 3 days in tokyo with 2 kids, halal food")
+assert "Tokyo, 3 days" in prompts[-1] and "2 children" in prompts[-1] and "halal food" in prompts[-1], prompts[-1]
+assert app.trips[1983].get("mode") is None, "after the plan, the next message is a normal one"
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")

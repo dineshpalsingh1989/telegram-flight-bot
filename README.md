@@ -133,6 +133,8 @@ Customers see "🔎 Checking every airline…" while a search runs. The bot neve
 
 No slash needed: customers can just type `login`, `my places`, `my alerts`, `stop alerts`, `start over`, `help`, `home penang`, or tap the menu buttons under the chat (🔎 New search · 📍 My places · 🔔 My alerts · 🔐 Login · ❓ Help).
 
+**Trip planner (BETA):** `plan 4 days in Tokyo`, `itinerary japan 7 days` or `places to visit in Bali` gets a day-by-day plan (morning, afternoon, evening, how to get around, a halal food idea each day) written by Gemini. It uses the same free models as the rest of the bot and swaps to the next one if a model is busy or out of quota. Needs the Gemini key; 1 Gemini request, no SerpApi search.
+
 **Hotels:** `hotel in Tokyo 20 to 23 Jan` shows the cheapest hotels rated 3.5★+ with 20+ reviews (SerpApi Google Hotels, 1 search). A return-trip flight search also gets a "🏨 Hotels, same dates" button.
 | `/help` | Show help and your chat ID |
 
