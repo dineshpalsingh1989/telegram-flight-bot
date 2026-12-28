@@ -1,0 +1,21 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><style>
+html,body{margin:0;width:640px;height:640px;overflow:hidden}
+body{background:radial-gradient(circle at 30% 25%,#1f7bff 0%,#0b5cd5 40%,#0b2a5b 100%);display:grid;place-items:center}
+</style></head><body>
+<svg width="460" height="460" viewBox="0 0 460 460" xmlns="http://www.w3.org/2000/svg">
+  <defs><filter id="sh" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#021433" flood-opacity=".45"/></filter></defs>
+  <!-- chat bubble -->
+  <path filter="url(#sh)" fill="#fff" d="M70 60h320a50 50 0 0 1 50 50v190a50 50 0 0 1-50 50H200l-84 64 10-64H70a50 50 0 0 1-50-50V110a50 50 0 0 1 50-50z"/>
+  <!-- paper plane -->
+  <g transform="translate(112 112)">
+    <path fill="#0b5cd5" d="M8 92 236 0 172 210 120 140z"/>
+    <path fill="#0a3f94" d="M120 140 236 0 104 172z"/>
+    <path fill="#3d8bff" d="M8 92 120 140 236 0z"/>
+  </g>
+  <!-- price tag -->
+  <g transform="translate(318 18) rotate(14)">
+    <rect x="0" y="0" width="128" height="74" rx="20" fill="#ffb020"/>
+    <text x="64" y="50" text-anchor="middle" font-family="Segoe UI, system-ui, sans-serif" font-weight="800" font-size="36" fill="#3b2200">RM↓</text>
+  </g>
+</svg>
+</body></html>
