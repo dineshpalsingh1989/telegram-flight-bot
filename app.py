@@ -877,6 +877,8 @@ def understand(text, slots, today=None):
         if when:  # "next week", "bulan depan", "in january": show the cheapest days in it
             flex_range(slots, today, start=when[0], end=when[1])
             got = True
+    if _SHOW_ALL_RE.search(low) or _NO_BUDGET_RE.search(low):
+        got = drop_filters(slots, everything=bool(_SHOW_ALL_RE.search(low))) or got
     return _prefs(low, slots) or got
 
 
@@ -891,6 +893,20 @@ _NO_RETURN_RE = re.compile(r"(no|nope|nah|tak|tidak|x|tak nak|takde|tak payah|ta
                            r"pergi je|pergi jer|pergi sahaja|just go|go only|only go|single|one|tak balik)")
 _YES_RETURN_RE = re.compile(r"(yes|ya|yup|yep|yeah|ok|okay|sure|nak|boleh|return|balik|need return|with return|"
                             r"yes return|ya balik|nak balik)")
+# "higher budget is fine", "just show me the list": drop the budget (and, for "show all", stops/time too)
+_NO_BUDGET_RE = re.compile(r"\b(higher budget|bigger budget|more budget|any (?:price|budget)|no budget|whatever (?:price|budget)|"
+                           r"budget (?:is )?(?:fine|ok|okay|no problem|doesn'?t matter|tak kisah|takpe)|"
+                           r"(?:price|harga) (?:doesn'?t matter|tak kisah)|naik(?:kan)? budget|tambah budget|tak kisah harga)\b")
+_SHOW_ALL_RE = re.compile(r"\b(show (?:me )?(?:all|everything|the list|the flights|anything)|just show|"
+                          r"tunjuk (?:je|semua)|show all flights)\b")
+
+
+def drop_filters(slots, everything=False):
+    """Their budget (and, if they want to see everything, direct-only and time of day) no longer filter results."""
+    keys = ("max_price", "direct", "time") if everything else ("max_price",)
+    return bool([slots.pop(k) for k in keys if k in slots])
+
+
 _SAME_DAY_RE = re.compile(r"\b(same[ -]?day|same date|day[ -]?trip|balik hari|hari yang sama|hari sama|"
                           r"pergi balik hari|return (?:on )?the same)\b")
 _CHEAPER_RE = re.compile(r"\b(cheaper|anything cheap|lebih murah|murah sikit|murah lagi|ada murah)")
@@ -1880,6 +1896,8 @@ class TripAI(BaseModel):
     range_start: Optional[str] = Field(None, description="YYYY-MM-DD, first day to compare, when cheapest_dates")
     range_end: Optional[str] = Field(None, description="YYYY-MM-DD, last day to compare, when cheapest_dates")
     round_trip: Optional[bool] = Field(None, description="true if they want a return / both ways / round trip")
+    drop_filters: Optional[bool] = Field(None, description="true if they say the budget, stops or time don't matter, "
+                                                           "a higher budget is fine, or ask to see all flights / the list")
     trip_days: Optional[int] = Field(None, description="how many days they stay, for a return trip")
     reply: Optional[str] = Field(None, description="only when the message is not about a flight search")
     learned_words: Optional[list[WordMeaning]] = Field(None, description="words a simple keyword bot may not know")
@@ -1897,6 +1915,7 @@ Return only what THIS message says; leave everything else null.
   round trip, pergi balik); trip_days = the length of the stay if they say it
   (0 = they come back the same day).
 - direct_only true only if they ask for direct / no transit.
+- drop_filters true if they say the budget doesn't matter, a higher budget is fine, or "just show me the list / all flights".
 - anywhere true if they want deals or ideas for other places / any destination instead of one place
   ("other countries", "where can I go cheap", "tempat lain"); abroad true if they want other countries only.
 - country: the country in English if they want places or deals inside one country ("around china", "how about
@@ -2041,7 +2060,8 @@ def _for_gemma(cfg, contents):
 def ai_understand(text, slots, s, today=None, learned=None, context="", hard=False):
     """Ask Gemini to turn a message into trip details (small JSON answer: few tokens). Returns (got, reply)."""
     today = today or date.today()
-    known = {k: v for k, v in slots.items() if k in ("origin", "dest", "out", "ret", "oneway", "roundtrip", "days", "mode")} \
+    known = {k: v for k, v in slots.items() if k in ("origin", "dest", "out", "ret", "oneway", "roundtrip", "days", "mode",
+                                                    "max_price", "direct", "time")} \
         or "nothing yet"
     resp = generate(
         s, hard=hard or len(text) > 80, contents=text,  # long or tricky messages get the smart model
@@ -2089,6 +2109,8 @@ def ai_understand(text, slots, s, today=None, learned=None, context="", hard=Fal
         put("children", t.children)
     if t.direct_only:
         put("direct", True)
+    if t.drop_filters and drop_filters(slots, everything=True):
+        got = True
     if t.max_price and t.max_price > 0:
         put("max_price", t.max_price)
     if t.time_of_day in TIMES:
@@ -2921,6 +2943,8 @@ def handle(token, msg, s):
                         reply = answer
     except (ValueError, RuntimeError) as e:
         reply = str(e)
+        if "none match" in reply:  # one tap to see them all, no typing
+            buttons["reply_markup"] = {"inline_keyboard": [[{"text": "📋 Show all flights", "callback_data": "all"}]]}
         if isinstance(e, RuntimeError):  # SerpApi said no (key, plan limit...): the customer saw this
             record("problem", reply, chat=chat_id)
     except genai_errors.APIError as e:  # bad key, unknown model name, free limit, Google busy
@@ -2988,6 +3012,9 @@ def handle_button(token, cq, s):
         trips[chat_id] = {"dest": trip[1], "out": trip[2], "ret": trip[3], "origin": old.get("origin"),
                           **{k: old[k] for k in ("adults", "children") if old.get(k)}}
         return handle(token, {"chat": {"id": chat_id}, "text": "plan my trip", "from": cq.get("from")}, s)
+    if cq.get("data") == "all":  # "Show all flights" under "none match": the same trip without budget/stops/time
+        trip_of(chat_id).pop("done", None)  # "show all flights" drops the filters (so it counts as understood)
+        return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from")}, s)
     if cq.get("data", "").startswith(("deals:", "dr:")):
         return deals_button(token, chat_id, cq["data"], cq["message"].get("message_id"), s)
     if cq.get("data", "") in ("file:pdf", "file:docx"):
@@ -3324,8 +3351,10 @@ def results_html(trip, options, link, ret, s):
     return "".join(out)
 
 
-def user_page(chat_id):
+def user_page(chat_id, done=""):
     esc = lambda v: html.escape(str(v), quote=True)
+    note = {"sent": "<p>✅ Sent.</p>", "retry": "<p>✅ Running it again: refresh in a few seconds.</p>",
+            "fail": "<p>❌ Telegram refused it (did they block the bot?).</p>"}.get(done, "")
     p = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", None) or {"id": chat_id}
     lines = "".join(f'<div class="m {"u" if c["who"] == "user" else "b"}"><div>{esc(c["text"])}</div>'
                     f'<small>{esc(c["time"])}</small></div>' for c in load_chat(chat_id)) or "<p>No messages yet.</p>"
@@ -3342,7 +3371,14 @@ dl{{display:grid;grid-template-columns:max-content 1fr;gap:6px 18px;margin:0}} d
 .u{{margin-left:auto;background:#dcfce7}} .b{{background:#f1f5f9}} small{{display:block;font-size:12px;color:#64748b;margin-top:4px}}
 </style></head><body><header><a href="/">← Dashboard</a><h1>{esc(p.get('name') or 'Chat ' + chat_id)}</h1></header><main>
 <section><dl>{"".join(f"<dt>{esc(k)}</dt><dd>{esc(v)}</dd>" for k, v in facts)}</dl></section>
-<section>{lines}</section></main></body></html>"""
+<section>{lines}</section>
+<section><form method="post" action="/send"><input type="hidden" name="id" value="{esc(chat_id)}">
+<label for="msg"><b>Send them a message</b> (from the bot)</label>
+<textarea id="msg" name="text" rows="3" required style="width:100%;box-sizing:border-box;margin:8px 0;font:inherit;padding:8px"></textarea>
+<button>📤 Send</button></form>
+<form method="post" action="/retry" style="margin-top:12px"><input type="hidden" name="id" value="{esc(chat_id)}">
+<button>🔄 Answer their last message again</button> <small style="display:inline">if the bot got stuck: runs their last message through the bot once more</small></form>
+{note}</section></main></body></html>"""
 
 
 def seen_file():  # when you last cleared the 🔔 on the dashboard (looked up each time: tests move USERS_DIR)
@@ -3472,7 +3508,7 @@ class Dashboard(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.end_headers()
-        self.wfile.write(user_page(chat_id).encode())
+        self.wfile.write(user_page(chat_id, urllib.parse.parse_qs(query).get("done", [""])[0]).encode())
 
     def do_POST(self):
         if not self.local_only():
@@ -3539,6 +3575,25 @@ class Dashboard(BaseHTTPRequestHandler):
             check_health(load_settings())
             self.send_response(303)
             self.send_header("Location", "/#health")
+            self.end_headers()
+        elif self.path in ("/send", "/retry") and re.fullmatch(r"-?\d{1,20}", form.get("id", "")):
+            s, cid = load_settings(), int(form["id"])
+            done = "retry"
+            try:
+                if self.path == "/send" and form.get("text"):
+                    tg(s["bot_token"], "sendMessage", chat_id=cid, text=form["text"][:4000])
+                    log_chat(cid, "bot", "[sent by you from the dashboard] " + form["text"][:4000])
+                    done = "sent"
+                elif self.path == "/retry":
+                    last_msg = next((c["text"] for c in reversed(load_chat(cid)) if c["who"] == "user"
+                                     and not c["text"].startswith("[")), None)
+                    if last_msg:
+                        _io.submit(handle, s["bot_token"], {"chat": {"id": cid}, "text": last_msg}, s)
+            except Exception:
+                log_error()
+                done = "fail"
+            self.send_response(303)
+            self.send_header("Location", f"/user?id={cid}&done={done}")
             self.end_headers()
         elif self.path == "/search":
             s = load_settings()

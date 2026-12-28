@@ -1378,6 +1378,20 @@ assert len(weekly) == 2 and "Japan" in weekly[0] and "Asia" in weekly[1] and len
 tap(2201, "deals:stop")
 assert app.read_json(app.USERS_DIR / "2201" / "profile.json", {})["deals"] == [] and "stopped" in sent[-1][1]["text"]
 
+# real chat: a RM800 budget from the first message stuck; "higher budget is fine" got "let me check" and nothing
+app.trips[2301] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "max_price": 100}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 2301}, "text": "kl to perth 15 jan 2099 one way"}, s)
+    assert "none match" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "all"
+    app.handle("t", {"chat": {"id": 2301}, "text": "higher budget is fine"}, s)
+    assert "489 MYR" in sent[-1][1]["text"] and "max_price" not in app.trips[2301], sent[-1][1]["text"]
+    app.trips[2301].update(max_price=100, direct=True)
+    app.handle_button("t", {"id": "q", "data": "all", "message": {"chat": {"id": 2301}}}, s)
+    assert "489 MYR" in sent[-1][1]["text"] and "direct" not in app.trips[2301], (sent[-1], app.trips[2301])
+# dashboard: send a customer a message, or run their last message again
+page = app.user_page("2301", "sent")
+assert 'action="/send"' in page and 'action="/retry"' in page and "✅ Sent." in page
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
