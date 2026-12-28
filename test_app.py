@@ -1424,6 +1424,7 @@ def fake_http(url, form=None, timeout=15):
     posted.append((url, form))
     return b"{}"
 down = [False]
+(home / "logs" / "watchdog.json").write_text(json.dumps({"handled": []}), "utf-8")  # not the first run
 msgs = wd.check(home, now, fake_wd_tg, fake_http, lambda: restarts.append(1))
 assert len([m for m in msgs if m.startswith("⏳")]) == 2 and not restarts, msgs
 assert any("Zatul got no reply" in m for m in msgs) and any("AS was told" in m and "Let me check" in m for m in msgs)

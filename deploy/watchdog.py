@@ -137,10 +137,12 @@ def check(here=HERE, now=None, tg=tg, http=http, restart=restart):
     else:
         state.pop("tg_down", None)
 
+    first_run = "handled" not in state  # start from now: don't message customers about chats from before
     handled = state.get("handled", [])  # 3. customers left hanging: make the bot answer again, once
     for cid, name, kind, said, minutes, when in waiting_customers(here / "users", now):
         key = f"{cid}:{when}"
-        if key in handled:
+        if key in handled or first_run:
+            handled.append(key)
             continue
         handled.append(key)
         retried = state.setdefault("retried", {})
