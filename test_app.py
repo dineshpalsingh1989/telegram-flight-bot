@@ -1168,6 +1168,14 @@ fake_client.models.generate_content.reset_mock()
 with mock.patch.object(app, "gemini", return_value=fake_client):
     app.check_models(s_key)
 assert not fake_client.models.generate_content.called, "nothing is due again for 3 hours"
+app._resting.clear()
+for c in app.model_checks.values():
+    c["at"] -= 1600
+with mock.patch.object(app, "gemini", return_value=fake_client):
+    app.check_models(s_key)
+tried = {c.kwargs["model"] for c in fake_client.models.generate_content.call_args_list}
+assert tried == {"gemma-4-26b-a4b-it"}, f"a failed big-quota model is looked at again after 25 min, not a 20-a-day one: {tried}"
+fake_client.models.generate_content.reset_mock()
 app.ai_usage[app.date.today().isoformat()]["gemini-4-hydrogen"] = {"calls": 20, "tokens": 0, "failed": 0}
 with mock.patch.object(app, "gemini", return_value=fake_client):
     checks = app.check_models(s_key, force=True)

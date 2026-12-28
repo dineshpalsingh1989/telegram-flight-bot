@@ -2242,6 +2242,8 @@ def check_models(s, force=False):
     for m in LITE + BIG + SMART:
         u, last = today.get(m, {}), model_checks.get(m, {})
         every = CHECK_EVERY * (4 if FREE_PER_DAY.get(m, 0) <= 20 else 1)
+        if last.get("ok") is False:  # failed last time: look again sooner, to see it come back
+            every = CHECK_EVERY if FREE_PER_DAY.get(m, 0) <= 20 else 1500
         if u.get("calls", 0) >= FREE_PER_DAY.get(m, 10 ** 9):
             model_checks[m] = {"ok": None, "time": time.strftime("%H:%M"), "detail": "free limit used up today", "at": now}
             continue
