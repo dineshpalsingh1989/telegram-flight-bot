@@ -2228,6 +2228,64 @@ def generate(s, hard=False, **kw):
     raise RuntimeError("The chosen AI model can't read voice notes: pick Auto in the dashboard.")  # every model skipped
 
 
+model_checks = {}  # model -> {"ok", "time", "detail", "at"}: the model checker's last test of each (dashboard)
+CHECK_EVERY = 3 * 3600  # a model with a big free quota is tested every 3 h; one with 20 a day every 12 h (2 of its 20)
+
+
+def check_models(s, force=False):
+    """The model checker: one tiny "say OK" request to each free model that hasn't answered a customer lately,
+    so a broken or busy one is found (and rested, so Auto skips it) before a customer meets it.
+    force: test every model now (the dashboard's Check all button), except ones used up today."""
+    if not s.get("gemini_key"):
+        return model_checks
+    now, today = time.time(), ai_usage.get(date.today().isoformat(), {})
+    for m in LITE + BIG + SMART:
+        u, last = today.get(m, {}), model_checks.get(m, {})
+        every = CHECK_EVERY * (4 if FREE_PER_DAY.get(m, 0) <= 20 else 1)
+        if u.get("calls", 0) >= FREE_PER_DAY.get(m, 10 ** 9):
+            model_checks[m] = {"ok": None, "time": time.strftime("%H:%M"), "detail": "free limit used up today", "at": now}
+            continue
+        if not force and (now - last.get("at", 0) < every or _resting.get(m, 0) > now):
+            continue
+        if not force and "last_used" in u and "last_error" not in u:  # answered a customer today without failing
+            model_checks[m] = {"ok": True, "time": u["last_used"], "detail": "answered customers today", "at": now}
+            continue
+        start = time.time()
+        try:
+            resp = gemini(s).models.generate_content(
+                model=m, contents="Reply with just the word OK.",
+                config=genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=30_000, api_version="v1beta")))
+            count_ai(m, resp)
+            ok, detail = True, f"answered in {time.time() - start:.1f} s"
+            _resting.pop(m, None)  # works again: Auto may use it at once
+        except genai_errors.APIError as e:
+            count_ai(m, error=e)
+            ok = False
+            detail = {404: "gone (Google removed it)", 429: "out of free quota for now", 503: "Google busy",
+                      504: "too slow"}.get(e.code, f"error {e.code}")
+            if e.code in (404, 429, 500, 503, 504):
+                _resting[m] = now + {404: 86400, 429: 600}.get(e.code, 300)
+        except Exception as e:  # timeouts from the HTTP library
+            ok, detail = False, f"no answer in 30 s ({type(e).__name__})"
+            _resting[m] = now + 300
+        if last and last.get("ok") is not ok:
+            record("gemini check", f"{m}: {'working again' if ok else detail}")
+        model_checks[m] = {"ok": ok, "time": time.strftime("%H:%M"), "detail": detail, "at": now}
+    tested = [c for c in model_checks.values() if c["ok"] is not None]
+    if tested and not any(c["ok"] for c in tested):
+        record("problem", "model checker: no Gemini model answered; the free brain still reads messages")
+    return model_checks
+
+
+def model_watch_loop():
+    while True:
+        try:
+            check_models(load_settings())
+        except Exception:
+            log_error()
+        time.sleep(1800)  # looks every 30 min; each model is only tested when it's due (see CHECK_EVERY)
+
+
 def _for_gemma(cfg, contents):
     """Gemma (open model) may refuse system instructions and JSON mode: put both into the message itself."""
     rules = cfg.system_instruction or ""
@@ -3625,7 +3683,10 @@ With Gemini model <b>Auto</b>, a model that fails, is busy or runs out hands ove
 (a busy one rests 5 minutes, then is tried again), so the customer still gets an answer and every model's free quota gets used.
 Saved in <code>ai_usage.json</code>.</small></p>
 <div class="scroll"><table><tr><th>Model</th><th class="n">Requests / free a day</th><th class="n">Tokens</th>
-<th class="n">Failed</th><th>Last</th><th>Now</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p></section>
+<th class="n">Failed</th><th>Last</th><th>Now</th><th>Model checker</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p>
+<form method="post" action="/models" style="margin-top:8px"><button>Check all models now</button>
+<small>The model checker tests each free model with a tiny "say OK" request: every 3 h (12 h for the ones with only 20 a day),
+skipping models that already answered customers today. A broken or busy one rests, so customers never wait on it. Uses 1 request per model.</small></form></section>
 <section id="brain" class="full"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
 dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
@@ -3825,6 +3886,13 @@ def mark_seen():
     write_json(seen_file(), {"seen": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
+def check_cell(c):
+    if not c:
+        return "<small>not tested yet</small>"
+    mark = {True: "✅", False: "❌", None: "⛔"}[c["ok"]]
+    return f'{mark} {html.escape(c["time"])} <small>{html.escape(c["detail"])}</small>'
+
+
 class Dashboard(BaseHTTPRequestHandler):
     def page(self, result="", form=None, saved=False, teach_msg="", pw=""):
         s, form = load_settings(), form or {}
@@ -3846,9 +3914,10 @@ class Dashboard(BaseHTTPRequestHandler):
             f"<tr><td>{esc(m)}</td><td class=\"n\">{u['calls']} / {FREE_PER_DAY.get(m, '?')}</td>"
             f"<td class=\"n\">{u['tokens']:,}</td><td class=\"n\">{u['failed']}</td>"
             f"<td>{esc('used ' + u['last_used'] if 'last_used' in u else '')}"
-            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td><td>{model_status(m, u)}</td></tr>"
+            f"{esc(' · error ' + u['last_error'] if 'last_error' in u else '')}</td><td>{model_status(m, u)}</td>"
+            f"<td>{check_cell(model_checks.get(m))}</td></tr>"
             for m, u in ((m, today.get(m, zero)) for m in models)) \
-            or '<tr><td colspan="6"><small>No Gemini requests today yet.</small></td></tr>'
+            or '<tr><td colspan="7"><small>No Gemini requests today yet.</small></td></tr>'
         ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests, "
                              f"{sum(u['tokens'] for u in day.values()):,} tokens" for d, day in sorted(ai_usage.items()))
         mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
@@ -3868,13 +3937,17 @@ class Dashboard(BaseHTTPRequestHandler):
         users, (kinds, _) = load_users(), today_kinds()
         n_ok, n_bad = sum(h["ok"] is True for h in health.values()), sum(h["ok"] is False for h in health.values())
         running = status["bot"].startswith("running")
+        tested = [c for c in model_checks.values() if c["ok"] is not None]
+        n_models_ok = sum(c["ok"] for c in tested)
         kpis = [("Bot", "Online" if running else "Offline", status["bot"], "good" if running else "bad"),
                 ("Services", f"{n_ok} / {n_ok + n_bad}" if health else "-", f"{n_bad} need a look" if n_bad else "all working",
                  "bad" if n_bad else "good"),
                 ("Customers", len(users), f"{len(new)} new since you looked" if new else "no new ones", "warn" if new else ""),
                 ("SerpApi today", kinds.get("serpapi", 0), (health.get("SerpApi") or {}).get("detail", "searches used")[:70], ""),
                 ("Price alerts", alerts, "active", ""),
-                ("Gemini today", sum(u["calls"] for u in today.values()), f"{sum(u['tokens'] for u in today.values()):,} tokens", "")]
+                ("Gemini today", sum(u["calls"] for u in today.values()), f"{sum(u['tokens'] for u in today.values()):,} tokens"
+                 + (f" · {n_models_ok}/{len(tested)} models OK" if tested else ""),
+                 "" if not tested or n_models_ok == len(tested) else "warn" if n_models_ok else "bad")]
         pw_msg = {"ok": '<div class="ok">Login changed.</div>',
                   "bad": '<div class="err" role="alert">Not changed: the current password is wrong, or the new ones '
                          "don't match or are shorter than 8 characters.</div>"}.get(pw, "")
@@ -4033,6 +4106,9 @@ class Dashboard(BaseHTTPRequestHandler):
             s["dashboard_user"], s["dashboard_pass"] = form["user"][:40], hash_password(new)
             save_settings(s)
             return self.go("/?pw=ok#login", session_cookie(s))
+        if self.path == "/models":
+            threading.Thread(target=check_models, args=(s, True), daemon=True).start()
+            return self.go("/#gemini")
         if self.path == "/settings":
             s = load_settings()
             for k in DEFAULTS:
@@ -4192,5 +4268,6 @@ if __name__ == "__main__":
     threading.Thread(target=bot_loop, daemon=True).start()
     _io.submit(check_health, load_settings())
     threading.Thread(target=alert_loop, daemon=True).start()
+    threading.Thread(target=model_watch_loop, daemon=True).start()
     print(f"Dashboard: http://{(LAN_NAMES or ['127.0.0.1'])[0]}:{PORT}")
     ThreadingHTTPServer(("0.0.0.0" if LAN_NAMES else "127.0.0.1", PORT), Dashboard).serve_forever()
