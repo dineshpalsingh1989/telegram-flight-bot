@@ -1448,6 +1448,10 @@ pending[0] = 0
 with open(home / "logs" / "events.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps({"time": "x", "kind": "error", "text": "Traceback...\nKeyError: 'price'"}) + "\n")
 assert "KeyError: 'price'" in wd.check(home, now + 600, fake_wd_tg, fake_http, lambda: 0)[0]
+def no_tg(token, method, **kw):
+    raise OSError("reset")
+assert not wd.check(home, now + 700, no_tg, fake_http, lambda: 0), "one Telegram blip: not worth a line"
+assert "2 checks in a row" in wd.check(home, now + 800, no_tg, fake_http, lambda: 0)[0]
 _saved_log = app.LOG_FILE
 app.LOG_FILE = home / "logs" / "events.jsonl"
 row = app.watchdog_row()
@@ -1525,6 +1529,16 @@ def fake_answer(s_, contents=None, config=None):
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=fake_answer):
     app.handle("t", {"chat": {"id": 2501}, "text": "berapa beg boleh bawa?"}, s_ai)
 assert sent[-1][1]["text"] == "Yes, RM489 is for both ways 👍" and "ROUND TRIP" in asked[-1][1] and "Never invent" in asked[-1][1]
+
+# a dropped Telegram connection is tried again (not lost, not reported as a bug)
+tries = []
+def flaky(url, data=None, timeout=60):
+    tries.append(url)
+    if len(tries) == 1:
+        raise app.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+    return {"ok": True, "result": {"message_id": 5}}
+with mock.patch.object(app, "http_json", side_effect=flaky), mock.patch.object(app.time, "sleep"):
+    assert app.tg("T", "sendMessage", chat_id=1, text="hi")["message_id"] == 5 and len(tries) == 2
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

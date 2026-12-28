@@ -134,11 +134,11 @@ def check(here=HERE, now=None, tg=tg, http=http, restart=restart):
         elif not pending:
             state.pop("pending_since", None)
     except Exception as e:
-        if not state.get("tg_down"):
-            tell.append(f"⚠️ Can't reach Telegram ({type(e).__name__}): the internet may be down.")
-        state["tg_down"] = now
+        state["tg_fails"] = state.get("tg_fails", 0) + 1
+        if state["tg_fails"] == 2:  # twice in a row (a one-off blip isn't worth a line)
+            tell.append(f"⚠️ Can't reach Telegram for 2 checks in a row ({type(e).__name__}): the internet may be down.")
     else:
-        state.pop("tg_down", None)
+        state.pop("tg_fails", None)
 
     first_run = "handled" not in state  # start from now: don't message customers about chats from before
     handled = state.get("handled", [])  # 3. customers left hanging: make the bot answer again, once
