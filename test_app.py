@@ -136,7 +136,7 @@ assert json.loads((app.BRAIN_DIR / "words.json").read_text("utf-8"))["单程"]["
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), \
      mock.patch.object(app.genai, "Client", no_ai):
     app.handle("t", {"chat": {"id": 85}, "text": "kl 明天 单程 珀斯"}, s_ai)  # all learned: no Gemini needed
-assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": True, "done": True}, app.trips[85]
+assert app.trips[85] == {"origin": "KUL", "dest": "PER", "out": tmr, "oneway": True, "last_price": 489, "done": True}, app.trips[85]
 assert app.understand("nak balik 回来 5 jan", {"out": "2027-01-01"}, T) and app.learn("回来", "back", "you") == "回来"
 assert app.understand("回来 5 jan", sl := {"out": "2026-12-20", "dest": "PER"}, T) and sl["ret"] == "2027-01-05"
 assert app.learn("一周", "7 days", "you") == "一周" and app.understand("kl to perth 8 dec 一周", sl := {}, T) and sl["ret"] == "2026-12-15"
@@ -988,6 +988,62 @@ with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(ge
     app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
 assert len(tried) == 2 and tried[0][1].timeout == 15_000, "a slow model hands over after 15 s"
 app._resting.clear()
+
+# holidays without Gemini: the days around the next one
+from datetime import date as _d
+for words, first in (("kl to bali raya", "2027-03-06"), ("cheapest to penang cny", "2027-02-03"),
+                     ("kl ke langkawi raya haji", "2027-05-14"), ("bangkok cuti sekolah", "2027-03-06"),
+                     ("kl to perth christmas", "2027-12-19")):
+    assert app.understand(words, sl := {}, _d(2026, 12, 28)) and sl.get("flex_from") == first, (words, sl)
+assert app._period("cuti sekolah", _d(2027, 4, 1))[0] == _d(2027, 5, 22), "the next school break, not a past one"
+# regions: "cheapest flight to europe" = Europe's cheapest cities (Google's Europe id), not "don't know europe"
+app.homes["1999"] = "KUL"
+say(1999, "cheapest flight to europe")
+assert "Cheapest places to fly in Europe" in sent[-1][1]["text"] and any("%2Fm%2F02j9z" in x for x in urls), sent[-1][1]["text"]
+# "checking every airline..." comes first and is deleted when the answer arrives
+sent.clear()
+real_fake_tg = fake_tg
+fake_tg = lambda token, method, **kw: sent.append((method, kw)) or ({"message_id": 77} if method == "sendMessage" else {})
+say(1999, "cheapest flight to japan")
+methods = [(m, kw.get("text", "")[:20]) for m, kw in sent]
+assert methods[1][1].startswith("🔎 Checking") and ("deleteMessage", "") in methods and "Japan" in sent[-1][1]["text"], methods
+fake_tg = real_fake_tg
+say(1999, "hi")
+assert sum(m == "sendMessage" for m, _ in sent[-2:]) == 1 or "Checking" not in sent[-2][1].get("text", ""), "no search, no 'checking'"
+# trust: free, no card details, official sites
+assert "never charge you or ask for card" in app.HELP
+o = fake["other_flights"][0]
+assert 'href="https://www.flyscoot.com"' in app.details_text(o, "MYR", "https://example.test", None)
+# saved places for logged-in customers: /places buttons, a tap = that place's cheapest days
+assert "/login" in say(1999, "/places")
+app._save_login(1999, {"uid": "u", "email": "a@b.c", "refresh": "r", "places": ["NRT", "China"]})
+say(1999, "/places")
+keys = sent[-1][1]["reply_markup"]["inline_keyboard"][0]
+assert [k["text"] for k in keys] == ["Tokyo (NRT)", "China"] and keys[1]["callback_data"] == "p:China", keys
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5), \
+     mock.patch.object(app, "_db", side_effect=fake_db), mock.patch.object(app, "_firebase", side_effect=fake_firebase), \
+     mock.patch.object(app._io, "submit", side_effect=run_now):
+    app.handle_button("t", {"id": "q", "data": "p:China", "message": {"chat": {"id": 1999}}}, s_fb)
+assert "Cheapest places to fly in China" in sent[-1][1]["text"]
+# price alerts: "alert me below 800" after a search; checked once a day; one message per drop
+app.trips[1999] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "done": True, "last_price": 489}
+assert "below 800" in say(1999, "alert me below 800") and app.alerts_of(1999)[0]["target"] == 800
+assert "below 488" in say(1999, "notify me if cheaper"), "no price: anything under the price just shown"
+assert len(app.alerts_of(1999)) == 1, "the same route replaces its alert"
+assert "Search a trip first" in say(1990, "alert me")
+assert "KUL → PER" in say(1999, "/alerts")
+app._save_alerts(1999, [dict(app.alerts_of(1999)[0], target=500)])
+cal = {"prices": [{"outbound_date": "2099-01-15", "price": 420}]}
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=cal):
+    app.check_alerts(dict(s, bot_token="t"))
+    app.check_alerts(dict(s, bot_token="t"))  # same day: not searched or sent again
+assert len(sent) == 1 and "Price drop" in sent[0][1]["text"] and "420" in sent[0][1]["text"], sent
+assert app.alerts_of(1999)[0]["target"] == 420, "next message only if it drops again"
+app._save_alerts(1999, [dict(app.alerts_of(1999)[0], end="2000-01-01")])
+app.check_alerts(dict(s, bot_token="t"))
+assert app.alerts_of(1999) == [], "a trip whose dates passed stops being watched"
+assert "stopped" in say(1999, "/stopalerts")
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

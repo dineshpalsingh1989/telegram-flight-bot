@@ -38,8 +38,11 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
         "🎤 or just send a voice message\n\n"
+        "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
+        "you book on the airline's official site or Google Flights.\n\n"
         "/home KUL sets the city you fly from · /reset starts over\n"
-        "/login saves your home city and places (optional)\n"
+        "/login saves your home city and places (optional) · /places your saved places\n"
+        "\"alert me below 800\" after a search: I message you when the price drops · /alerts\n"
         "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)")
 
 status = {"bot": "not started"}
@@ -374,8 +377,9 @@ def tg_results(trip, options, link, ret, s):
         fp = option_parts(f, cur)
         lines.append(f"Fastest: {fp['dur']} with {e(fp['airlines'])} ({e(fp['price'])})")
     if link:
-        lines.append(f'<a href="{e(link, quote=True)}">See all options and book on Google Flights</a>')
+        lines.append(f'<a href="{e(link, quote=True)}">See all options and book on Google Flights</a> (official)')
     lines.append("Tap a number below for flight details and layovers.")
+    lines.append("🔒 Book only on official sites. I never ask for payment or card details.")
     return "\n".join(lines)
 
 
@@ -407,8 +411,24 @@ def details_text(o, currency, link, ret):
     if ret:
         lines += ["", "This is the outbound flight. Pick your return flight on Google Flights."]
     if link:
-        lines += ["", f'<a href="{e(link, quote=True)}">Book on Google Flights</a>']
+        lines += ["", f'<a href="{e(link, quote=True)}">Book on Google Flights</a> (official: it sends you to the airline)']
+    sites = {AIRLINE_SITES[a]: a for a in dict.fromkeys(leg.get("airline", "") for leg in o["flights"]) if a in AIRLINE_SITES}
+    lines += [f'✈️ Or go straight to <a href="https://{site}">{e(a)}\'s official site</a>' for site, a in sites.items()]
+    lines.append("🔒 I never ask for payment or card details: you pay the airline directly.")
     return "\n".join(lines)
+
+
+# official airline websites (only well-known domains: a wrong link would be a safety problem). Checked Dec 2026
+AIRLINE_SITES = {"AirAsia": "www.airasia.com", "AirAsia X": "www.airasia.com", "Thai AirAsia": "www.airasia.com",
+                 "Indonesia AirAsia": "www.airasia.com", "Philippines AirAsia": "www.airasia.com",
+                 "Malaysia Airlines": "www.malaysiaairlines.com", "Firefly": "www.fireflyz.com.my",
+                 "Singapore Airlines": "www.singaporeair.com", "Scoot": "www.flyscoot.com",
+                 "Cathay Pacific": "www.cathaypacific.com", "Emirates": "www.emirates.com",
+                 "Qatar Airways": "www.qatarairways.com", "Etihad": "www.etihad.com", "Jetstar": "www.jetstar.com",
+                 "Qantas": "www.qantas.com", "Thai Airways": "www.thaiairways.com", "Thai": "www.thaiairways.com",
+                 "Vietnam Airlines": "www.vietnamairlines.com", "Korean Air": "www.koreanair.com",
+                 "Turkish Airlines": "www.turkishairlines.com", "British Airways": "www.britishairways.com",
+                 "KLM": "www.klm.com", "Lufthansa": "www.lufthansa.com", "Cebu Pacific": "www.cebupacificair.com"}
 
 
 def option_buttons(options, currency, sid):
@@ -558,6 +578,12 @@ def _period(low, today):
         return first_next - timedelta(days=7), first_next - timedelta(days=1)
     if re.search(r"\b(this month|bulan ni|bulan ini)\b", low):
         return today + timedelta(days=1), first_next - timedelta(days=1)
+    for words, spans in HOLIDAYS:  # "raya", "cny", "cuti sekolah": the days around the next one
+        if re.search(rf"\b({words})\b", low):
+            for a, b in spans:
+                if date.fromisoformat(b) > today:
+                    return max(date.fromisoformat(a), today + timedelta(days=1)), date.fromisoformat(b)
+            return None  # past the list: Gemini knows newer dates
     m = (re.search(r"\b" + _FULL_MON + r"\b(?:\s+(\d{4}))?", low)
          or re.search(r"\b(?:in|bulan)\s+" + _MON + r"(?:\s+(\d{4}))?", low)
          or re.search(r"\b" + _MON + r"\s+(\d{4})\b", low))  # "jan 2027"; "may" alone is just a word
@@ -567,6 +593,19 @@ def _period(low, today):
         start = date(year, month, 1)
         return start, (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
     return None
+
+
+# Malaysian holidays -> the days to compare (a few days either side). Islamic dates move with the moon and school
+# breaks are KPM's Group B calendar: checked Dec 2026 (timeanddate.com, cutisekolah.com.my), refresh every year
+HOLIDAYS = [  # "raya haji" before "raya"
+    (r"raya haji|raya korban|aidiladha|hari raya qurban|eid al[- ]?adha", [("2027-05-14", "2027-05-20")]),
+    (r"cny|chinese new year|tahun baru cina", [("2027-02-03", "2027-02-10")]),
+    (r"hari raya|raya puasa|raya aidilfitri|aidilfitri|raya|lebaran|eid", [("2027-03-06", "2027-03-14")]),
+    (r"deepavali|diwali", [("2027-10-25", "2027-10-31")]),
+    (r"christmas|krismas|xmas", [("2027-12-19", "2027-12-27")]),
+    (r"school holidays?|school break|cuti sekolah", [("2027-03-06", "2027-03-14"), ("2027-05-22", "2027-06-06"),
+                                                     ("2027-08-28", "2027-09-05"), ("2027-12-04", "2027-12-31")]),
+]
 
 
 _NUM = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "satu": 1, "dua": 2, "tiga": 3,
@@ -1177,7 +1216,7 @@ def _logged_in(chat_id, email, got, s, new):
              "I'll remember your home city and the places you look at, even if you change phone 💾"]
     if me["places"]:
         lines.append("Your places: " + ", ".join(me["places"][:8]))
-    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (/logout to log out)"])
+    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (/places your places · /logout to log out)"])
 
 
 def login_reply(token, chat_id, msg, text, s):
@@ -1237,6 +1276,122 @@ def login_reply(token, chat_id, msg, text, s):
     login_steps.pop(chat_id, None)
     record("problem", f"login: {err}", chat=chat_id)
     return LOGIN_PROBLEMS.get(err, f"Login didn't work ({err}) 🙏 Please try /login again later.")
+
+
+def place_label(place):
+    """"NRT" -> "Tokyo (NRT)"; a country stays as it is."""
+    if not re.fullmatch(r"[A-Z]{3}", place):
+        return place
+    name = next((k for k, v in CITIES.items() if v == place and len(k) > 3 and k not in COUNTRY_IDS), None) \
+        or next((k for k, v in WORLD["cities"].items() if v == place), None)
+    return f"{name.title()} ({place})" if name else place
+
+
+def places_reply(chat_id):
+    """/places: a logged-in customer's places as buttons (tap = its cheapest days). Returns (text, reply_markup)."""
+    me = login_of(chat_id)
+    if not me.get("uid"):
+        return "Log in with /login and I'll keep the places you look at 💾", None
+    if not me.get("places"):
+        return "No saved places yet. Search a trip and I'll remember it ✈️", None
+    keys = [{"text": place_label(x)[:30], "callback_data": f"p:{x}"[:64]} for x in me["places"][:8]]
+    return "📍 Your places. Tap one to see its cheapest days:", {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+
+# ---------- price alerts: "alert me below 800" after a search; checked once a day (1 SerpApi search each) ----------
+_ALERT_RE = re.compile(r"\b(alert|notify|price drops?|tell me when|bagitau bila|beritahu bila|inform me)\b")
+ALERTS_PER_CUSTOMER, ALERT_DAYS = 3, 30
+
+
+def alerts_of(chat_id):
+    return read_json(USERS_DIR / str(int(chat_id)) / "alerts.json", [])
+
+
+def _save_alerts(chat_id, alerts):
+    (USERS_DIR / str(int(chat_id))).mkdir(parents=True, exist_ok=True)
+    write_json(USERS_DIR / str(int(chat_id)) / "alerts.json", alerts)
+
+
+def add_alert(chat_id, slots, low, s):
+    """Watch the trip they're looking at; message them when it's below their price (or the price just shown)."""
+    origin, dest = slots.get("origin") or homes.get(str(chat_id)), slots.get("dest")
+    if not (origin and dest):
+        return "Search a trip first (e.g. \"KL to Tokyo in March\"), then say \"alert me below 800\" 🔔"
+    m = re.search(r"(?:below|under|bawah|less than|kurang|<)\s*(?:rm|myr|\$)?\s*(\d[\d,]{1,6})", low)
+    target = int(m[1].replace(",", "")) if m else (slots.get("last_price") or 0) - 1
+    if m and slots.get("max_price") == target:
+        slots.pop("max_price")  # "below 800" was the alert price, not a filter for the next search
+    if target <= 0:
+        return "What price should I watch for? e.g. \"alert me below 800\" 🔔"
+    tomorrow = date.today() + timedelta(days=1)
+    if slots.get("out"):
+        start = end = slots["out"]
+    elif slots.get("flex_range"):
+        start, end = slots["flex_range"]
+    else:
+        start, end = tomorrow.isoformat(), (tomorrow + timedelta(days=30)).isoformat()
+    alerts = [a for a in alerts_of(chat_id) if (a["origin"], a["dest"]) != (origin, dest)]  # a new one replaces the old
+    if len(alerts) >= ALERTS_PER_CUSTOMER:
+        return f"You already have {ALERTS_PER_CUSTOMER} price alerts 🔔 Send /alerts to see them, or /stopalerts to clear them."
+    alerts.append({"origin": origin, "dest": dest, "start": start, "end": end, "days": trip_days(slots),
+                   "target": target, "created": date.today().isoformat(), "checked": ""})
+    _save_alerts(chat_id, alerts)
+    record("alert", f"new {origin}->{dest} below {target}", chat=chat_id)
+    when = nice_date(start) if start == end else f"{nice_date(start)[:-5]} – {nice_date(end)}"
+    return (f"🔔 Done! I'll check {origin} → {dest} ({when}) once a day for {ALERT_DAYS} days, and message you "
+            f"when it's below {target:,} {s['currency']}.\n/alerts to see your alerts · /stopalerts to stop them")
+
+
+def alerts_text(chat_id, s):
+    alerts = alerts_of(chat_id)
+    if not alerts:
+        return "No price alerts yet 🔔 Search a trip, then say \"alert me below 800\"."
+    return "🔔 Your price alerts (checked once a day):\n" + "\n".join(
+        f"• {a['origin']} → {a['dest']} · {a['start']}" + (f" to {a['end']}" if a["end"] != a["start"] else "")
+        + f" · below {a['target']:,} {s['currency']}" for a in alerts) + "\n\n/stopalerts to stop them all"
+
+
+def check_alerts(s):
+    """Each alert once a day: one calendar search; a message when it's below their price."""
+    today, tomorrow = date.today(), (date.today() + timedelta(days=1)).isoformat()
+    oldest = (today - timedelta(days=ALERT_DAYS)).isoformat()
+    for f in USERS_DIR.glob("*/alerts.json"):
+        chat_id, keep, changed = int(f.parent.name), [], False
+        for a in read_json(f, []):
+            if a["end"] < tomorrow or a["created"] < oldest:  # the trip's dates passed, or 30 days are up
+                changed = True
+                continue
+            if a.get("checked") != today.isoformat():
+                try:
+                    days = calendar(a["origin"], a["dest"], max(a["start"], tomorrow), a["end"], s, {}, a.get("days"))
+                except Exception:  # SerpApi down or out of searches: try again next hour
+                    log_error()
+                    keep.append(a)
+                    continue
+                a["checked"], changed = today.isoformat(), True
+                if days and days[0][2] < a["target"]:
+                    out, ret, price = days[0]
+                    tg(s["bot_token"], "sendMessage", chat_id=chat_id,
+                       text=f"🔔 Price drop! {a['origin']} → {a['dest']} on {nice_date(out)}"
+                            + (f" (back {nice_date(ret)})" if ret else "") + f": {price:,} {s['currency']} "
+                            f"(you asked for below {a['target']:,}).\nTap a date to see the flights 👇",
+                       reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
+                    record("alert", f"sent {a['origin']}->{a['dest']} {price}", chat=chat_id)
+                    a["target"] = price  # the next message only if it drops again
+            keep.append(a)
+        if changed:
+            write_json(f, keep)
+
+
+def alert_loop():
+    while True:
+        try:
+            s = load_settings()
+            if s["bot_token"] and s["serpapi_key"]:
+                check_alerts(s)
+        except Exception:
+            log_error()
+        time.sleep(3600)  # hourly; each alert is searched once a day
 
 
 def offer_login(chat_id, s):
@@ -1597,7 +1752,8 @@ COUNTRY_IDS = {
     "netherlands": "/m/059j2", "holland": "/m/059j2", "switzerland": "/m/06mzp", "turkey": "/m/01znc_",
     "turki": "/m/01znc_", "egypt": "/m/02k54", "mesir": "/m/02k54", "saudi arabia": "/m/01z215", "saudi": "/m/01z215",
     "arab saudi": "/m/01z215", "uae": "/m/0j1z8", "qatar": "/m/0697s", "usa": "/m/09c7w0", "america": "/m/09c7w0",
-    "united states": "/m/09c7w0", "canada": "/m/0d060g", "malaysia": "/m/09pmkv"}
+    "united states": "/m/09c7w0", "canada": "/m/0d060g", "malaysia": "/m/09pmkv",
+    "europe": "/m/02j9z", "eropah": "/m/02j9z", "eropa": "/m/02j9z"}  # regions work too (checked: Europe)
 _COUNTRY_RE = re.compile(r"\b(" + "|".join(sorted(map(re.escape, COUNTRY_IDS), key=len, reverse=True)) + r")\b")
 
 
@@ -1720,6 +1876,7 @@ def promo_reply(chat_id, slots, s, buttons):
     stay = trip_days(slots)
     tomorrow = date.today() + timedelta(days=1)
     prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
+    searching()
     # the next 6 months, 2 months per SerpApi call (its limit), side by side: which month is cheapest
     fares = [_io.submit(calendar, origin, dest, (tomorrow + timedelta(days=60 * i)).isoformat(),
                         (tomorrow + timedelta(days=60 * i + 59)).isoformat(), s, prefs, stay) for i in range(3)] if dest else []
@@ -1792,6 +1949,19 @@ def promo_reply(chat_id, slots, s, buttons):
     return "\n".join(lines), True
 
 
+_reply = threading.local()  # the message being answered: lets a slow search say "searching..." first
+
+
+def searching():
+    """Tell the customer a search started, once per message: searches take 5-20 s."""
+    say, _reply.say = getattr(_reply, "say", None), None
+    if say:
+        try:
+            say()
+        except Exception:  # only a hint: never lose the search over it
+            log_error()
+
+
 def trip_search(chat_id, slots, s, found, buttons=None):
     """Ask the next question, or search when the trip is complete. Returns (reply, as_html).
     Puts the cheapest-day buttons in buttons["reply_markup"] when it shows cheapest days."""
@@ -1802,12 +1972,14 @@ def trip_search(chat_id, slots, s, found, buttons=None):
     question = next_question(slots)
     if question:
         return note + question, False
+    searching()
     if "flex_from" in slots:
         start, end = slots.pop("flex_from"), slots.pop("flex_to")
         slots["mode"], slots["flex_range"] = "flex", (start, end)  # so "both ways" or "for 5 days" redoes this
         days = trip_days(slots)
         prefs = {k: slots[k] for k in PREF_KEYS if k in slots}
         found_days = calendar(slots["origin"], slots["dest"], start, end, s, prefs, days)
+        slots["last_price"] = found_days[0][2] if found_days else None  # "alert me" = tell me when it's cheaper
         slots["done"] = True  # next date they type = their pick
         remember_home(chat_id, slots["origin"])
         if found_days and buttons is not None:
@@ -1829,6 +2001,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                           (out + timedelta(days=3)).isoformat(), s, prefs, days)
     try:
         found.append(run_search(query, s, prefs))
+        slots["last_price"] = min((o["price"] for o in found[-1][1] if o.get("price")), default=None)
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
         raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
@@ -1923,11 +2096,20 @@ def handle(token, msg, s):
             trips[chat_id] = {"ask_home": True}
             return send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
                         "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
-                        "Talk to me freely, any words or language, I'll understand 😊\n\n"
+                        "Talk to me freely, any words or language, I'll understand 😊\n"
+                        "🔒 It's free: I never ask for money or card details. You book on the official airline site.\n\n"
                         "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)")
         return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}")
     if low == "/help":
         return send(f"{HELP}\n\nYour chat ID: {chat_id}")
+    if low == "/places":
+        text_, keys = places_reply(chat_id)
+        return send(text_, **({"reply_markup": keys} if keys else {}))
+    if low == "/alerts":
+        return send(alerts_text(chat_id, s))
+    if low == "/stopalerts":
+        _save_alerts(chat_id, [])
+        return send("🔕 All your price alerts are stopped.")
     if low == "/reset":
         trips.pop(chat_id, None)
         return send("Okay, starting over. Where do you want to fly?")
@@ -1938,6 +2120,11 @@ def handle(token, msg, s):
             return send(f"Saved: you usually fly from {m[1].upper()}.")
         return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Set it with /home KUL")
     typing()
+    waiting = []
+
+    def say_wait():
+        waiting.append(tg(token, "sendMessage", chat_id=chat_id, text="🔎 Checking every airline for you… about 10 seconds ⏳"))
+    _reply.say = say_wait
     found = []  # searches made while answering this message
     as_html = False
     buttons = {}
@@ -1968,11 +2155,14 @@ def handle(token, msg, s):
             unknown_word = None
             if "dest" not in slots and not _ANYWHERE_RE.search(low):  # "to hokkaido": a place the brain doesn't know (yet)
                 w = re.search(r"\b(?:to|ke|pergi)\s+([a-z]{4,})\b", low)
-                if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS:
+                if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS \
+                        and w[1] not in COUNTRY_IDS:
                     unknown_word = w[1]
                     missed_place = True
             reply, asked_ai = None, False
-            if not got and GREETING.fullmatch(low):
+            if _ALERT_RE.search(low):  # "alert me below 800" after a search
+                reply = add_alert(chat_id, slots, low, s)
+            elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
             elif not got and THANKS.fullmatch(low):
                 reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
@@ -2086,6 +2276,12 @@ def handle(token, msg, s):
             reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Send /login</i>"
     else:
         reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
+    _reply.say = None
+    if waiting and isinstance(waiting[0], dict) and waiting[0].get("message_id"):
+        try:  # the answer replaces "checking every airline..."
+            tg(token, "deleteMessage", chat_id=chat_id, message_id=waiting[0]["message_id"])
+        except Exception:
+            pass
     send(reply, disable_web_page_preview=True, **extra)
 
 
@@ -2102,6 +2298,10 @@ def handle_button(token, cq, s):
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}  # keep "direct", "2 adults"...
         words = f"from {origin} to {dest} {out}" + (f" back {ret}" if ret else " one way")
         return handle(token, {"chat": {"id": chat_id}, "text": words, "from": cq.get("from")}, s)
+    if cq.get("data", "").startswith("p:"):  # a saved place from /places
+        old = trip_of(chat_id)
+        trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}
+        return handle(token, {"chat": {"id": chat_id}, "text": f"cheapest flight to {cq['data'][2:]}", "from": cq.get("from")}, s)
     m = re.fullmatch(r"d(\d+):(\d+)", cq.get("data", ""))
     saved = last.get(chat_id, {}).get(int(m[1])) if m else None
     if not saved or int(m[2]) >= len(saved[0]):
@@ -2425,6 +2625,10 @@ class Dashboard(BaseHTTPRequestHandler):
         mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
         health_rows = "".join(f"<tr><td>{esc(n)}</td><td>{mark[h['ok']]}</td><td>{esc(h['detail'])}</td></tr>"
                               for n, h in health.items()) or '<tr><td colspan="3"><small>Checking… refresh in a moment.</small></td></tr>'
+        alerts = sum(len(read_json(f, [])) for f in USERS_DIR.glob("*/alerts.json"))
+        health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
+                        f"<td>about {alerts} SerpApi searches a day (1 per alert, max {ALERTS_PER_CUSTOMER} per customer, "
+                        f"{ALERT_DAYS} days)</td></tr>")
         health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
         body = PAGE.format(health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
@@ -2629,5 +2833,6 @@ if __name__ == "__main__":
     record("start", f"bot and dashboard started on port {PORT}")
     threading.Thread(target=bot_loop, daemon=True).start()
     _io.submit(check_health, load_settings())
+    threading.Thread(target=alert_loop, daemon=True).start()
     print(f"Dashboard: http://127.0.0.1:{PORT}")
     ThreadingHTTPServer(("127.0.0.1", PORT), Dashboard).serve_forever()

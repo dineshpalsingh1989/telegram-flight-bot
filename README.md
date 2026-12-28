@@ -116,6 +116,11 @@ Just type, or send a voice note (needs a Gemini key). Some things to try:
 | `cheapest day to Bangkok in March` | The 5 cheapest days of the month |
 | `promo to Bali` | Cheapest fares and cheapest month (6 months) + airline sales on the web |
 | `back on 23 Feb` (after a search) | The same trip with a new return date |
+| `cheapest flight to china` / `cheapest to europe` | That country's (or Europe's) cheapest cities |
+| `kl to bali raya` / `cny` / `cuti sekolah` / `christmas` | The cheapest days around the next one (2027 dates, no Gemini needed) |
+| `alert me below 800` (after a search) | A message when the price drops below 800 (checked once a day, 30 days) |
+
+Customers see "🔎 Checking every airline…" while a search runs. The bot never asks for payment or card details: every result links to Google Flights and, in the flight details, to the airline's official site.
 
 | Command | Does |
 |---|---|
@@ -123,6 +128,8 @@ Just type, or send a voice note (needs a Gemini key). Some things to try:
 | `/home KUL` | Set the city you fly from |
 | `/reset` | Forget the trip you're planning |
 | `/login` / `/logout` | Optional account: saves your home city and places in Firebase |
+| `/places` | Your saved places as buttons (logged in) |
+| `/alerts` / `/stopalerts` | Your price alerts / stop them (max 3; each costs 1 SerpApi search a day) |
 | `/help` | Show help and your chat ID |
 
 ## Login (optional)
