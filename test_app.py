@@ -158,9 +158,9 @@ limited.models.generate_content.side_effect = app.genai_errors.ServerError(503, 
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", return_value=limited):
     app.handle("t", {"chat": {"id": 83}, "text": "zzz qqq"}, s_ai)
 assert "AI helper is busy" in sent[-1][1]["text"], sent[-1]
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 
-# auto model: hard -> smart model first; a model out of quota hands over to the next and rests
+# auto model: Flash-Lite first, hard messages then the Flash models; a model out of quota hands over to the next and rests
 tried = []
 def quota_first(model, **kw):
     tried.append(model)
@@ -171,14 +171,15 @@ auto_client = mock.Mock()
 auto_client.models.generate_content.side_effect = quota_first
 with mock.patch.object(app.genai, "Client", return_value=auto_client):
     app.generate(s_ai, hard=True, contents="x")
-    assert tried == ["gemini-4-hydrogen", "gemini-3.5-flash-lite"], "one smart try, then Flash-Lite"
+    assert tried == ["gemini-3.5-flash-lite", "gemini-2.5-flash"], "Flash-Lite, then the smarter Flash model"
     tried[:] = ["skip the 429"]
     app.generate(s_ai, hard=True, contents="x")
-    assert tried[-1] == "gemini-helium", "hydrogen is resting: the next smart model"
-    tried.clear()
+    assert tried[-1] == "gemini-3.1-flash-lite", "3.5 Flash-Lite is resting: the next Flash-Lite"
+    tried[:] = ["no 429 now"]
+    app._resting.clear()
     app.generate(s_ai, contents="x")  # easy: Flash-Lite first
-    assert tried[0] == "gemini-3.5-flash-lite", tried
-app._resting.clear()
+    assert tried[1] == "gemini-3.5-flash-lite", tried
+app._resting.clear(); app._benched.clear()
 # the dashboard shows which model answered, its tokens and its failures
 app.ai_usage.clear()
 app.count_ai("gemini-3.5-flash-lite", mock.Mock(usage_metadata=mock.Mock(total_token_count=1234)))
@@ -196,7 +197,7 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
      mock.patch.object(app.genai, "Client", return_value=limited):
     app.handle("t", {"chat": {"id": 84}, "text": "kl to perth 15 jan 2099 one way"}, dict(s_ai, ai_always=True))
 assert "busy" not in sent[-1][1]["text"] and limited.models.generate_content.called
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 
 # voice note: no key -> asks to type; with key -> transcribed, then the free brain searches
 with mock.patch.object(app, "tg", side_effect=fake_tg):
@@ -984,12 +985,13 @@ def slow_then_fast(model, **kw):
     if len(tried) == 1:
         raise ReadTimeout("slow")
     return mock.Mock(usage_metadata=None)
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=slow_then_fast))):
     app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
 assert len(tried) == 2 and tried[0][1].timeout == 15_000, "a slow model hands over after 15 s"
-assert app.ai_usage[app.date.today().isoformat()][app.SMART[0]]["last_error"].startswith("timeout"), "a timeout counts as failed"
-app._resting.clear()
+assert app.ai_usage[app.date.today().isoformat()][app.LITE[0]]["last_error"].startswith("timeout"), "a timeout counts as failed"
+assert app.LITE[0] in app._benched, "a slow model is benched until the checker sees it answer"
+app._resting.clear(); app._benched.clear()
 
 # holidays without Gemini: the days around the next one
 from datetime import date as _d
@@ -1147,13 +1149,14 @@ d.do_GET()
 assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}, "the Pi's watchdog polls /bell from the Pi itself"
 
 # model checker: tests every free model, rests a broken one so Auto skips it, and skips ones already proven today
-app._resting.clear(); app.model_checks.clear(); app.ai_usage.clear()
+app._resting.clear(); app._benched.clear(); app.model_checks.clear(); app.ai_usage.clear()
 def probe(model, **kw):
-    if model == "gemini-helium":
+    if model in ("gemini-helium", "gemini-3.1-flash-lite") and not probe_ok:
         raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
     if model == "gemma-4-26b-a4b-it":
         raise app.genai_errors.ClientError(404, {"error": {"message": "gone"}})
     return mock.Mock(usage_metadata=mock.Mock(total_token_count=5))
+probe_ok = False
 fake_client = mock.Mock(); fake_client.models.generate_content.side_effect = probe
 s_key = dict(s, gemini_key="k")
 app.count_ai("gemini-3.5-flash-lite", mock.Mock(usage_metadata=mock.Mock(total_token_count=50)))  # a customer was answered
@@ -1161,20 +1164,21 @@ with mock.patch.object(app, "gemini", return_value=fake_client):
     checks = app.check_models(s_key)
 tried = [c.kwargs["model"] for c in fake_client.models.generate_content.call_args_list]
 assert "gemini-3.5-flash-lite" not in tried and checks["gemini-3.5-flash-lite"]["detail"] == "answered customers today"
-assert set(tried) == set(app.LITE + app.BIG + app.SMART) - {"gemini-3.5-flash-lite"}, tried
+assert set(tried) == set(app.ALL_MODELS) - {"gemini-3.5-flash-lite"}, tried
 assert checks["gemini-3.8-flash"]["ok"] is True and checks["gemini-helium"] == {**checks["gemini-helium"], "ok": False, "detail": "Google busy"}
-assert app._resting["gemini-helium"] > app.time.time() and app._resting["gemma-4-26b-a4b-it"] > app.time.time() + 80000
+assert "gemini-helium" in app._benched and app._resting["gemma-4-26b-a4b-it"] > app.time.time() + 80000
 fake_client.models.generate_content.reset_mock()
 with mock.patch.object(app, "gemini", return_value=fake_client):
     app.check_models(s_key)
 assert not fake_client.models.generate_content.called, "nothing is due again for 3 hours"
-app._resting.clear()
-for c in app.model_checks.values():
-    c["at"] -= 1600
+for m in app._benched:
+    app._benched[m] -= 700
+probe_ok = True
 with mock.patch.object(app, "gemini", return_value=fake_client):
     app.check_models(s_key)
 tried = {c.kwargs["model"] for c in fake_client.models.generate_content.call_args_list}
-assert tried == {"gemma-4-26b-a4b-it"}, f"a failed big-quota model is looked at again after 25 min, not a 20-a-day one: {tried}"
+assert tried == {"gemini-3.1-flash-lite"}, f"a benched big-quota model is retested after 10 min, not a 20-a-day one: {tried}"
+assert "gemini-3.1-flash-lite" not in app._benched and "gemini-helium" in app._benched, "it answered: back in the team"
 fake_client.models.generate_content.reset_mock()
 app.ai_usage[app.date.today().isoformat()]["gemini-4-hydrogen"] = {"calls": 20, "tokens": 0, "failed": 0}
 with mock.patch.object(app, "gemini", return_value=fake_client):
@@ -1188,8 +1192,8 @@ d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(
 with mock.patch.object(app, "load_settings", return_value=s_key):
     d.page()
 dash = d.wfile.write.call_args[0][0].decode()
-assert "❌" in dash and "Google busy" in dash and 'action="/models"' in dash and "models OK" in dash
-app._resting.clear(); app.model_checks.clear(); app.ai_usage.clear()
+assert "❌" in dash and "gone (Google removed it)" in dash and 'action="/models"' in dash and "models OK" in dash
+app._resting.clear(); app._benched.clear(); app.model_checks.clear(); app.ai_usage.clear()
 
 # dashboard login: a hashed password, a signed cookie, and nothing shown without it
 h = app.hash_password("secret123")
@@ -1246,7 +1250,7 @@ d, saved = post("/password", {"user": "dinesh", "current": "wrong", "new": "bran
 assert not saved.called
 
 # Gemini table: every free model listed as a backup, with whether it can answer now
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 app._resting["gemini-4-hydrogen"] = app.time.time() + 300
 d = app.Dashboard.__new__(app.Dashboard)
 d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
@@ -1255,7 +1259,7 @@ with mock.patch.object(app, "load_settings", return_value=s_ai):
 dash = d.wfile.write.call_args[0][0].decode()
 assert all(f"<td>{m}</td>" in dash for m in app.SMART + app.LITE), "unused free models show as backups"
 assert "😴 resting until" in dash and "✅ ready" in dash
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 # a 504 from the first model: the next free one answers, the customer never sees the error
 calls_made = []
 def busy_first(model, **kw):
@@ -1265,8 +1269,17 @@ def busy_first(model, **kw):
     return mock.Mock(usage_metadata=None)
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=busy_first))):
     app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
-assert calls_made[0] == app.SMART[0] and calls_made[1] == app.LITE[0] and app._resting[app.SMART[0]] > app.time.time()
-app._resting.clear()
+assert calls_made[:2] == [app.LITE[0], app.FAST[0]] and app.LITE[0] in app._benched and app.LITE[0] not in app._resting
+calls_made.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=busy_first))):
+    app.generate(dict(s_ai, gemini_model="auto"), contents="x", config=app.genai_types.GenerateContentConfig())
+assert app.LITE[0] not in calls_made, "benched: customers don't wait on it"
+app._benched[app.LITE[0]] -= app.BENCH_MAX
+calls_made.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=lambda model, **kw: calls_made.append(model) or mock.Mock(usage_metadata=None)))):
+    app.generate(dict(s_ai, gemini_model="auto"), contents="x", config=app.genai_types.GenerateContentConfig())
+assert calls_made == [app.LITE[0]], "after 3 h it's tried again even without the checker"
+app._resting.clear(); app._benched.clear()
 
 # trip planner (BETA): asks for what's missing, then Gemini writes the plan (markdown stripped)
 prompts = []
@@ -1296,16 +1309,16 @@ def all_busy_but_gemma(model, **kw):
         raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
     seen_calls.append(kw)
     return mock.Mock(parsed=None, text='```json\n{"destination": "NRT", "one_way": true}\n```')
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=all_busy_but_gemma))):
     sl = {}
     got, _ = app.ai_understand("nak pergi tokyo sehala", sl, s_ai)
-assert order == app.LITE + ["gemma-4-31b-it"], order
+assert order == app.LITE + app.FAST + ["gemma-4-31b-it"], order
 assert got and sl["dest"] == "NRT" and sl["oneway"], sl
 cfg = seen_calls[0]["config"]
 assert cfg.system_instruction is None and cfg.response_schema is None and "JSON schema" in seen_calls[0]["contents"]
 assert "nak pergi tokyo sehala" in seen_calls[0]["contents"]
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=lambda model, **kw: mock.Mock(parsed=None, text="sorry, no idea")))):
     assert app.ai_understand("hmm", {}, s_ai)[0] is False, "an answer that isn't JSON: nothing understood, no crash"
 voice_models = []
@@ -1318,7 +1331,7 @@ with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(ge
     except app.genai_errors.APIError:
         pass
 assert voice_models and not any(m.startswith("gemma") for m in voice_models), "voice notes skip text-only Gemma"
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 
 # real chat: "Change currency to Philippine Peso" showed "Deals MNL -> MNL"; now it sets that customer's currency
 for words, code in (("Change currency to Philippine Peso", "PHP"), ("prices in sgd please", "SGD"),
@@ -1351,7 +1364,7 @@ cfgs = []
 def capture(model, **kw):
     cfgs.append(kw["config"])
     return blocked_resp
-app._resting.clear()
+app._resting.clear(); app._benched.clear()
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=capture))):
     got, answer = app.ai_understand("something harmful", {}, s_ai)
 assert not got and answer == app.GUARD_REPLY and cfgs[0].safety_settings == app.SAFETY

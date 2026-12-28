@@ -30,7 +30,7 @@ DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results"
             "travelpayouts_token": "",
             "owner_chat_id": ""}  # your own Telegram chat ID: the watchdog (deploy/watchdog.py) messages you there  # optional: price alerts screened free with recent Aviasales prices  # optional /login: customers' places saved in Firebase
 GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier limits, checked Dec 2026
-    ("auto", "Auto - easy messages to Flash-Lite, hard ones to Gemini 4; switches when one hits its limit"),
+    ("auto", "Auto - Flash-Lite first, then Flash, Gemma and the smart models; skips busy ones"),
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
     ("gemini-4-hydrogen", "Gemini 4 Hydrogen - smartest free, only 20 a day"),
     ("gemini-3.8-flash", "Flash 3.8 - smarter, free only 20 a day"),
@@ -2152,10 +2152,14 @@ def gemini(s):
 
 
 # every free text model on the key (AI Studio rate limits page, checked Dec 2026); Auto hands over between them
-SMART = ["gemini-4-hydrogen", "gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
+SMART = ["gemini-4-hydrogen", "gemini-helium", "gemini-4-helium", "gemini-3.8-flash", "gemini-3.6-flash"]  # free: 5 a minute, 20 a day each
 LITE = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]  # free: 10-15 a minute
+FAST = ["gemini-2.5-flash", "gemini-3-flash-preview"]  # free Flash models that answered in ~2 s (tested Dec 2026); daily limit unknown
 BIG = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]  # free: 30 a minute, 14,400 a day each: the safety net when the rest run out
+ALL_MODELS = LITE + FAST + BIG + SMART
 _resting = {}  # model -> time to try it again (out of free quota, or gone)
+_benched = {}  # model -> when it was busy or too slow: Auto skips it until the model checker sees it answer again
+BENCH_MAX = 3 * 3600  # safety: a benched model is tried again after 3 h even if the checker never got to it
 FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-helium": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free a day
                 "gemma-4-31b-it": 14400, "gemma-4-26b-a4b-it": 14400,
                 "gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-2.5-flash-lite": 20}
@@ -2183,16 +2187,17 @@ def count_ai(model, resp=None, error=None):
 
 
 def generate(s, hard=False, **kw):
-    """One Gemini answer. Auto: hard messages go to the smart models first, easy ones to Flash-Lite, and a model
+    """One Gemini answer. Auto: Flash-Lite first (hard messages then the Flash models), and a model
     that is out of free quota, busy or gone hands over to the next. One chosen model: tries again after 2 s when busy."""
     pick = s["gemini_model"] or DEFAULTS["gemini_model"]
     now = time.time()
     if pick == "auto":
-        smart = [m for m in SMART if _resting.get(m, 0) <= now] or SMART
-        lite = [m for m in LITE if _resting.get(m, 0) <= now] or LITE
-        big = [m for m in BIG if _resting.get(m, 0) <= now] or BIG
-        # one smart try, then Flash-Lite (fast, 500 a day), then Gemma (14,400 a day), then the other smart ones
-        chain = smart[:1] + lite + big + smart[1:] if hard else lite + big + smart
+        ready = lambda models: [m for m in models if _resting.get(m, 0) <= now and now - _benched.get(m, -BENCH_MAX) >= BENCH_MAX]
+        lite, fast, big, smart = ready(LITE), ready(FAST), ready(BIG), ready(SMART)
+        # Flash-Lite first, always: it answers in ~1 s, while the free smart models were busy most evenings (Dec 2026).
+        # Hard messages get the smarter Flash models next; Gemma (14,400 a day) and the smart ones are the backups
+        chain = lite[:1] + fast + lite[1:] + big + smart if hard else lite + fast + big + smart
+        chain = chain or ALL_MODELS  # everything resting or benched: try them all anyway
     else:
         chain = [pick, pick]
     for i, model in enumerate(chain):
@@ -2215,16 +2220,18 @@ def generate(s, hard=False, **kw):
             switch = (400, 403, 404, 429, 500, 503, 504) if pick == "auto" else (500, 503, 504)
             if e.code not in switch or i == len(chain) - 1:
                 raise
-            if e.code not in (400, 403):  # gone: a day; out of quota: 10 min; busy: 5 min
+            if e.code in (404, 429):  # gone: a day; out of quota: 10 min
                 # shortcut: 10 min rest also for a daily limit (one wasted call per 10 min), track reset times if it matters
-                _resting[model] = now + {404: 86400, 429: 600}.get(e.code, 300)
+                _resting[model] = now + {404: 86400, 429: 600}[e.code]
+            elif e.code not in (400, 403):  # busy or too slow: benched until the model checker sees it answer
+                _benched[model] = now
             if pick != "auto":
                 time.sleep(2)
         except Exception as e:  # the HTTP library's own ReadTimeout / TimeoutError (its class depends on the transport)
             if "timeout" not in type(e).__name__.lower() or i == len(chain) - 1:
                 raise
             count_ai(model, error=genai_errors.APIError("timeout", {"error": {"message": "no answer in time"}}))
-            _resting[model] = now + 300
+            _benched[model] = now
     raise RuntimeError("The chosen AI model can't read voice notes: pick Auto in the dashboard.")  # every model skipped
 
 
@@ -2239,19 +2246,23 @@ def check_models(s, force=False):
     if not s.get("gemini_key"):
         return model_checks
     now, today = time.time(), ai_usage.get(date.today().isoformat(), {})
-    for m in LITE + BIG + SMART:
+    for m in ALL_MODELS:
         u, last = today.get(m, {}), model_checks.get(m, {})
-        every = CHECK_EVERY * (4 if FREE_PER_DAY.get(m, 0) <= 20 else 1)
-        if last.get("ok") is False:  # failed last time: look again sooner, to see it come back
-            every = CHECK_EVERY if FREE_PER_DAY.get(m, 0) <= 20 else 1500
+        small = FREE_PER_DAY.get(m, 0) <= 20  # 20 a day, or not known: test sparingly
         if u.get("calls", 0) >= FREE_PER_DAY.get(m, 10 ** 9):
             model_checks[m] = {"ok": None, "time": time.strftime("%H:%M"), "detail": "free limit used up today", "at": now}
             continue
-        if not force and (now - last.get("at", 0) < every or _resting.get(m, 0) > now):
-            continue
-        if not force and "last_used" in u and "last_error" not in u:  # answered a customer today without failing
-            model_checks[m] = {"ok": True, "time": u["last_used"], "detail": "answered customers today", "at": now}
-            continue
+        if not force:
+            if _resting.get(m, 0) > now:
+                continue
+            if m in _benched:  # busy or slow lately: retest after 10 min (3 h for the 20-a-day ones) to bring it back
+                if now - _benched[m] < (CHECK_EVERY if small else 600):
+                    continue
+            elif now - last.get("at", 0) < CHECK_EVERY * (4 if small else 1):
+                continue
+            elif "last_used" in u and "last_error" not in u:  # answered a customer today without failing
+                model_checks[m] = {"ok": True, "time": u["last_used"], "detail": "answered customers today", "at": now}
+                continue
         start = time.time()
         try:
             resp = gemini(s).models.generate_content(
@@ -2259,17 +2270,19 @@ def check_models(s, force=False):
                 config=genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=30_000, api_version="v1beta")))
             count_ai(m, resp)
             ok, detail = True, f"answered in {time.time() - start:.1f} s"
-            _resting.pop(m, None)  # works again: Auto may use it at once
+            _resting.pop(m, None), _benched.pop(m, None)  # works again: Auto may use it at once
         except genai_errors.APIError as e:
             count_ai(m, error=e)
             ok = False
             detail = {404: "gone (Google removed it)", 429: "out of free quota for now", 503: "Google busy",
                       504: "too slow"}.get(e.code, f"error {e.code}")
-            if e.code in (404, 429, 500, 503, 504):
-                _resting[m] = now + {404: 86400, 429: 600}.get(e.code, 300)
+            if e.code in (404, 429):
+                _resting[m] = now + {404: 86400, 429: 600}[e.code]
+            elif e.code not in (400, 403):
+                _benched[m] = now
         except Exception as e:  # timeouts from the HTTP library
             ok, detail = False, f"no answer in 30 s ({type(e).__name__})"
-            _resting[m] = now + 300
+            _benched[m] = now
         if last and last.get("ok") is not ok:
             record("gemini check", f"{m}: {'working again' if ok else detail}")
         model_checks[m] = {"ok": ok, "time": time.strftime("%H:%M"), "detail": detail, "at": now}
@@ -2285,7 +2298,7 @@ def model_watch_loop():
             check_models(load_settings())
         except Exception:
             log_error()
-        time.sleep(1800)  # looks every 30 min; each model is only tested when it's due (see CHECK_EVERY)
+        time.sleep(600)  # looks every 10 min; each model is only tested when it's due (see CHECK_EVERY)
 
 
 def _for_gemma(cfg, contents):
@@ -3688,7 +3701,7 @@ Saved in <code>ai_usage.json</code>.</small></p>
 <th class="n">Failed</th><th>Last</th><th>Now</th><th>Model checker</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p>
 <form method="post" action="/models" style="margin-top:8px"><button>Check all models now</button>
 <small>The model checker tests each free model with a tiny "say OK" request: every 3 h (12 h for the ones with only 20 a day),
-skipping models that already answered customers today. A broken or busy one rests, so customers never wait on it. Uses 1 request per model.</small></form></section>
+skipping models that already answered customers today. A busy or slow model is benched: Auto skips it until a retest (after 10 min) sees it answer. Uses 1 request per model.</small></form></section>
 <section id="brain" class="full"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
 dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
@@ -3904,11 +3917,13 @@ class Dashboard(BaseHTTPRequestHandler):
         esc = lambda v: html.escape(str(v), quote=True)
         today = ai_usage.get(date.today().isoformat(), {})
         zero = {"calls": 0, "tokens": 0, "failed": 0}
-        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in LITE + BIG + SMART if m not in today and s["gemini_key"]]
+        models = sorted(today, key=lambda m: -today[m]["calls"]) + [m for m in ALL_MODELS if m not in today and s["gemini_key"]]
 
         def model_status(m, u):  # every free model is a backup: show which can answer right now
             if u["calls"] >= FREE_PER_DAY.get(m, 10 ** 9):
                 return "⛔ free limit used up today"
+            if m in _benched and time.time() - _benched[m] < BENCH_MAX:
+                return "🚫 benched (busy " + time.strftime("%H:%M", time.localtime(_benched[m])) + "), the checker retests it"
             if _resting.get(m, 0) > time.time():
                 return "😴 resting until " + time.strftime("%H:%M", time.localtime(_resting[m])) + ", others answer"
             return "✅ ready"
