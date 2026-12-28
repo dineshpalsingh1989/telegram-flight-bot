@@ -1502,6 +1502,30 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
 assert "Promo fares from Kuala Lumpur" in sent[-1][1]["text"] and "Spring Airlines" in sent[-1][1]["text"], sent[-1][1]["text"][-500:]
 app._offer_cache.clear()
 
+# real chat: "Is that return price?" after results searched again and showed the same list; now it's answered
+app.trips[2501] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "ret": "2099-01-20", "done": True, "last_price": 489}
+calls = []
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=lambda u, *a, **k: calls.append(u) or fake):
+    app.handle("t", {"chat": {"id": 2501}, "text": "Is that return price?"}, s)
+    assert not calls and sent[-1][1]["text"].startswith("Yes 👍 those prices are for the round trip"), sent[-1][1]["text"]
+    assert app.trips[2501]["ret"] == "2099-01-20" and app.trips[2501]["done"], "the trip is kept as it was"
+    app.handle("t", {"chat": {"id": 2501}, "text": "2 adults"}, s)
+    assert len(calls) >= 1, "a real change still searches"
+    calls.clear()
+    app.handle("t", {"chat": {"id": 2501}, "text": "what about bali?"}, s)
+    assert calls and app.trips[2501]["dest"] == "DPS", "a new place is a new search, question mark or not"
+app.trips[2502] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "done": True}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=lambda u, *a, **k: calls.append(u) or fake):
+    app.handle("t", {"chat": {"id": 2502}, "text": "is this return?"}, s)
+assert sent[-1][1]["text"].startswith("No, those are one-way prices"), sent[-1][1]["text"]
+asked = []
+def fake_answer(s_, contents=None, config=None):
+    asked.append((contents, config.system_instruction))
+    return mock.Mock(text="Yes, RM489 is for both ways 👍", parsed=None, prompt_feedback=None, candidates=[])
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=fake_answer):
+    app.handle("t", {"chat": {"id": 2501}, "text": "berapa beg boleh bawa?"}, s_ai)
+assert sent[-1][1]["text"] == "Yes, RM489 is for both ways 👍" and "ROUND TRIP" in asked[-1][1] and "Never invent" in asked[-1][1]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
