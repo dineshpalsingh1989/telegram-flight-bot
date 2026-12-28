@@ -2162,7 +2162,8 @@ _benched = {}  # model -> when it was busy or too slow: Auto skips it until the 
 BENCH_MAX = 3 * 3600  # safety: a benched model is tried again after 3 h even if the checker never got to it
 FREE_PER_DAY = {"gemini-4-hydrogen": 20, "gemini-helium": 20, "gemini-3.8-flash": 20, "gemini-3.6-flash": 20,  # free a day
                 "gemma-4-31b-it": 14400, "gemma-4-26b-a4b-it": 14400,
-                "gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-2.5-flash-lite": 20}
+                "gemini-3.5-flash-lite": 500, "gemini-3.1-flash-lite": 500, "gemini-2.5-flash-lite": 20,
+                "gemini-3-flash-preview": 20}  # from AI Studio's rate-limit page; gemini-2.5-flash and gemini-4-helium aren't listed there
 USAGE_FILE = Path(__file__).with_name("ai_usage.json")  # day -> model -> calls, tokens, failed (for the dashboard)
 ai_usage, _usage_lock = read_json(USAGE_FILE, {}), threading.Lock()
 
