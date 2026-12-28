@@ -907,6 +907,49 @@ def understand(text, slots, today=None):
     return _prefs(low, slots) or got
 
 
+_QUESTION_RE = re.compile(r"\?\s*$|^(is|are|was|does|do|did|can|could|will|would|what|which|how|why|when|where|who|"
+                          r"berapa|adakah|ada ke|boleh|apa|bila|mana|kenapa|macam mana|ke)\b")
+# what makes a trip: if a question changes none of these, it's about the results shown, not a new search
+_TRIP_KEYS = ("origin", "dest", "out", "ret", "oneway", "days", "max_price", "direct", "time", "adults", "children",
+              "flex_from", "flex_to", "flex_range")
+ANSWER_PROMPT = """You are TiketMurah AI, a friendly Malaysian flight-search bot on Telegram. The customer just saw
+the results below and asks a question about them. Answer it in 1-3 short sentences, in their language and style
+(English, Manglish, Malay...), using ONLY these facts and the results. Start with a direct answer (yes/no when it is
+a yes/no question). If the facts don't say, say so honestly and suggest checking the flight on Google Flights or the
+airline's site. Never invent prices, baggage rules or times. Don't repeat the whole list.
+Facts: {facts}
+The results they saw:
+{shown}"""
+
+
+def results_answer(chat_id, slots, text, s):
+    """"Is that the return price?" after results: answered from what was shown, with no new search."""
+    low = text.lower()
+    ret, who = bool(slots.get("ret")), plural(slots.get("adults") or 1, "adult") + (
+        f" and {plural(slots['children'], 'child')}" if slots.get("children") else "")
+    facts = (f"trip {slots.get('origin')} to {slots.get('dest')}, leaving {slots.get('out')}"
+             + (f", coming back {slots['ret']} (prices are for the ROUND TRIP, there and back)" if ret else " (ONE WAY prices)")
+             + f"; passengers: {who}; currency {s['currency']}; cheapest shown: {slots.get('last_price')}"
+             + "; prices come from Google Flights and include taxes; baggage depends on the airline and fare")
+    if s.get("gemini_key"):
+        try:
+            resp = generate(s, contents=text, config=genai_types.GenerateContentConfig(
+                system_instruction=ANSWER_PROMPT.format(facts=facts, shown=last_bot(chat_id)[:2500]),
+                safety_settings=SAFETY))
+            if blocked(resp):
+                return GUARD_REPLY
+            if (resp.text or "").strip():
+                return resp.text.strip()
+        except Exception:  # Gemini busy everywhere: the free answer below
+            log_error()
+    if re.search(r"\b(return|round|both ways?|pergi balik|balik|two ways?)\b", low):
+        return (f"Yes 👍 those prices are for the round trip: there on {nice_date(slots['out'])} and back on "
+                f"{nice_date(slots['ret'])}." if ret else
+                "No, those are one-way prices. Want it both ways? Say e.g. \"return, 5 days\".")
+    return (f"Those are {'round-trip' if ret else 'one-way'} prices from Google Flights for {who}, in {s['currency']}, "
+            "taxes included. Tap a number for the flight details, or tell me what to change 😊")
+
+
 def _set_out(slots, day):
     """A new departure date. After a search the return is kept, unless it's now before the departure."""
     if slots.pop("done", False) and (slots.get("days") is not None or slots.get("ret", "9") < day):
@@ -1801,7 +1844,7 @@ def deals_text(origin, region, s, currency):
     lines = [f"🎁 <b>Cheap flights to {e(_REGION_NAME[region])} this week</b> from {e(origin)} (return, about a week)"]
     lines += [f"   • {e(x['name'])}" + (f", {e(x['country'])}" if x["country"] and x["country"] != x["name"] else "")
               + f" · {nice_date(x['out'])[:-5]} → {nice_date(x['ret'])[:-5]} · <b>{x['price']:,} {e(currency)}</b>"
-              for x in places]
+              + (f" · {e(x['airline'])}" if x.get("airline") else "") for x in places]
     lines += ["", "Tap one to see its flights 👇 · say \"deal alerts\" to change places, \"stop deals\" to stop"]
     keys = [{"text": f"{x['name'][:14]} · {x['price']:,}", "callback_data": f"f{origin}{x['code']}{x['out']}{x['ret']}"}
             for x in places]
@@ -2353,7 +2396,7 @@ def explore(origin, s, area=None):
         if ok:
             places.append({"name": str(d.get("name", code))[:40], "country": str(d.get("country", ""))[:40],
                            "code": code, "out": d["start_date"], "ret": d["end_date"], "price": int(d["flight_price"]),
-                           "stops": d.get("number_of_stops"), "airline": str(d.get("airline") or "")[:40]})
+                           "stops": d.get("number_of_stops"), "airline": str(d.get("airline") or "")[:60]})
     return sorted(places, key=lambda x: x["price"])
 
 
@@ -2500,7 +2543,7 @@ def compare_reply(chat_id, slots, s, buttons):
     def cheapest(code, word):  # (out, ret, price, airport, city) or None
         if word in COUNTRY_IDS:  # a country: its cheapest city
             x = next(iter(explore(origin, s, word)), None)
-            return x and (x["out"], x["ret"], x["price"], x["code"], x["name"])
+            return x and (x["out"], x["ret"], x["price"], x["code"], x["name"] + (f", {x['airline']}" if x.get("airline") else ""))
         days = calendar(origin, code, start, end, s, prefs, stay)
         return days and (*days[0], code, None)
 
@@ -2950,7 +2993,13 @@ def handle(token, msg, s):
                     slots["origin"] = here[0][1]
             follow_up = bool(slots.get("done")) and len(low.split()) >= 4  # a sentence about the results shown
             dates_before = [slots.get(k) for k in ("out", "ret", "flex_from")]
+            before = dict(slots)
             got = understand(text, slots)
+            # a question about the results just shown ("is that return price?"): answer it, don't search again
+            about_results = (before.get("done") and _QUESTION_RE.search(low.strip()) and not _DATE_RE.search(low)
+                             and not _places(apply_brain(text), apply_brain(text).lower())
+                             and all(slots.get(k) == before.get(k) for k in _TRIP_KEYS) and not _CHEAPER_RE.search(low)
+                             and not PROMO_RE.search(low))
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
             missed_place = unexplained_foreign(text)
             unknown_word = None
@@ -2973,6 +3022,11 @@ def handle(token, msg, s):
                     buttons["reply_markup"] = {"inline_keyboard": [[{"text": "📄 PDF", "callback_data": "file:pdf"},
                                                                     {"text": "📝 Word", "callback_data": "file:docx"}]]
                                                                   + next_steps(slots, skip="t")["inline_keyboard"]}
+            elif about_results:
+                slots.clear()
+                slots.update(before)  # the question changes nothing about the trip
+                reply = results_answer(chat_id, slots, text, s)
+                record("answered", text[:300], chat=chat_id)
             elif slots.get("choices"):  # "sapporo or switzerland"
                 reply, as_html = compare_reply(chat_id, slots, s, buttons)
             elif not got and GREETING.fullmatch(low):
