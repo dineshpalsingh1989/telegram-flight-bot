@@ -2317,6 +2317,10 @@ def tg(token, method, **params):
             except ValueError:
                 wait = 3
             time.sleep(min(wait, 30))
+        except urllib.error.URLError:  # the connection dropped before the request went out: safe to send again
+            if attempt == 3:
+                raise
+            time.sleep(2 * attempt)
 
 
 def fit(text, limit=4000):
@@ -3272,7 +3276,10 @@ def bot_loop():
                 last_token = None  # retry getMe once the token is fixed
             status["bot"] = ("Telegram rejected the bot token: copy it again from @BotFather" if unauthorized
                              else f"error: {e}")
-            log_error()
+            if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)) and not isinstance(e, urllib.error.HTTPError):
+                record("network", f"Telegram connection dropped ({str(e)[:120]}): reconnecting")  # not a bug: no error alarm
+            else:
+                log_error()
             time.sleep(5)
 
 
