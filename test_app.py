@@ -973,6 +973,22 @@ with mock.patch.object(app, "load_settings", return_value=s):
 dash = d.wfile.write.call_args[0][0].decode()
 assert "<td>SerpApi</td><td>❌ problem</td>" in dash and "Check now" in dash and "Last checked" in dash
 
+# real chat: "chepest flight in china" went to Gemini, whose smart model hung 45 s; typos are read for free now
+assert app.understand("chepest flight in china", {}) and app._CHEAP_RE.search("cheapst") and not app._CHEAP_RE.search("chest")
+class ReadTimeout(Exception):  # stands in for httpx2's
+    pass
+tried = []
+def slow_then_fast(model, **kw):
+    tried.append((model, kw["config"].http_options))
+    if len(tried) == 1:
+        raise ReadTimeout("slow")
+    return mock.Mock(usage_metadata=None)
+app._resting.clear()
+with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=slow_then_fast))):
+    app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
+assert len(tried) == 2 and tried[0][1].timeout == 15_000, "a slow model hands over after 15 s"
+app._resting.clear()
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")

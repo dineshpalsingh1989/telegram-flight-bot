@@ -827,7 +827,7 @@ _ROUND_RE = re.compile(r"\b(both ways?|go (?:and|&) back|round ?trip|return (?:t
 # "cheapest day/date to fly", "when is it cheapest", "bila paling murah", "any date": search a whole month
 _CHEAP_DAY_RE = re.compile(r"\b(cheapest|cheaper|murah|termurah)\s+(date|dates|day|days|time|week|tarikh|hari)\b"
                            r"|\bwhen\b.*\bcheap|\bbila\b.*\bmurah|\b(flexible|fleksibel|any ?date|any ?day)\b")
-_CHEAP_RE = re.compile(r"\b(cheapest|cheap|lowest|termurah|paling murah|murah)\b")  # with no date given: show the cheap days
+_CHEAP_RE = re.compile(r"\b(che+a?pe?st|cheap|lowest|termurah|paling murah|murah)\b")  # typos too: chepest, cheapst  # with no date given: show the cheap days
 
 
 def flex_range(slots, today, month=None, start=None, end=None):
@@ -1366,8 +1366,12 @@ def generate(s, hard=False, **kw):
     else:
         chain = [pick, pick]
     for i, model in enumerate(chain):
+        call = dict(kw)
+        if pick == "auto" and i < len(chain) - 1 and isinstance(kw.get("config"), genai_types.GenerateContentConfig):
+            # a slow model hands over after 15 s, not 45: a customer waited 55 s once for a busy smart model
+            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=15_000)})
         try:
-            resp = gemini(s).models.generate_content(model=model, **kw)
+            resp = gemini(s).models.generate_content(model=model, **call)
             count_ai(model, resp)
             return resp
         except genai_errors.APIError as e:
@@ -1380,6 +1384,11 @@ def generate(s, hard=False, **kw):
                 _resting[model] = now + {404: 86400, 429: 600}.get(e.code, 300)
             if pick != "auto":
                 time.sleep(2)
+        except Exception as e:  # the HTTP library's own ReadTimeout / TimeoutError (its class depends on the transport)
+            if "timeout" not in type(e).__name__.lower() or i == len(chain) - 1:
+                raise
+            record("gemini", f"{model} timed out")
+            _resting[model] = now + 300
 
 
 def ai_understand(text, slots, s, today=None, learned=None, context="", hard=False):
