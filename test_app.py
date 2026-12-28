@@ -987,6 +987,7 @@ app._resting.clear()
 with mock.patch.object(app, "gemini", return_value=mock.Mock(models=mock.Mock(generate_content=slow_then_fast))):
     app.generate(dict(s_ai, gemini_model="auto"), hard=True, contents="x", config=app.genai_types.GenerateContentConfig())
 assert len(tried) == 2 and tried[0][1].timeout == 15_000, "a slow model hands over after 15 s"
+assert app.ai_usage[app.date.today().isoformat()][app.SMART[0]]["last_error"].startswith("timeout"), "a timeout counts as failed"
 app._resting.clear()
 
 # holidays without Gemini: the days around the next one

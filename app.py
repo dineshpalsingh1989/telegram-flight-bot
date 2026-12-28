@@ -1690,7 +1690,7 @@ def generate(s, hard=False, **kw):
         except Exception as e:  # the HTTP library's own ReadTimeout / TimeoutError (its class depends on the transport)
             if "timeout" not in type(e).__name__.lower() or i == len(chain) - 1:
                 raise
-            record("gemini", f"{model} timed out")
+            count_ai(model, error=genai_errors.APIError("timeout", {"error": {"message": "no answer in time"}}))
             _resting[model] = now + 300
     raise RuntimeError("The chosen AI model can't read voice notes: pick Auto in the dashboard.")  # every model skipped
 
