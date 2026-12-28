@@ -11,6 +11,21 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 
 ## What's new
 
+1. **Whole countries and regions.** "cheapest flight to China", "murah ke jepun" or "cheapest to Europe" shows that country's (or Europe's) cheapest cities. "cheap", "murah" and typos like "chepest" work too.
+2. **Hotels.** "hotel in Tokyo 20 to 23 Jan" shows the cheapest hotels rated 3.5★+ with real reviews. Return-flight results get a "🏨 Hotels, same dates" button.
+3. **Trip planner (BETA).** "plan 4 days in Tokyo" gets a day-by-day plan (morning, afternoon, evening, getting around, a halal food idea).
+4. **Price alerts.** "alert me below 800" after a search: the bot messages the customer when the price drops (checked daily for 30 days).
+5. **Holidays without AI.** "raya", "raya haji", "cny", "deepavali", "christmas", "cuti sekolah" show the cheapest days around the next one.
+6. **Each customer's currency.** "currency PHP", "prices in SGD" or "tukar mata wang ke baht": that customer's prices in their currency.
+7. **Optional login.** "login" saves their home city and places in Firebase; the password message is deleted at once. "my places" shows them as buttons.
+8. **No slash, a menu instead.** "login", "my places", "my alerts", "start over" work as plain words, plus menu buttons under the chat.
+9. **Safe by design.** Every reply says it: free, never asks for payment or card details, you book on Google Flights or the airline's official site (linked in the flight details).
+10. **Every free Gemini model.** Flash-Lite, Gemma 4 (14,400 free a day each), Helium, Hydrogen and Flash take over from each other automatically, about 30,000 free requests a day in all.
+11. **Dashboard.** A Health panel (is each key working, searches left), a 🔔 for new customers, every Gemini model's live status, and each customer's login, places and alerts.
+12. **Understands more.** Malay states and names (pahang, kelantan, jepang), "perth australia", "from malaysia", "friday next week", "3d2n", and the brain learns country words (中国 → China).
+
+### Earlier
+
 ![Comic strip: 1. a robot picks Flash-Lite for easy chat and Gemini 4 for hard questions and switches when one is busy. 2. "How about China?" gets China's cheapest cities. 3. A bar chart shows March as the cheapest month, with a Batik Air sale tag. 4. A postman robot collects errors, searches and AI notes into a report.](assets/whats-new.svg)
 
 1. **Gemini picks itself.** The new **Auto** model sends easy messages to Flash-Lite and hard ones to Gemini 4. When a model is busy, slow or out of free quota, the next one answers, so customers don't see "AI limit" while another model still has quota. Replies sound like a friendly local travel agent, in the customer's own language and style. A new switch, **Gemini reads every message**, lets Gemini read all chats instead of only the hard ones.
@@ -31,7 +46,7 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 - **Remembers the conversation.** After a search you can just say "back on 23 Feb" or "what about Bangkok?" and it searches again.
 - **Buttons for details.** Tap an option to see each leg, layover times, overnight stops and a "Book on Google Flights" link.
 - **Many customers at once.** Up to 32 chats are served side by side; each customer's own messages are answered in order.
-- **Local dashboard.** Settings, which Gemini model answered and its tokens, a test search, recent searches, every customer with their full chat, the brain, and the messages it didn't understand.
+- **Local dashboard.** A Health panel (each key checked with free calls; swap a bad key in Settings, no restart), a 🔔 bell with new customers, settings, every Gemini model with its tokens and live status, a test search, recent searches, every customer with their chat, login, saved places and price alerts, the brain, and the messages it didn't understand.
 - **A monitor built in.** Errors, searches and AI failures are logged, and `python app.py report` sums them up (see [The postman agent](#the-postman-agent)).
 
 ## How it works
@@ -73,18 +88,19 @@ Searches that don't depend on each other (the flights and the nearby days, or th
 ```mermaid
 flowchart LR
     M[Message for Gemini] --> H{Hard?<br/>long, about results,<br/>or the brain got stuck}
-    H -->|no| L1[Flash-Lite 3.5] -->|busy or limit| L2[Flash-Lite 3.1] -->|busy or limit| L3[Flash-Lite 2.5] --> SM[the smart models]
+    H -->|no| L1[Flash-Lite 3.5 → 3.1 → 2.5] -->|busy or limit| GM[Gemma 4 31B → 26B] -->|busy or limit| SM[Helium, Flash 3.8, 3.6]
     H -->|yes| G4[Gemini 4 Hydrogen] -->|busy or limit| L1
-    L1 & L2 & L3 & G4 -->|answered| OK([Reply])
+    L1 & GM & SM & G4 -->|answered| OK([Reply])
 ```
 
 | Model | Free a day | Used for |
 |---|---|---|
-| Flash-Lite 3.5, 3.1 | 500 each | Most messages, voice notes, picking web sales |
+| Flash-Lite 3.5, 3.1 | 500 each | Most messages, voice notes, trip plans, picking web sales |
 | Flash-Lite 2.5 | 20 | Backup |
-| Gemini 4 Hydrogen, Flash 3.8, Flash 3.6 | 20 each | Hard messages, studying a language |
+| Gemma 4 31B, Gemma 4 26B | 14,400 each | The big safety net when Flash-Lite is busy or used up (text only, ~30 s) |
+| Gemini 4 Hydrogen, Helium, Flash 3.8, Flash 3.6 | 20 each | Hard messages, studying a language, last backups |
 
-A model that says it's out of free quota rests for 10 minutes, a busy or slow one for 5, and one that no longer exists for a day. Meanwhile the next one answers. The smart models are often busy at Google's end, so a hard message tries one smart model and then goes straight to Flash-Lite. You can still pick one fixed model on the dashboard.
+That is every free text model on the key (AI Studio's rate-limit page, Dec 2026); the rest have no free quota. A model that says it's out of free quota rests for 10 minutes, a busy one for 5, and one that no longer exists for a day. A slow one hands over after 15 seconds (Gemma gets 35). Gemma gets the instructions inside the message because it may not accept them separately, and voice notes skip it. The dashboard's Gemini table shows each model as ✅ ready, 😴 resting or ⛔ used up. You can still pick one fixed model on the dashboard.
 
 ## Quick start
 
@@ -130,6 +146,8 @@ Customers see "🔎 Checking every airline…" while a search runs. The bot neve
 | `/login` / `/logout` | Optional account: saves your home city and places in Firebase |
 | `/places` | Your saved places as buttons (logged in) |
 | `/alerts` / `/stopalerts` | Your price alerts / stop them (max 3; each costs 1 SerpApi search a day) |
+
+**Currency:** each customer can say "currency PHP", "prices in SGD", "show me in singapore dollar" or "tukar mata wang ke baht" (about 20 currencies). It's saved in their profile and SerpApi returns the prices already converted; everyone else keeps the dashboard's currency. "cheapest to korea in sgd" sets it and searches at once.
 
 No slash needed: customers can just type `login`, `my places`, `my alerts`, `stop alerts`, `start over`, `help`, `home penang`, or tap the menu buttons under the chat (🔎 New search · 📍 My places · 🔔 My alerts · 🔐 Login · ❓ Help).
 
