@@ -130,6 +130,10 @@ Customers see "🔎 Checking every airline…" while a search runs. The bot neve
 | `/login` / `/logout` | Optional account: saves your home city and places in Firebase |
 | `/places` | Your saved places as buttons (logged in) |
 | `/alerts` / `/stopalerts` | Your price alerts / stop them (max 3; each costs 1 SerpApi search a day) |
+
+No slash needed: customers can just type `login`, `my places`, `my alerts`, `stop alerts`, `start over`, `help`, `home penang`, or tap the menu buttons under the chat (🔎 New search · 📍 My places · 🔔 My alerts · 🔐 Login · ❓ Help).
+
+**Hotels:** `hotel in Tokyo 20 to 23 Jan` shows the cheapest hotels rated 3.5★+ with 20+ reviews (SerpApi Google Hotels, 1 search). A return-trip flight search also gets a "🏨 Hotels, same dates" button.
 | `/help` | Show help and your chat ID |
 
 ## Login (optional)
@@ -274,6 +278,17 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `logs/events.jsonl` | The postman agent's log (created when the bot runs) |
 | `ai_usage.json` | Gemini requests and tokens per model, per day |
 | `users/<id>/login.json` | A logged-in customer's email, Firebase id and login token (never the password) |
+
+## Run it 24/7 on a server
+
+The bot stops when this PC sleeps. To keep it running, use a small Linux server (Google Cloud's free e2-micro, or any VPS):
+
+```bash
+git clone https://github.com/dineshpalsingh1989/telegram-flight-bot.git && cd telegram-flight-bot
+bash deploy/setup.sh
+```
+
+Then copy your private files (`settings.json`, `homes.json`, `brain/`, `users/`) into that folder and run `sudo systemctl restart flightbot`. Stop the bot on your PC first: two copies fight over Telegram messages. The dashboard stays private on the server: open it through `ssh -L 8000:127.0.0.1:8000 <server>`.
 
 ## Security
 

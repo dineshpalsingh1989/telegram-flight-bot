@@ -37,13 +37,13 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "🗣️ \"nak pergi jepun bulan depan, yang murah2 je\"\n"
         "📅 \"cheapest day to Perth in March\" (I compare every day)\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
+        "🏨 \"hotel in Tokyo 20 to 23 Jan\" (cheapest good hotels)\n"
         "🎤 or just send a voice message\n\n"
         "🔒 Free and safe: I never charge you or ask for card or bank details. I only search, "
         "you book on the airline's official site or Google Flights.\n\n"
-        "/home KUL sets the city you fly from · /reset starts over\n"
-        "/login saves your home city and places (optional) · /places your saved places\n"
-        "\"alert me below 800\" after a search: I message you when the price drops · /alerts\n"
-        "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)")
+        "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
+        "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
+        "Or tap the buttons below 👇")
 
 status = {"bot": "not started"}
 _io = ThreadPoolExecutor(16)  # for running searches side by side (never waits on itself, so it can't jam)
@@ -1122,7 +1122,7 @@ def load_chat(chat_id, limit=500):
 cloud_status = {}  # how the last save to Firebase went: shown on the dashboard's Health panel
 login_steps = {}  # chat id -> {"step": "email" | "password" | "confirm", ...}: in memory only, never on disk
 _EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
-LOGIN_PROBLEMS = {"TOO_MANY_ATTEMPTS_TRY_LATER": "Too many tries 🙏 Please wait a few minutes, then /login again.",
+LOGIN_PROBLEMS = {"TOO_MANY_ATTEMPTS_TRY_LATER": "Too many tries 🙏 Please wait a few minutes, then say \"login\" again.",
                   "USER_DISABLED": "This account is switched off. Please contact us.",
                   "PASSWORD_LOGIN_DISABLED": "Login isn't ready yet 🙏 You can still search as normal.",
                   "OPERATION_NOT_ALLOWED": "Login isn't ready yet 🙏 You can still search as normal."}
@@ -1216,7 +1216,7 @@ def _logged_in(chat_id, email, got, s, new):
              "I'll remember your home city and the places you look at, even if you change phone 💾"]
     if me["places"]:
         lines.append("Your places: " + ", ".join(me["places"][:8]))
-    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (/places your places · /logout to log out)"])
+    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (say \"my places\" for your places, \"logout\" to log out)"])
 
 
 def login_reply(token, chat_id, msg, text, s):
@@ -1229,20 +1229,20 @@ def login_reply(token, chat_id, msg, text, s):
     if low == "/logout":
         login_steps.pop(chat_id, None)
         _save_login(chat_id, {"offered": True})
-        return "Logged out 👋 Your places stay saved in your account: /login to get them back."
+        return "Logged out 👋 Your places stay saved in your account: say \"login\" to get them back."
     if low in ("/cancel", "cancel", "batal"):
         login_steps.pop(chat_id, None)
         return "Okay, no login. Where do you want to fly? ✈️"
     if low == "/login":
         me = login_of(chat_id)
         if me.get("uid"):
-            return f"You're already logged in as {me['email']} ✅ (/logout to log out)"
+            return f"You're already logged in as {me['email']} ✅ (say \"logout\" to log out)"
         login_steps[chat_id] = {"step": "email"}
-        return "Let's log you in 🔐 What's your email?\n(new email? I'll create your account) · /cancel to stop"
+        return "Let's log you in 🔐 What's your email?\n(new email? I'll create your account) · say \"cancel\" to stop"
     st = login_steps[chat_id]
     if st["step"] == "email":
         if not _EMAIL_RE.fullmatch(text.strip()):
-            return "That doesn't look like an email 🤔 Try again, e.g. ali@gmail.com (or /cancel)"
+            return "That doesn't look like an email 🤔 Try again, e.g. ali@gmail.com (or say \"cancel\")"
         st.update(step="password", email=text.strip().lower())
         return "Thanks! Now type your password (at least 6 characters).\nI'll delete your message right after I read it 🔒"
     try:  # a password: off the screen right away
@@ -1254,12 +1254,12 @@ def login_reply(token, chat_id, msg, text, s):
         if got:
             return _logged_in(chat_id, st["email"], got, s, new=False)
         if err == "INVALID_PASSWORD":
-            return "Wrong password 🙏 Type it again (or /cancel)."
+            return "Wrong password 🙏 Type it again (or say \"cancel\")."
         if err in ("EMAIL_NOT_FOUND", "INVALID_LOGIN_CREDENTIALS"):  # the 2nd: Firebase hides which one it is
             st.update(step="confirm", password=text)
             return ("🆕 This email is new here. To create your account, type the same password again." if err == "EMAIL_NOT_FOUND"
                     else "🆕 If this email is new, type the same password again to create your account.\n"
-                         "(Already have an account? Then that password was wrong: send /login to try again.)")
+                         "(Already have an account? Then that password was wrong: say \"login\" to try again.)")
     elif st["step"] == "confirm":
         if text != st.pop("password", None):
             st["step"] = "password"
@@ -1269,13 +1269,13 @@ def login_reply(token, chat_id, msg, text, s):
             return _logged_in(chat_id, st["email"], got, s, new=True)
         if err == "EMAIL_EXISTS":
             st["step"] = "password"
-            return "This email already has an account, so that password was wrong 🙏 Type the right one (or /cancel)."
+            return "This email already has an account, so that password was wrong 🙏 Type the right one (or say \"cancel\")."
         if err == "WEAK_PASSWORD":
             st["step"] = "password"
             return "Please use at least 6 characters 🙏 Type a new password."
     login_steps.pop(chat_id, None)
     record("problem", f"login: {err}", chat=chat_id)
-    return LOGIN_PROBLEMS.get(err, f"Login didn't work ({err}) 🙏 Please try /login again later.")
+    return LOGIN_PROBLEMS.get(err, f"Login didn't work ({err}) 🙏 Please say \"login\" again later.")
 
 
 def place_label(place):
@@ -1291,11 +1291,68 @@ def places_reply(chat_id):
     """/places: a logged-in customer's places as buttons (tap = its cheapest days). Returns (text, reply_markup)."""
     me = login_of(chat_id)
     if not me.get("uid"):
-        return "Log in with /login and I'll keep the places you look at 💾", None
+        return "Say \"login\" and I'll keep the places you look at 💾", None
     if not me.get("places"):
         return "No saved places yet. Search a trip and I'll remember it ✈️", None
     keys = [{"text": place_label(x)[:30], "callback_data": f"p:{x}"[:64]} for x in me["places"][:8]]
     return "📍 Your places. Tap one to see its cheapest days:", {"inline_keyboard": [keys[i:i + 2] for i in range(0, len(keys), 2)]}
+
+
+# ---------- hotels: "hotel in Tokyo 20 to 23 Jan" (SerpApi Google Hotels: 1 search) ----------
+_HOTEL_RE = re.compile(r"\b(hotels?|hostels?|resorts?|homestay|accommodation|penginapan|tempat (?:tidur|menginap)|motel)\b")
+_FLIGHT_RE = re.compile(r"\b(flights?|fly|tiket|tickets?|terbang|kapal terbang)\b")
+
+
+def hotels(city, check_in, check_out, adults, s):
+    """The cheapest well-rated hotels (3.5+ stars, 20+ reviews), cheapest first. Returns (list, Google Hotels link)."""
+    data = http_json("https://serpapi.com/search.json?" + urllib.parse.urlencode(
+        {"engine": "google_hotels", "q": f"{city} hotels", "check_in_date": check_in, "check_out_date": check_out,
+         "adults": adults, "currency": s["currency"], "hl": "en", "gl": "my", "sort_by": 3, "rating": 7,
+         "api_key": s["serpapi_key"]}))
+    if data.get("error"):
+        raise RuntimeError(f"Hotel search failed: {data['error']}")
+    price = lambda h: (h.get("rate_per_night") or {}).get("extracted_lowest")
+    found = [h for h in data.get("properties", []) if price(h) and (h.get("reviews") or 0) >= 20]
+    return sorted(found, key=price), data.get("search_metadata", {}).get("google_hotels_url", "")
+
+
+def hotel_reply(chat_id, slots, s):
+    """Ask for the city, dates and nights, then show the cheapest good hotels. Returns (reply, as_html)."""
+    slots["mode"] = "hotel"
+    if not slots.get("dest"):
+        return "Which city do you want a hotel in? 🏨 (e.g. \"hotel in Tokyo 20 to 23 Jan\")", False
+    city = place_label(slots["dest"]).split(" (")[0]
+    if not slots.get("out"):
+        return f"🏨 Hotels in {city}: which dates? (e.g. \"20 to 23 Jan\")", False
+    nights = day_diff(slots["out"], slots["ret"]) if slots.get("ret") else slots.get("days")
+    if not nights or nights < 1:
+        return f"🏨 How many nights in {city}? (e.g. \"3 nights\")", False
+    check_out = (date.fromisoformat(slots["out"]) + timedelta(days=nights)).isoformat()
+    adults = slots.get("adults") or 2
+    searching()
+    found, link = hotels(city, slots["out"], check_out, adults, s)
+    slots.pop("mode", None)
+    slots["done"] = True
+    history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": f"🏨 {city} {slots['out']} · {nights} nights",
+                       "found": len(found), "cheapest": (found[0]["rate_per_night"]["extracted_lowest"] if found else None)})
+    del history[50:]
+    e, cur = html.escape, s["currency"]
+    lines = [f"🏨 <b>Hotels in {e(city)}</b> · {nice_date(slots['out'])[:-5]} → {nice_date(check_out)[:-5]} · "
+             f"{plural(nights, 'night')} · {plural(adults, 'adult')}", "Cheapest first, rated 3.5★ and up", ""]
+    if not found:
+        lines.append("I couldn't find hotels for those dates 😕 Try other dates or a nearby city.")
+    for i, h in enumerate(found[:6], 1):
+        night, total = h["rate_per_night"]["extracted_lowest"], (h.get("total_rate") or {}).get("extracted_lowest")
+        stars = f" · {h['extracted_hotel_class']}-star" if h.get("extracted_hotel_class") else ""
+        site = f' · <a href="{e(h["link"], quote=True)}">website</a>' if str(h.get("link", "")).startswith("https://") else ""
+        lines += [f"<b>{i}. {night:,} {e(cur)}/night</b> · {e(h['name'][:50])}",
+                  f"     ⭐ {h.get('overall_rating', '?')} ({h.get('reviews', 0):,} reviews){stars}"
+                  + (f" · {total:,} {e(cur)} total" if total else "") + site, ""]
+    if link:
+        lines.append(f'<a href="{e(link, quote=True)}">See all and book on Google Hotels</a> (official)')
+    lines.append("🔒 I never ask for payment or card details: you book with the hotel or booking site directly.")
+    lines.append(f"Say \"1 adult\" or other dates to change it.{'' if slots.get('origin') else ' Need flights too? Say \"flights from KL\".'}")
+    return "\n".join(lines), True
 
 
 # ---------- price alerts: "alert me below 800" after a search; checked once a day (1 SerpApi search each) ----------
@@ -1332,14 +1389,14 @@ def add_alert(chat_id, slots, low, s):
         start, end = tomorrow.isoformat(), (tomorrow + timedelta(days=30)).isoformat()
     alerts = [a for a in alerts_of(chat_id) if (a["origin"], a["dest"]) != (origin, dest)]  # a new one replaces the old
     if len(alerts) >= ALERTS_PER_CUSTOMER:
-        return f"You already have {ALERTS_PER_CUSTOMER} price alerts 🔔 Send /alerts to see them, or /stopalerts to clear them."
+        return f"You already have {ALERTS_PER_CUSTOMER} price alerts 🔔 Say \"my alerts\" to see them, or \"stop alerts\" to clear them."
     alerts.append({"origin": origin, "dest": dest, "start": start, "end": end, "days": trip_days(slots),
                    "target": target, "created": date.today().isoformat(), "checked": ""})
     _save_alerts(chat_id, alerts)
     record("alert", f"new {origin}->{dest} below {target}", chat=chat_id)
     when = nice_date(start) if start == end else f"{nice_date(start)[:-5]} – {nice_date(end)}"
     return (f"🔔 Done! I'll check {origin} → {dest} ({when}) once a day for {ALERT_DAYS} days, and message you "
-            f"when it's below {target:,} {s['currency']}.\n/alerts to see your alerts · /stopalerts to stop them")
+            f"when it's below {target:,} {s['currency']}.\nSay \"my alerts\" to see them · \"stop alerts\" to stop them")
 
 
 def alerts_text(chat_id, s):
@@ -1348,7 +1405,7 @@ def alerts_text(chat_id, s):
         return "No price alerts yet 🔔 Search a trip, then say \"alert me below 800\"."
     return "🔔 Your price alerts (checked once a day):\n" + "\n".join(
         f"• {a['origin']} → {a['dest']} · {a['start']}" + (f" to {a['end']}" if a["end"] != a["start"] else "")
-        + f" · below {a['target']:,} {s['currency']}" for a in alerts) + "\n\n/stopalerts to stop them all"
+        + f" · below {a['target']:,} {s['currency']}" for a in alerts) + "\n\nSay \"stop alerts\" to stop them all"
 
 
 def check_alerts(s):
@@ -2003,7 +2060,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         found.append(run_search(query, s, prefs))
         slots["last_price"] = min((o["price"] for o in found[-1][1] if o.get("price")), default=None)
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
-        raise ValueError(f"{e} Send the corrected detail, or /reset to start over.") from None
+        raise ValueError(f"{e} Send the corrected detail, or say \"start over\".") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     slots.pop("mode", None)
     remember_home(chat_id, slots["origin"])
@@ -2015,6 +2072,10 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                 buttons["extra_rows"] = calendar_buttons(slots["origin"], slots["dest"], pick)["inline_keyboard"]
         except Exception:  # the nearby check is a bonus: never lose the main results over it
             log_error()
+    if slots.get("ret") and buttons is not None and found[-1][1]:  # a return trip: hotels for the same dates, one tap
+        city = place_label(slots["dest"]).split(" (")[0]
+        buttons["extra_rows"] = buttons.get("extra_rows", []) + [[{
+            "text": f"🏨 Hotels in {city[:20]}, same dates", "callback_data": f"h{slots['dest']}{slots['out']}{slots['ret']}"}]]
     return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
 
 
@@ -2025,6 +2086,28 @@ def not_understood(slots):
                 "\"direct only\" or a new date.")
     question = next_question(slots) if slots else None
     return f"Sorry, I didn't get that 🙏 {question}" if question else "Sorry, I didn't get that. " + HELP
+
+
+# what customers type (or tap on the menu) instead of /commands: the whole message must be just this
+WORD_COMMANDS = [("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
+                 ("/places", r"(my |saved )?places|tempat saya"), ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
+                 ("/alerts", r"(my |price )?alerts?"), ("/help", r"help|menu|tolong|commands?"),
+                 ("/reset", r"reset|start over|new search|mula semula|restart"), ("/cancel", r"cancel|batal")]
+MENU = {"keyboard": [[{"text": "🔎 New search"}, {"text": "📍 My places"}],
+                     [{"text": "🔔 My alerts"}, {"text": "🔐 Login"}, {"text": "❓ Help"}]],
+        "resize_keyboard": True, "is_persistent": True}
+
+
+def word_command(text):
+    """"my places", "📍 My places", "login" -> "/places", "/login"; "home penang" -> "/home pen"; else None."""
+    plain = re.sub(r"[^\w\s]", " ", text.lower()).strip()
+    plain = re.sub(r"\s+", " ", plain)
+    for cmd, words in WORD_COMMANDS:
+        if re.fullmatch(words, plain):
+            return cmd
+    m = re.fullmatch(r"(?:home|set home|my home is) ([a-z ]+)", plain)
+    code = m and (CITIES.get(m[1]) or (m[1].upper() if m[1].upper() in CODES else None))
+    return f"/home {code.lower()}" if code else None
 
 
 def handle(token, msg, s):
@@ -2055,6 +2138,8 @@ def handle(token, msg, s):
 
     if not text and msg.get("caption"):  # a photo with words: read the words
         text = msg["caption"].strip()
+    if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
+        text = word_command(text) or text
     if chat_id in login_steps and text.startswith("/") and text.lower() not in ("/login", "/logout", "/cancel"):
         login_steps.pop(chat_id)  # /start, /help... in the middle of a login: they changed their mind
     secret = login_steps.get(chat_id, {}).get("step") in ("password", "confirm") and text
@@ -2069,7 +2154,7 @@ def handle(token, msg, s):
         except (urllib.error.URLError, OSError):
             login_steps.pop(chat_id, None)
             log_error()
-            return send("I couldn't reach the login server 🙏 Please try /login again in a minute.")
+            return send("I couldn't reach the login server 🙏 Please say \"login\" again in a minute.")
     heard = ""
     voice = msg.get("voice") or msg.get("audio")
     if voice and not text:
@@ -2098,10 +2183,10 @@ def handle(token, msg, s):
                         "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
                         "Talk to me freely, any words or language, I'll understand 😊\n"
                         "🔒 It's free: I never ask for money or card details. You book on the official airline site.\n\n"
-                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)")
-        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}")
+                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)", reply_markup=MENU)
+        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}", reply_markup=MENU)
     if low == "/help":
-        return send(f"{HELP}\n\nYour chat ID: {chat_id}")
+        return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
     if low == "/places":
         text_, keys = places_reply(chat_id)
         return send(text_, **({"reply_markup": keys} if keys else {}))
@@ -2110,6 +2195,8 @@ def handle(token, msg, s):
     if low == "/stopalerts":
         _save_alerts(chat_id, [])
         return send("🔕 All your price alerts are stopped.")
+    if low == "/cancel":  # "cancel" with no login going on: same as starting over
+        low = "/reset"
     if low == "/reset":
         trips.pop(chat_id, None)
         return send("Okay, starting over. Where do you want to fly?")
@@ -2118,7 +2205,7 @@ def handle(token, msg, s):
         if m:
             remember_home(chat_id, m[1].upper())
             return send(f"Saved: you usually fly from {m[1].upper()}.")
-        return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Set it with /home KUL")
+        return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Change it by saying e.g. \"home KUL\"")
     typing()
     waiting = []
 
@@ -2162,8 +2249,11 @@ def handle(token, msg, s):
             reply, asked_ai = None, False
             if _ALERT_RE.search(low):  # "alert me below 800" after a search
                 reply = add_alert(chat_id, slots, low, s)
+            elif _HOTEL_RE.search(low) or (slots.get("mode") == "hotel" and got and not _FLIGHT_RE.search(low)):
+                reply, as_html = hotel_reply(chat_id, slots, s)
             elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
+                buttons["reply_markup"] = MENU
             elif not got and THANKS.fullmatch(low):
                 reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
                          if slots.get("done") or not slots else "👍 " + (next_question(slots) or ""))
@@ -2273,7 +2363,7 @@ def handle(token, msg, s):
         if login_of(chat_id).get("uid"):
             _io.submit(cloud_save, chat_id, dict(trips.get(chat_id, {})), s)
         elif offer_login(chat_id, s):
-            reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Send /login</i>"
+            reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Just say \"login\"</i>"
     else:
         reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
     _reply.say = None
@@ -2298,6 +2388,12 @@ def handle_button(token, cq, s):
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}  # keep "direct", "2 adults"...
         words = f"from {origin} to {dest} {out}" + (f" back {ret}" if ret else " one way")
         return handle(token, {"chat": {"id": chat_id}, "text": words, "from": cq.get("from")}, s)
+    hotel = re.fullmatch(r"h([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)", cq.get("data", ""))
+    if hotel:  # "hotels, same dates" under a return-trip search
+        old = trip_of(chat_id)
+        trips[chat_id] = {"dest": hotel[1], "out": hotel[2], "ret": hotel[3], "origin": old.get("origin"),
+                          **({"adults": old["adults"]} if old.get("adults") else {})}
+        return handle(token, {"chat": {"id": chat_id}, "text": "hotels", "from": cq.get("from")}, s)
     if cq.get("data", "").startswith("p:"):  # a saved place from /places
         old = trip_of(chat_id)
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}
@@ -2547,6 +2643,7 @@ Saved in <code>ai_usage.json</code>.</small></p>
 <section><h2>Customers</h2>
 <p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
 <div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
+<th>Login</th><th>Saved places</th><th>Price alerts</th>
 <th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
 <section id="brain"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
@@ -2661,6 +2758,9 @@ class Dashboard(BaseHTTPRequestHandler):
             user_rows="".join(
                 f"<tr><td>{esc(p.get('name') or '-')}</td><td>{esc('@' + p['username'] if p.get('username') else '-')}</td>"
                 f"<td>{esc(p['id'])}</td><td>{esc(homes.get(str(p['id']), '-'))}</td><td>{esc(p.get('language') or '-')}</td>"
+                f"<td>{esc(login_of(p['id']).get('email') if login_of(p['id']).get('uid') else '-')}</td>"
+                f"<td>{esc(', '.join(login_of(p['id']).get('places', [])[:4]) or '-')}</td>"
+                f"<td>{esc('; '.join(a['origin'] + '→' + a['dest'] + ' < ' + format(a['target'], ',') for a in alerts_of(p['id'])) or '-')}</td>"
                 f"<td class=\"n\">{esc(p.get('messages', 0))}</td><td>{esc(p.get('last_seen', ''))}</td>"
                 f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in load_users())
             or '<tr><td colspan="8"><small>No one yet.</small></td></tr>',

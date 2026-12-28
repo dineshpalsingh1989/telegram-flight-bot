@@ -939,7 +939,7 @@ assert "Hi" in say(1997, "/start") and 1997 not in app.login_steps, "a command i
 for i in range(3):
     say(1998, "hi")
 app.homes["1998"] = "KUL"
-assert "/login" in say(1998, "cheapest flight to china") and "/login" not in say(1998, "cheapest flight to japan")
+assert "say \"login\"" in say(1998, "cheapest flight to china") and "say \"login\"" not in say(1998, "cheapest flight to japan")
 assert not app.offer_login(1995, s)
 
 # Health panel: each key checked with free calls; red when a key is bad, so it can be swapped
@@ -1015,7 +1015,7 @@ assert "never charge you or ask for card" in app.HELP
 o = fake["other_flights"][0]
 assert 'href="https://www.flyscoot.com"' in app.details_text(o, "MYR", "https://example.test", None)
 # saved places for logged-in customers: /places buttons, a tap = that place's cheapest days
-assert "/login" in say(1999, "/places")
+assert "Say \"login\"" in say(1999, "/places")
 app._save_login(1999, {"uid": "u", "email": "a@b.c", "refresh": "r", "places": ["NRT", "China"]})
 say(1999, "/places")
 keys = sent[-1][1]["reply_markup"]["inline_keyboard"][0]
@@ -1044,6 +1044,47 @@ app._save_alerts(1999, [dict(app.alerts_of(1999)[0], end="2000-01-01")])
 app.check_alerts(dict(s, bot_token="t"))
 assert app.alerts_of(1999) == [], "a trip whose dates passed stops being watched"
 assert "stopped" in say(1999, "/stopalerts")
+
+# no slash needed: words and menu buttons work as commands; a trip sentence is never a command
+for words, cmd in (("my places", "/places"), ("📍 My places", "/places"), ("login", "/login"), ("Log in", "/login"),
+                   ("🔔 My alerts", "/alerts"), ("stop alerts", "/stopalerts"), ("start over", "/reset"),
+                   ("🔎 New search", "/reset"), ("help", "/help"), ("home penang", "/home pen"), ("cancel", "/cancel")):
+    assert app.word_command(words) == cmd, (words, app.word_command(words))
+for trip in ("login to book kl to perth", "places to visit in japan", "hotel alerts tokyo", "kl to penang"):
+    assert app.word_command(trip) is None, trip
+say(1999, "help")
+assert sent[-1][1]["reply_markup"] == app.MENU and "hotel in Tokyo" in sent[-1][1]["text"]
+assert "Starting over" in say(1999, "🔎 New search") or "starting over" in sent[-1][1]["text"]
+# hotels: "hotel in tokyo 20 to 23 jan" = cheapest good hotels; asks for what's missing; 1 SerpApi search
+hotel_data = {"search_metadata": {"google_hotels_url": "https://www.google.com/travel/search?q=Tokyo+hotels"},
+              "properties": [{"name": "Cheap Inn", "rate_per_night": {"extracted_lowest": 120}, "total_rate": {"extracted_lowest": 360},
+                              "overall_rating": 4.1, "reviews": 300, "extracted_hotel_class": 3, "link": "https://cheapinn.example"},
+                             {"name": "Few Reviews", "rate_per_night": {"extracted_lowest": 50}, "overall_rating": 4.9, "reviews": 3},
+                             {"name": "Nice Hotel", "rate_per_night": {"extracted_lowest": 200}, "overall_rating": 4.5, "reviews": 900,
+                              "link": "javascript:alert(1)"}]}
+hurls = []
+def hotel_http(url, *a, **k):
+    hurls.append(url)
+    return hotel_data
+def hsay(chat, text):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http):
+        app.handle("t", {"chat": {"id": chat}, "text": text}, s)
+    return sent[-1][1]["text"]
+assert "which dates" in hsay(1989, "any good hotel in tokyo?") and not hurls
+r = hsay(1989, "20 to 23 jan")
+assert "Hotels in Tokyo" in r and "Cheap Inn" in r and "Few Reviews" not in r and r.index("Cheap Inn") < r.index("Nice Hotel"), r
+assert 'href="https://cheapinn.example"' in r and "javascript" not in r, "only real https links"
+assert "never ask for payment" in r and len(hurls) == 1 and "engine=google_hotels" in hurls[0] and "check_out_date=2027-01-23" in hurls[0]
+assert "How many nights" in hsay(1988, "hotel kat bangkok 5 feb")
+assert "Hotels in Bangkok" in hsay(1988, "3 nights")
+# a return-trip search offers hotels for the same dates, one tap
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 1987}, "text": "kl to perth 15 jan back 20 jan"}, s)
+rows = sent[-1][1]["reply_markup"]["inline_keyboard"]
+assert rows[-1][0]["callback_data"] == "hPER2027-01-152027-01-20" and "Perth" in rows[-1][0]["text"], rows[-1]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http):
+    app.handle_button("t", {"id": "q", "data": "hPER2027-01-152027-01-20", "message": {"chat": {"id": 1987}}}, s)
+assert "Hotels in Perth" in sent[-1][1]["text"] and "5 nights" in sent[-1][1]["text"], sent[-1][1]["text"]
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
