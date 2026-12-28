@@ -1384,7 +1384,7 @@ def hotel_reply(chat_id, slots, s):
     if link:
         lines.append(f'<a href="{e(link, quote=True)}">See all and book on Google Hotels</a> (official)')
     lines.append("🔒 I never ask for payment or card details: you book with the hotel or booking site directly.")
-    lines.append(f"Say \"1 adult\" or other dates to change it.{'' if slots.get('origin') else ' Need flights too? Say \"flights from KL\".'}")
+    lines.append("Say \"1 adult\" or other dates to change it." + ("" if slots.get("origin") else ' Need flights too? Say "flights from KL".'))
     return "\n".join(lines), True
 
 

@@ -307,16 +307,22 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `ai_usage.json` | Gemini requests and tokens per model, per day |
 | `users/<id>/login.json` | A logged-in customer's email, Firebase id and login token (never the password) |
 
-## Run it 24/7 on a server
+## Run it 24/7 on a Raspberry Pi or a server
 
-The bot stops when this PC sleeps. To keep it running, use a small Linux server (Google Cloud's free e2-micro, or any VPS):
+The bot stops when this PC sleeps. To keep it running, use a Raspberry Pi at home (Pi 3, 4 or 5 with **Raspberry Pi OS 64-bit**) or a small Linux server (Google Cloud's free e2-micro, or any VPS). It needs Python 3.11 or newer, which Raspberry Pi OS already has.
 
 ```bash
 git clone https://github.com/dineshpalsingh1989/telegram-flight-bot.git && cd telegram-flight-bot
 bash deploy/setup.sh
 ```
 
-Then copy your private files (`settings.json`, `homes.json`, `brain/`, `users/`) into that folder and run `sudo systemctl restart flightbot`. Stop the bot on your PC first: two copies fight over Telegram messages. The dashboard stays private on the server: open it through `ssh -L 8000:127.0.0.1:8000 <server>`.
+Then copy your private files from the bot folder on your PC (PowerShell; Windows has `scp` built in):
+
+```powershell
+scp -r settings.json homes.json ai_usage.json brain users logs pi@raspberrypi.local:~/telegram-flight-bot/
+```
+
+On the Pi run `sudo systemctl restart flightbot`. **Stop the bot on your PC first**: two copies fight over Telegram messages. The bot starts by itself when the Pi powers on, restarts if it crashes, and uses Malaysia time for its daytime-only messages. Logs: `journalctl -u flightbot -f`. The dashboard stays private on the Pi: from your PC run `ssh -L 8000:127.0.0.1:8000 pi@raspberrypi.local` and open http://127.0.0.1:8000. To update later: `git pull && sudo systemctl restart flightbot`.
 
 ## Safeguards
 
