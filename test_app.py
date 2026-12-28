@@ -714,6 +714,9 @@ assert u("fly to bangkok on january fifth")["out"].endswith("-01-05") and u("5th
 assert "out" not in u("first class to tokyo"), "an ordinal only counts next to a month"
 assert u("kl to seoul south korea") == {"origin": "KUL", "dest": "ICN"}, "korea inside south korea is one place"
 assert u("to the philippines")["dest"] == "MNL" and u("uk")["dest"] == "LHR" and u("maldives")["dest"] == "MLE"
+assert u("kl to perth australia") == {"origin": "KUL", "dest": "PER"}, "the city's country is not a second place (was from SYD)"
+assert [u(f"kl to {x}")["dest"] for x in ("kelantan", "pahang", "jepang", "singapura", "macau")] == ["KBR", "KUA", "NRT", "SIN", "MFM"], \
+    "not Kuantan, Pohang, Sepang, nothing, Macas"
 
 # what the human-style tester found (tests/human/play.py); today in u() = Mon 7 Dec 2026
 done = lambda d: dict(d, done=True)
@@ -731,6 +734,13 @@ assert "out" not in u("1st class to perth") and "out" not in u("at 10.12")
 assert u("kl to perth 2027-01-05")["out"] == "2027-01-05" and u("10-12 jan") == {"out": "2027-01-10", "ret": "2027-01-12"}
 assert u("kl to perth in 2 weeks")["out"] == "2026-12-21" and "days" not in u("kl to perth in 2 weeks")
 assert (u("kl to perth next week")["flex_from"], u("kl to perth next week")["flex_to"]) == ("2026-12-14", "2026-12-20")
+assert u("kl ke penang jumaat minggu depan")["out"] == "2026-12-18" and u("friday next week")["out"] == "2026-12-18"
+assert u("kl to perth 15 jan, go back on friday")["ret"] == "2027-01-22", "go back friday = after departure"
+sl = done(u("kl to bali 18 feb back 22 feb")); app.understand("actually make it friday", sl, T)
+assert sl["out"] == "2027-02-19", "that trip's friday, not this week's (a 1-year trip)"
+assert u("kl to tokyo 20 jan 3d2n")["ret"] == "2027-01-22"
+sl = done(u("kl to perth 15 jan one way")); app.understand("cheapest", sl, T)
+assert sl["flex_from"] == "2027-01-08", "cheapest after a search = the days around it, not 'didn't get that'"
 assert u("nak pergi jepun bulan depan")["flex_from"] == "2027-01-01" and u("nak pergi jepun bulan depan")["dest"] == "NRT"
 assert u("kl to perth jan 2027")["flex_to"] == "2027-01-31" and "flex_from" not in u("i may go to perth")
 assert u("kl to bali next weekend")["out"] == "2026-12-18" and u("kl to bali this weekend")["out"] == "2026-12-11"
@@ -845,6 +855,21 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
     app.handle("t", {"chat": {"id": 994}, "text": "最便宜 中国"}, s)
 assert "Cheapest places to fly in China" in sent[-1][1]["text"], sent[-1][1]["text"]
 app.forget("中国")
+assert not app._agrees("weekend", app.TripAI(depart_date="2027-03-10"), {}, T), "raya (March) is not 'weekend'"
+assert app._agrees("weekend", app.TripAI(depart_date="2026-12-11"), {}, T)
+# a new customer (no home): "cheapest to china" -> "kl" still shows China; "from malaysia" is where they are, not the trip;
+# "ke mana murah" is anywhere, not an unknown place "mana"; "2 pax" after Japan's cities stays in Japan
+app.homes.pop("995", None)
+for chat, msgs, want in ((995, ["cheapest flight to china", "kl"], "Cheapest places to fly in China"),
+                         (996, ["cheapest flight from malaysia to japan"], "Cheapest places to fly in Japan"),
+                         (997, ["nak pergi ke mana yang murah"], "Cheapest places to fly</b>"),
+                         (998, ["cheapest flight to japan", "2 pax"], "Cheapest places to fly in Japan")):
+    if chat != 995:
+        app.homes[str(chat)] = "KUL"
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=by_engine5):
+        for m in msgs:
+            app.handle("t", {"chat": {"id": chat}, "text": m}, s)
+    assert want in sent[-1][1]["text"], (msgs, sent[-1][1]["text"])
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

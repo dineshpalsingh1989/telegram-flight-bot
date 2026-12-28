@@ -432,6 +432,11 @@ CITIES = {  # name people type -> airport code; checked first, matched anywhere 
     "filipina": "MNL", "kemboja": "PNH", "sabah": "BKI", "sarawak": "KCH", "klia2": "KUL", "hatyai": "HDY",
     "hat yai": "HDY", "hokkaido": "CTS", "sapporo": "CTS", "lombok": "LOP", "jogja": "YIA", "yogyakarta": "YIA",
     "bandung": "BDO", "da nang": "DAD", "danang": "DAD",
+    # Malay/Indonesian names and states: without them the typo fixer picks a wrong airport
+    # (jepang -> Sepang KUL, pahang -> Pohang KPO, kelantan -> Kuantan, macau -> Macas XMS)
+    "cina": "PEK", "jepang": "NRT", "singapura": "SIN", "johor": "JHB", "melaka": "MKZ", "kelantan": "KBR",
+    "terengganu": "TGG", "pahang": "KUA", "kedah": "AOR", "selangor": "KUL", "macau": "MFM", "nagoya": "NGO",
+    "okinawa": "OKA", "jeju": "CJU",
     "penang": "PEN", "pulau pinang": "PEN", "langkawi": "LGK", "kota kinabalu": "BKI", "kk": "BKI",
     "kuching": "KCH", "johor bahru": "JHB", "jb": "JHB", "singapore": "SIN", "alor setar": "AOR",
     "kota bharu": "KBR", "kuala terengganu": "TGG", "kuantan": "KUA", "ipoh": "IPH", "miri": "MYY",
@@ -525,6 +530,7 @@ def _day_this_or_next_month(m, today):
 def _normalize_dates(low, today):
     """Write odd date forms the way _DATE_RE reads them: "fifth of jan", "20dec", "20-12", "20hb", "the 20th"."""
     low = _ordinals(low)
+    low = re.sub(r"\b\d{1,2}\s?d\s?(\d{1,2})\s?n\b", r"\1 nights", low)  # "3d2n" (3 days 2 nights) = back 2 days later
     low = re.sub(r"\b(\d{1,2})(?=" + _MON + ")", r"\1 ", low)  # "20dec"
     low = re.sub(r"(?<!rm)(?<!rm )(?<![$.\d/-])\b(\d{2})-(\d{2})\b(?![./-]?\d)(?!\s+(?:of\s+)?" + _MON + ")",
                  lambda m: f"{m[1]}/{m[2]}" if 0 < int(m[1]) <= 31 and 0 < int(m[2]) <= 12 else m[0], low)  # "20-12"
@@ -637,7 +643,9 @@ def _places(text, low):
                 break
     kept, reach = [], -1
     for pos in sorted(found):
-        if pos >= reach:  # "korea" inside "south korea" is the same place, not a second one
+        if kept and kept[-1][2] and pos >= reach and low[pos:found[pos][1]] in COUNTRY_IDS and not low[reach:pos].strip(" ,"):
+            reach = found[pos][1]  # "to perth australia": the city's country, not a second place (was: from Sydney)
+        elif pos >= reach:  # "korea" inside "south korea" is the same place, not a second one
             kept.append((pos, found[pos][0], _cue(low, pos, found[pos][1])))
             reach = found[pos][1]
     return kept
@@ -713,8 +721,12 @@ def understand(text, slots, today=None):
         back = re.search(r"\b(return|returning|back|balik|pulang)\b", before)
         try:
             ds = _dates_from(m, today)
-            if m["wd"] and "out" in slots and not going and (back or not slots.get("done")):
-                ds = [_next_weekday(m["wd"], date.fromisoformat(slots["out"]))]  # "back thursday" = after departure
+            if m["wd"] and re.search(r"\b(next week|minggu depan)\b", low):  # "jumaat minggu depan": not this week's
+                ds = [_next_weekday(m["wd"], today + timedelta(days=6 - today.weekday()))]
+            elif m["wd"] and "out" in slots and (back or not going and not slots.get("done")):
+                ds = [_next_weekday(m["wd"], date.fromisoformat(slots["out"]))]  # "(go) back thursday" = after departure
+            elif m["wd"] and going and "out" in slots:  # "make it friday" for a trip months away: that week's friday
+                ds = [max(ds[0], _next_weekday(m["wd"], date.fromisoformat(slots["out"]) - timedelta(days=4)))]
         except (ValueError, KeyError):
             continue
         for i, d in enumerate(ds):
@@ -770,7 +782,10 @@ def understand(text, slots, today=None):
     elif _ROUND_RE.search(low):  # "both ways", "round trip", "pergi balik"
         slots["roundtrip"], got = True, True
         slots.pop("oneway", None)
-    if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and "out" not in slots):
+    # "cheapest" after a search too: the days around it, or "next month" (it used to say "didn't get that");
+    # not a plain "cheap" there ("ok cheap, thanks" must not pay for a search)
+    after = slots.get("done") and re.search(r"\b(cheapest|lowest|termurah|paling murah)\b", low)
+    if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and ("out" not in slots or after)):
         month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
         when = None if month else _period(low, today) or (None, None)  # "cheapest next month"
         flex_range(slots, today, month=_month(month[1]) if month else None, start=when and when[0], end=when and when[1])
@@ -1267,13 +1282,19 @@ def _agrees(means, t, slots, today):
     offsets = {"today": 0, "tomorrow": 1, "lusa": 2}
     if m in offsets:
         return (today + timedelta(days=offsets[m])).isoformat() in (t.depart_date, t.return_date)
+    if m == "weekend":  # a Fri-Sun in the next 2 weeks, so "raya" (a date in March) is not learned as "weekend"
+        try:
+            d = date.fromisoformat(t.depart_date)
+            return d.weekday() >= 4 and 0 <= (d - today).days < 14
+        except (TypeError, ValueError):
+            return False
     if re.fullmatch(r"\d{1,2} days", m):
         try:
             return (date.fromisoformat(t.return_date) - date.fromisoformat(t.depart_date)).days == int(m.split()[0])
         except (TypeError, ValueError):
             return False
     checks = {"ignore": True, "cheapest": t.cheapest_dates, "round trip": t.round_trip, "one way": t.one_way, "direct": t.direct_only, "back": t.return_date, "to": t.destination,
-              "from": t.origin, "weekend": t.depart_date, "morning": t.time_of_day == "morning",
+              "from": t.origin, "morning": t.time_of_day == "morning",
               "afternoon": t.time_of_day == "afternoon", "evening": t.time_of_day == "evening"}
     if m in checks:
         return bool(checks[m])
@@ -1379,7 +1400,7 @@ _MY_AIRPORTS = {"KUL", "PEN", "BKI", "KCH", "LGK", "JHB", "AOR", "KBR", "TGG", "
 # a country typed with no date ("how about china", "around japan"): its cheapest cities, not just its main airport.
 # Google's country ids (Wikidata Freebase ids, checked Dec 2026)
 COUNTRY_IDS = {
-    "china": "/m/0d05w3", "cina": "/m/0d05w3", "japan": "/m/03_3d", "jepun": "/m/03_3d", "korea": "/m/06qd3",
+    "china": "/m/0d05w3", "cina": "/m/0d05w3", "japan": "/m/03_3d", "jepun": "/m/03_3d", "jepang": "/m/03_3d", "korea": "/m/06qd3",
     "south korea": "/m/06qd3", "korea selatan": "/m/06qd3", "thailand": "/m/07f1x", "vietnam": "/m/01crd5",
     "indonesia": "/m/03ryn", "philippines": "/m/05v8c", "filipina": "/m/05v8c", "cambodia": "/m/01xbgx",
     "kemboja": "/m/01xbgx", "myanmar": "/m/04xn_", "laos": "/m/04hhv", "taiwan": "/m/06f32", "india": "/m/03rk0",
@@ -1515,7 +1536,8 @@ def promo_reply(chat_id, slots, s, buttons):
     # the next 6 months, 2 months per SerpApi call (its limit), side by side: which month is cheapest
     fares = [_io.submit(calendar, origin, dest, (tomorrow + timedelta(days=60 * i)).isoformat(),
                         (tomorrow + timedelta(days=60 * i + 59)).isoformat(), s, prefs, stay) for i in range(3)] if dest else []
-    area = None if dest else slots.pop("area", None)  # "how about china": that country's cities
+    area = None if dest else slots.pop("area", None) or slots.get("last_area")  # "how about china": that country's cities
+    slots["last_area"] = area  # so "2 pax" or "direct" next redoes China, not the whole world
     english = area and next(k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[area])  # jepun -> japan
     where = english and (english.title() if len(english) > 3 else english.upper())
     places = None if dest else _io.submit(explore, origin, s, area)  # no place in mind: where is it cheap to go?
@@ -1732,8 +1754,8 @@ def handle(token, msg, s):
                 trip_words = _DATE_RE.search(low) or any(cue == "dest" for _, _, cue in here)  # "perth 8 dec" is a trip
                 if len({code for _, code, _ in here}) == 1 and not PROMO_RE.search(low) and not trip_words:
                     remember_home(chat_id, here[0][1])
-                    if slots.get("mode") == "promo":  # they asked for deals: show them now
-                        trips[chat_id] = slots = {"origin": here[0][1], "mode": "promo"}
+                    if slots.get("mode") == "promo":  # they asked for deals: show them now (keep "to bali" / "china")
+                        slots["origin"] = here[0][1]
                     else:
                         trips[chat_id] = {}
                         return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
@@ -1746,7 +1768,7 @@ def handle(token, msg, s):
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
             missed_place = unexplained_foreign(text)
             unknown_word = None
-            if "dest" not in slots:  # "to hokkaido": a place the brain doesn't know (yet)
+            if "dest" not in slots and not _ANYWHERE_RE.search(low):  # "to hokkaido": a place the brain doesn't know (yet)
                 w = re.search(r"\b(?:to|ke|pergi)\s+([a-z]{4,})\b", low)
                 if w and w[1] not in _NOT_PLACES and not _DATE_RE.fullmatch(w[1]) and w[1] not in MEANINGS:
                     unknown_word = w[1]
@@ -1787,7 +1809,8 @@ def handle(token, msg, s):
             anywhere = slots.pop("anywhere", False) or (  # Gemini or the free brain: no place in mind
                 _ANYWHERE_RE.search(low) and not _places(apply_brain(text), apply_brain(text).lower()))
             low_b = apply_brain(text).lower()  # learned words too: "中国" counts as china
-            country = _COUNTRY_RE.search(low_b)  # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart
+            # not "jepun mahal, cari lain" (anywhere else): Gemini tells those apart; not "from malaysia" (where they are)
+            country = next((c for c in _COUNTRY_RE.finditer(low_b) if _cue(low_b, c.start(), c.end()) != "origin"), None)
             area = slots.pop("area", None) or (country and not anywhere and country[1])
             # "cheapest to china" with no date: the country's cheapest cities, not the next 30 days to Beijing
             cheap_only = (_CHEAP_RE.search(low_b) and not _DATE_RE.search(low) and not re.search(r"\b" + _MON, low)
@@ -1802,7 +1825,7 @@ def handle(token, msg, s):
             if reply is None and anywhere and not _DATE_RE.search(low):  # "promo other places", "where can I fly cheap"
                 if slots.get("dest"):
                     slots["skip"] = slots["dest"]  # "other places" = not the one we just showed
-                for key in ("dest", "out", "ret", "days", "roundtrip", "oneway", "flex_from", "flex_to", "flex_range"):
+                for key in ("dest", "out", "ret", "days", "roundtrip", "oneway", "flex_from", "flex_to", "flex_range", "last_area"):
                     slots.pop(key, None)
                 slots["abroad"] = slots.get("abroad") or bool(_ABROAD_RE.search(low))
                 reply, as_html = promo_reply(chat_id, slots, s, buttons)
@@ -1824,7 +1847,7 @@ def handle(token, msg, s):
                                        "next": "same question again: Gemini " + ("understood" if got2 else "couldn't tell")})
                     del unknown[50:]
                     if got2 and slots.pop("anywhere", False):  # "somewhere else lah": the cheapest places
-                        slots.pop("dest", None)
+                        slots.pop("dest", None), slots.pop("last_area", None)
                         reply, as_html = promo_reply(chat_id, slots, s, buttons)
                     elif got2:
                         reply, as_html = trip_search(chat_id, slots, s, found, buttons)
