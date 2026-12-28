@@ -26,7 +26,8 @@ DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results"
             "nearby_days": True,  # nearby_days: also compare the days around each search (+1 SerpApi search)
             "ai_always": False,  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
             "firebase_api_key": "", "firebase_db_url": "",
-            "travelpayouts_token": ""}  # optional: price alerts screened free with recent Aviasales prices  # optional /login: customers' places saved in Firebase
+            "travelpayouts_token": "",
+            "owner_chat_id": ""}  # your own Telegram chat ID: the watchdog (deploy/watchdog.py) messages you there  # optional: price alerts screened free with recent Aviasales prices  # optional /login: customers' places saved in Firebase
 GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier limits, checked Dec 2026
     ("auto", "Auto - easy messages to Flash-Lite, hard ones to Gemini 4; switches when one hits its limit"),
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
@@ -3282,6 +3283,7 @@ bell(); setInterval(bell, 30000);
 <div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
 <div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
 <div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
+<div class="f"><label for="ow">Your Telegram chat ID (watchdog alerts)</label><input id="ow" name="owner_chat_id" value="{owner_chat_id}"><small>The watchdog on the Pi messages you here if the bot stops, lags, or leaves a customer waiting. Send "help" to the bot to see your chat ID.</small></div>
 <div class="f"><label for="tp">Travelpayouts token (optional, free)</label><input id="tp" name="travelpayouts_token" type="password" value="{travelpayouts_token}"><small>travelpayouts.com → Profile → API token. Price alerts are checked free with recent Aviasales prices; SerpApi only confirms a drop.</small></div>
 <div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
 <div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>

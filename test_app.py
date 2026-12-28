@@ -1392,6 +1392,57 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
 page = app.user_page("2301", "sent")
 assert 'action="/send"' in page and 'action="/retry"' in page and "✅ Sent." in page
 
+# the watchdog on the Pi: a frozen bot is restarted, a customer left waiting gets answered again, the owner is told
+import importlib.util, tempfile as _tf
+_spec = importlib.util.spec_from_file_location("watchdog", Path(__file__).with_name("deploy") / "watchdog.py")
+wd = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(wd)
+home = Path(_tf.mkdtemp())
+(home / "logs").mkdir()
+(home / "settings.json").write_text(json.dumps({"bot_token": "T", "owner_chat_id": "42"}), "utf-8")
+now = wd.stamp("2027-01-10 12:00:00")
+def chat(cid, *lines, name="Zatul"):
+    (home / "users" / cid).mkdir(parents=True, exist_ok=True)
+    (home / "users" / cid / "profile.json").write_text(json.dumps({"name": name}), "utf-8")
+    (home / "users" / cid / "chat.jsonl").write_text("".join(json.dumps({"time": tm, "who": w, "text": x}) + "\n"
+                                                         for tm, w, x in lines), "utf-8")
+chat("1", ("2027-01-10 11:55:00", "user", "kl to tokyo"))  # no reply for 5 min
+chat("2", ("2027-01-10 11:54:00", "user", "higher budget is fine"),
+     ("2027-01-10 11:54:03", "bot", "Awesome! Let me check those flights for you again ✈️"), name="AS")  # promised, nothing came
+chat("3", ("2027-01-10 11:59:30", "user", "hi"))  # only 30 s: not yet
+chat("4", ("2027-01-10 11:52:00", "user", "perth"), ("2027-01-10 11:53:30", "bot", "Here are flights..."),
+     ("2027-01-10 11:54:00", "user", "bali"), ("2027-01-10 11:55:20", "bot", "Here..."))  # answered, but slowly
+(home / "logs" / "events.jsonl").write_text("", "utf-8")
+told, posted, restarts, pending = [], [], [], [0]
+def fake_wd_tg(token, method, **kw):
+    if method == "sendMessage":
+        told.append(kw)
+    return {"result": {"pending_update_count": pending[0]}}
+def fake_http(url, form=None, timeout=15):
+    if url.endswith("/bell") and down[0]:
+        raise OSError("timed out")
+    posted.append((url, form))
+    return b"{}"
+down = [False]
+msgs = wd.check(home, now, fake_wd_tg, fake_http, lambda: restarts.append(1))
+assert len([m for m in msgs if m.startswith("⏳")]) == 2 and not restarts, msgs
+assert any("Zatul got no reply" in m for m in msgs) and any("AS was told" in m and "Let me check" in m for m in msgs)
+assert sorted(f["id"] for u, f in posted if u.endswith("/retry")) == ["1", "2"], posted
+assert any(m.startswith("🐢") for m in msgs) and told[0]["chat_id"] == "42" and told[0]["text"].startswith("🐕")
+assert not wd.check(home, now + 60, fake_wd_tg, fake_http, lambda: restarts.append(1)), "each problem is told once"
+chat("1", ("2027-01-10 11:58:00", "user", "kl to tokyo"))  # still stuck after answering again: a person should look
+assert "please reply from the dashboard" in wd.check(home, now + 120, fake_wd_tg, fake_http, lambda: 0)[0]
+down[0] = True
+assert "restarted it" in wd.check(home, now + 200, fake_wd_tg, fake_http, lambda: restarts.append(1))[0] and restarts
+down[0], pending[0] = False, 3
+wd.check(home, now + 300, fake_wd_tg, fake_http, lambda: restarts.append(1))
+assert len(restarts) == 1, "messages waiting: give the bot a few minutes first"
+assert "waiting unread" in wd.check(home, now + 500, fake_wd_tg, fake_http, lambda: restarts.append(1))[0] and len(restarts) == 2
+pending[0] = 0
+with open(home / "logs" / "events.jsonl", "a", encoding="utf-8") as f:
+    f.write(json.dumps({"time": "x", "kind": "error", "text": "Traceback...\nKeyError: 'price'"}) + "\n")
+assert "KeyError: 'price'" in wd.check(home, now + 600, fake_wd_tg, fake_http, lambda: 0)[0]
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")
