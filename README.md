@@ -13,7 +13,7 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 
 1. **Whole countries and regions.** "cheapest flight to China", "murah ke jepun" or "cheapest to Europe" shows that country's (or Europe's) cheapest cities. "cheap", "murah" and typos like "chepest" work too.
 2. **Hotels.** "hotel in Tokyo 20 to 23 Jan" shows the cheapest hotels rated 3.5★+ with real reviews. Return-flight results get a "🏨 Hotels, same dates" button.
-3. **Trip planner (BETA).** "plan 4 days in Tokyo" gets a day-by-day plan (morning, afternoon, evening, getting around, a halal food idea).
+3. **Trip planner (BETA).** "plan 4 days in Tokyo" gets a day-by-day plan (morning, afternoon, evening, getting around, a halal food idea). Once the dates are chosen, return flights and hotels show **🏨 Hotels** and **🗺️ Plan my trip** buttons, and every plan can be downloaded as a **PDF** or **Word** file.
 4. **Price alerts.** "alert me below 800" after a search: the bot messages the customer when the price drops (checked daily for 30 days).
 5. **Holidays without AI.** "raya", "raya haji", "cny", "deepavali", "christmas", "cuti sekolah" show the cheapest days around the next one.
 6. **Each customer's currency.** "currency PHP", "prices in SGD" or "tukar mata wang ke baht": that customer's prices in their currency.
@@ -152,6 +152,8 @@ Customers see "🔎 Checking every airline…" while a search runs. The bot neve
 No slash needed: customers can just type `login`, `my places`, `my alerts`, `stop alerts`, `start over`, `help`, `home penang`, or tap the menu buttons under the chat (🔎 New search · 📍 My places · 🔔 My alerts · 🔐 Login · ❓ Help).
 
 **Trip planner (BETA):** `plan 4 days in Tokyo`, `itinerary japan 7 days` or `places to visit in Bali` gets a day-by-day plan (morning, afternoon, evening, how to get around, a halal food idea each day) written by Gemini. It uses the same free models as the rest of the bot and swaps to the next one if a model is busy or out of quota. Needs the Gemini key; 1 Gemini request, no SerpApi search.
+
+After a return-flight search the bot shows **🏨 Hotels in <city>** and **🗺️ Plan my <city> trip** for those dates, and the hotel results offer the plan too. Under each plan there are **📄 PDF file** and **📝 Word file** buttons that send the plan as a document. The Word file keeps everything; the PDF uses the built-in Helvetica font, so emojis and Asian letters are left out. The last plan is kept in memory only, so after a bot restart the buttons say the plan has expired.
 
 **Hotels:** `hotel in Tokyo 20 to 23 Jan` shows the cheapest hotels rated 3.5★+ with 20+ reviews (SerpApi Google Hotels, 1 search). A return-trip flight search also gets a "🏨 Hotels, same dates" button.
 | `/help` | Show help and your chat ID |

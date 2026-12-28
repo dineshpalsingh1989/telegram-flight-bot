@@ -1139,7 +1139,7 @@ def psay(chat, text, settings=s_ai):
 assert "needs the Gemini key" in psay(1980, "plan 3 days in tokyo", s) and not prompts
 assert "How many days in Japan" in psay(1981, "itinerary for japan pls")
 r = psay(1981, "5 days")
-assert "Japan: 5-day plan (BETA)" in r and "📍 Day 1 · Old town" in r and "**" not in r and "#" not in r, r
+assert "Japan: 5-day trip plan (BETA)" in r and "📍 Day 1 · Old town" in r and "**" not in r and "#" not in r, r
 assert "Japan, 5 days" in prompts[-1]
 assert "Where do you want to go" in psay(1982, "can you plan my trip?")
 r = psay(1983, "plan 3 days in tokyo with 2 kids, halal food")
@@ -1232,6 +1232,36 @@ with mock.patch.object(app, "SEARCHES_PER_DAY", 2):
     say(1975, "cheapest flight to japan")
     assert "Japan" in sent[-1][1]["text"], "other customers are not limited"
 app.searches_today.clear()
+
+# flights -> hotels and a trip plan for the same dates; hotels -> plan; plan -> PDF / Word and hotels
+import io, zipfile
+assert [b["callback_data"] for b in app.next_steps({"dest": "NRT", "out": "2027-01-20", "ret": "2027-01-23"})["inline_keyboard"][0]] \
+    == ["hNRT2027-01-202027-01-23", "tNRT2027-01-202027-01-23"]
+assert app.next_steps({"dest": "NRT", "out": "2027-01-20"})["inline_keyboard"] == [], "one way: nothing to plan"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 1974}, "text": "kl to perth 15 jan back 20 jan"}, s)
+assert [b["text"] for b in sent[-1][1]["reply_markup"]["inline_keyboard"][-1]] == ["🏨 Hotels in Perth", "🗺️ Plan my Perth trip"]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", side_effect=hotel_http):
+    app.handle_button("t", {"id": "q", "data": "hPER2027-01-152027-01-20", "message": {"chat": {"id": 1974}}}, s_ai)
+assert sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "tPER2027-01-152027-01-20", "hotels offer the plan"
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=fake_generate):
+    app.handle_button("t", {"id": "q", "data": "tPER2027-01-152027-01-20", "message": {"chat": {"id": 1974}}}, s_ai)
+r, keys = sent[-1][1]["text"], sent[-1][1]["reply_markup"]["inline_keyboard"]
+assert "Perth: 6-day trip plan (Fri 15 Jan - Wed 20 Jan)" in r and "PDF or Word" in r and "Perth, 6 days" in prompts[-1], r
+assert [b["callback_data"] for b in keys[0]] == ["file:pdf", "file:docx"] and keys[1][0]["callback_data"].startswith("hPER")
+files = []
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "tg_file", side_effect=lambda *a, **k: files.append(a)):
+    for kind in ("pdf", "docx"):
+        app.handle_button("t", {"id": "q", "data": f"file:{kind}", "message": {"chat": {"id": 1974}}}, s_ai)
+pdf, docx = files[0][3], files[1][3]
+assert files[0][2] == "Perth-trip-plan.pdf" and pdf.startswith(b"%PDF-1.4") and pdf.rstrip().endswith(b"%%EOF")
+assert b"Old town" in pdf and b"(Perth: 6-day trip plan" in pdf
+assert "📍 Day 1 · Old town" in zipfile.ZipFile(io.BytesIO(docx)).read("word/document.xml").decode(), "Word keeps emojis"
+assert b"\\(x\\)" in app.plan_pdf("t", "a (x) b"), "PDF special characters escaped"
+app.last_plan.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "file:pdf", "message": {"chat": {"id": 1974}}}, s_ai)
+assert "expired" in sent[-1][1]["text"]
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

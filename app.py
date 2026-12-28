@@ -1409,9 +1409,104 @@ def plan_reply(chat_id, slots, text, low, s):
     for key in ("mode", "plan_country"):
         slots.pop(key, None)
     record("plan", f"{place} {days} days", chat=chat_id)
-    return (f"🗺️ {place}: {days}-day plan (BETA)\n\n{plan}\n\n"
+    title = f"{place}: {days}-day trip plan" + (f" ({nice_date(slots['out'])[:-5]} - {nice_date(slots['ret'])[:-5]})"
+                                                 if slots.get("out") and slots.get("ret") else "")
+    last_plan[chat_id] = (title, plan)
+    return (f"🗺️ {title} (BETA)\n\n{plan}\n\n"
             "🧪 BETA: made by AI, so check opening hours and tickets before you go.\n"
+            "📄 Want it as a file to keep or share? Tap PDF or Word below 👇\n"
             f"Next: say \"cheapest flight to {place}\" or \"hotel in {place} 20 to 23 Jan\" ✈️🏨"), False
+
+
+def next_steps(slots, skip=""):
+    """Buttons for the same trip: hotels for these dates, a day-by-day plan (BETA). skip "h" or "t"."""
+    if not (slots.get("dest") and slots.get("out") and slots.get("ret")):
+        return {"inline_keyboard": []}
+    city, dates = place_label(slots["dest"]).split(" (")[0][:16], f"{slots['dest']}{slots['out']}{slots['ret']}"
+    row = [b for b in ({"text": f"🏨 Hotels in {city}", "callback_data": "h" + dates},
+                       {"text": f"🗺️ Plan my {city} trip", "callback_data": "t" + dates}) if b["callback_data"][0] != skip]
+    return {"inline_keyboard": [row]}
+
+
+# ---------- the plan as a file: PDF or Word, sent in the chat ----------
+last_plan = {}  # chat id -> (title, plan text); shortcut: in memory, "ask again" after a restart
+
+
+def plan_docx(title, text):
+    """A Word file (any language, emojis too) built with the standard library: a .docx is a zip of XML."""
+    import io, zipfile
+    from xml.sax.saxutils import escape
+    para = lambda line, bold=False, size=22: (
+        f'<w:p><w:r><w:rPr>{"<w:b/>" if bold else ""}<w:sz w:val="{size}"/></w:rPr>'
+        f'<w:t xml:space="preserve">{escape(line)}</w:t></w:r></w:p>')
+    body = para(title, True, 36) + "".join(para(l, l.startswith("📍"), 24 if l.startswith("📍") else 22)
+                                            for l in text.splitlines())
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" '
+                   'ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", '<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+                   f"<w:body>{body}</w:body></w:document>")
+    return buf.getvalue()
+
+
+def plan_pdf(title, text):
+    """A simple A4 PDF built with the standard library. Its built-in font has no emojis or Asian letters, so those
+    are left out (the Word file keeps everything)."""
+    def clean(line):  # keep what the PDF font can draw, escape PDF's special characters
+        line = line.encode("cp1252", "ignore").decode("cp1252").strip()
+        return line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    import textwrap
+    rows = [("F2", 16, clean(title)), ("F1", 11, "")]
+    for line in text.splitlines():
+        bold = line.lstrip().startswith(("📍", "Day"))
+        if bold and len(rows) > 2:
+            rows.append(("F1", 11, ""))  # a gap before each day
+        for part in textwrap.wrap(clean(line), 92) or [""]:
+            rows.append(("F2" if bold else "F1", 11, part))
+    pages = [rows[i:i + 52] for i in range(0, len(rows), 52)]
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", None,
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"]
+    kids = []
+    for page in pages:
+        y, lines = 800, []
+        for font, size, words in page:
+            lines.append(f"BT /{font} {size} Tf 50 {y} Td ({words}) Tj ET")
+            y -= 15 if size < 16 else 24
+        stream = "\n".join(lines).encode("cp1252")
+        objs.append(b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream")
+        objs.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents {len(objs)} 0 R "
+                    "/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> >>")
+        kids.append(f"{len(objs)} 0 R")
+    objs[1] = f"<< /Type /Pages /Kids [{' '.join(kids)}] /Count {len(kids)} >>"
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + (o if isinstance(o, bytes) else o.encode("cp1252")) + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += "".join(f"{o:010d} 00000 n \n" for o in offsets).encode()
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    return bytes(out)
+
+
+def tg_file(token, chat_id, name, data, caption=""):
+    """Send a file into the chat (Telegram sendDocument needs a multipart upload)."""
+    boundary = "----flightbot" + os.urandom(8).hex()
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n{chat_id}\r\n',
+             f'--{boundary}\r\nContent-Disposition: form-data; name="caption"\r\n\r\n{caption}\r\n',
+             f'--{boundary}\r\nContent-Disposition: form-data; name="document"; filename="{name}"\r\n'
+             "Content-Type: application/octet-stream\r\n\r\n"]
+    body = "".join(parts).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(f"https://api.telegram.org/bot{token}/sendDocument", data=body,
+                                 headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read())["result"]
 
 
 # ---------- price alerts: "alert me below 800" after a search; checked once a day (1 SerpApi search each) ----------
@@ -2199,10 +2294,8 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                 buttons["extra_rows"] = calendar_buttons(slots["origin"], slots["dest"], pick)["inline_keyboard"]
         except Exception:  # the nearby check is a bonus: never lose the main results over it
             log_error()
-    if slots.get("ret") and buttons is not None and found[-1][1]:  # a return trip: hotels for the same dates, one tap
-        city = place_label(slots["dest"]).split(" (")[0]
-        buttons["extra_rows"] = buttons.get("extra_rows", []) + [[{
-            "text": f"🏨 Hotels in {city[:20]}, same dates", "callback_data": f"h{slots['dest']}{slots['out']}{slots['ret']}"}]]
+    if slots.get("ret") and buttons is not None and found[-1][1]:  # a return trip: hotels and a plan, one tap each
+        buttons["extra_rows"] = buttons.get("extra_rows", []) + next_steps(slots)["inline_keyboard"]
     return html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else ""), True
 
 
@@ -2428,8 +2521,14 @@ def handle(token, msg, s):
                 reply = add_alert(chat_id, slots, low, s)
             elif _HOTEL_RE.search(low) or (slots.get("mode") == "hotel" and got and not _FLIGHT_RE.search(low)):
                 reply, as_html = hotel_reply(chat_id, slots, s)
+                if slots.get("done"):  # hotels shown: offer the trip plan for the same dates
+                    buttons["reply_markup"] = next_steps(slots, skip="h")
             elif _PLAN_RE.search(low) or (slots.get("mode") == "plan" and got and not _FLIGHT_RE.search(low)):
                 reply, as_html = plan_reply(chat_id, slots, text, low, s)
+                if chat_id in last_plan and "mode" not in slots:  # plan shown: as a file, and hotels for the dates
+                    buttons["reply_markup"] = {"inline_keyboard": [[{"text": "📄 PDF", "callback_data": "file:pdf"},
+                                                                    {"text": "📝 Word", "callback_data": "file:docx"}]]
+                                                                  + next_steps(slots, skip="t")["inline_keyboard"]}
             elif not got and GREETING.fullmatch(low):
                 reply = "Hi! " + HELP
                 buttons["reply_markup"] = MENU
@@ -2573,6 +2672,21 @@ def handle_button(token, cq, s):
         trips[chat_id] = {"dest": hotel[1], "out": hotel[2], "ret": hotel[3], "origin": old.get("origin"),
                           **({"adults": old["adults"]} if old.get("adults") else {})}
         return handle(token, {"chat": {"id": chat_id}, "text": "hotels", "from": cq.get("from")}, s)
+    trip = re.fullmatch(r"t([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)", cq.get("data", ""))
+    if trip:  # "plan my trip" under flights or hotels: a day-by-day plan for those dates
+        old = trip_of(chat_id)
+        trips[chat_id] = {"dest": trip[1], "out": trip[2], "ret": trip[3], "origin": old.get("origin"),
+                          **{k: old[k] for k in ("adults", "children") if old.get(k)}}
+        return handle(token, {"chat": {"id": chat_id}, "text": "plan my trip", "from": cq.get("from")}, s)
+    if cq.get("data", "") in ("file:pdf", "file:docx"):
+        if chat_id not in last_plan:
+            return tg(token, "sendMessage", chat_id=chat_id, text="That plan has expired 🙏 Ask me again, e.g. \"plan 4 days in Tokyo\".")
+        title, plan = last_plan[chat_id]
+        kind = cq["data"][5:]
+        data = plan_pdf(title, plan) if kind == "pdf" else plan_docx(title, plan)
+        name = re.sub(r"[^\w-]+", "-", title.split(":")[0]).strip("-") + f"-trip-plan.{kind}"
+        record("plan", f"sent as {kind}", chat=chat_id)
+        return tg_file(token, chat_id, name, data, "🗺️ " + title + " · BETA, made by AI: check before you go")
     if cq.get("data", "").startswith("p:"):  # a saved place from /places
         old = trip_of(chat_id)
         trips[chat_id] = {k: old[k] for k in PREF_KEYS if k in old}
