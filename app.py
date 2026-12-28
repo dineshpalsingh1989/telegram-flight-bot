@@ -1754,6 +1754,35 @@ def alert_every(left):
     return 1 if left is None or left >= 100 else 3 if left >= ALERT_RESERVE else None
 
 
+def today_rows():
+    """The Today panel: how much each feature was used today, counted from logs/events.jsonl."""
+    day, kinds, last_of = time.strftime("%Y-%m-%d"), {}, {}
+    try:
+        for line in LOG_FILE.read_text("utf-8").splitlines()[-5000:]:
+            e = json.loads(line)
+            if e.get("time", "").startswith(day):
+                kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
+                last_of[e["kind"]] = e.get("text", "")
+    except (OSError, ValueError):
+        pass
+    deals = [p for p in load_users() if p.get("deals")]
+    regions = {}
+    for p in deals:
+        for r in p["deals"]:
+            regions[r] = regions.get(r, 0) + 1
+    rows = [("🔎 SerpApi searches", kinds.get("serpapi", 0), "flights, calendars, explore, hotels, web sales"),
+            ("💬 Questions answered (no new search)", kinds.get("answered", 0), last_of.get("answered", "")),
+            ("📱 Flights pages sent", kinds.get("flights page", 0), last_of.get("flights page", "")),
+            ("🎁 Promo fares shown", kinds.get("promo", 0), last_of.get("promo", "")),
+            ("💰 Hotel price comparisons", kinds.get("hotel", 0), last_of.get("hotel", "")),
+            ("🔔 Price alert events", kinds.get("alert", 0), last_of.get("alert", "")),
+            ("🎁 Deal alerts", f"{len(deals)} customers",
+             ", ".join(f"{_REGION_NAME.get(r, r)} {n}" for r, n in sorted(regions.items(), key=lambda x: -x[1])) or "nobody yet"),
+            ("🌐 Network blips (Telegram)", kinds.get("network", 0), "dropped connections, retried by themselves")]
+    return "".join(f"<tr><td>{html.escape(a)}</td><td>{html.escape(str(b))}</td><td><small>{html.escape(str(c)[:160])}</small></td></tr>"
+                   for a, b, c in rows)
+
+
 def watchdog_row():
     """The Pi's watchdog (deploy/watchdog.py): when it last checked, and what it found lately."""
     f = LOG_FILE.with_name("watchdog.json")
@@ -1801,7 +1830,8 @@ def check_alerts(s, left=None):
     oldest = (today - timedelta(days=ALERT_DAYS)).isoformat()
     every = alert_every(left)
     if every != alert_mode["every"]:
-        record("alert", f"checks every {every} days ({left} searches left)" if every else f"paused: only {left} searches left")
+        record("alert", (f"checks {'daily' if every == 1 else f'every {every} days'}" if every else "paused: only")
+               + (f" ({left} searches left)" if every and left is not None else f" {left} searches left" if not every else ""))
     alert_mode.update(every=every, left=left)
     due_before = every and (today - timedelta(days=every - 1)).isoformat()
     today_s, week_ago, token = today.isoformat(), (today - timedelta(days=7)).isoformat(), s.get("travelpayouts_token")
@@ -2715,6 +2745,7 @@ def promo_reply(chat_id, slots, s, buttons):
     if offers:
         lines += ["", f"🔥 <b>Promo fares from {e(_CODE_NAME.get(origin, origin))}</b> (real fares found this week, they sell out fast)"]
         lines += ["   " + offer_line(o, origin, cur) for o in offers]
+        record("promo", f"{len(offers)} promo fares in deals from {origin}")
         rows = buttons.get("reply_markup", {}).get("inline_keyboard", [])
         buttons["reply_markup"] = {"inline_keyboard": rows + offer_keys(offers, origin)}
     if not days and not promos and not cheap and not offers:
@@ -2820,6 +2851,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
                   and o["out"] != slots["out"]), None)
     if offer and found[-1][1]:  # a promo fare on this route on another day: worth a look
         promo = "\n\n" + offer_line(offer, slots["origin"], s["currency"]) + " · tap 🎁 below"
+        record("promo", f"{offer['airline']} {slots['origin']}->{offer['dest']} {offer['price']}")
         if buttons is not None:
             buttons["extra_rows"] = buttons.get("extra_rows", []) + offer_keys([offer], slots["origin"])
     return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else "") + promo), True
@@ -3187,6 +3219,7 @@ def handle(token, msg, s):
             extra["reply_markup"] = option_buttons(options, s["currency"], sid)
             page = chat_id > 0 and webapp_link(trip, found[-1][1], link, ret, s["currency"])  # Mini Apps: private chats only
             if page:
+                record("flights page", trip[:120], chat=chat_id)
                 extra["reply_markup"]["inline_keyboard"].append([{"text": "📱 View all flights (filter, sort, book)",
                                                                   "web_app": {"url": page}}])
             extra["reply_markup"]["inline_keyboard"] += buttons.get("extra_rows", [])  # cheaper days nearby
@@ -3531,6 +3564,9 @@ bell(); setInterval(bell, 30000);
 box to switch that part off. The bot picks up new keys within 30 seconds, no restart needed.</small></p>
 <div class="scroll"><table><tr><th>Service</th><th>Status</th><th>Details</th></tr>{health_rows}</table></div>
 <form method="post" action="/health" style="margin-top:14px"><button>Check now</button> <small>{health_time}</small></form></section>
+<section id="today"><h2>Today</h2>
+<p><small>What customers used today (from the bot's log).</small></p>
+<div class="scroll"><table><tr><th>Feature</th><th>Today</th><th>Details</th></tr>{today_rows}</table></div></section>
 <section><h2>Test search</h2><form method="post" action="/search"><div class="row">
 <div class="f"><label for="o">From</label><input id="o" name="o" value="{f_o}" maxlength="3" required></div>
 <div class="f"><label for="d">To</label><input id="d" name="d" value="{f_d}" maxlength="3" required></div>
@@ -3549,7 +3585,7 @@ Saved in <code>ai_usage.json</code>.</small></p>
 <section><h2>Customers</h2>
 <p><small>Everyone who messaged the bot. Each has a folder in <code>users/</code> with their profile and full chat.</small></p>
 <div class="scroll"><table><tr><th>Name</th><th>Telegram</th><th>Chat ID</th><th>Flies from</th><th>Language</th>
-<th>Login</th><th>Saved places</th><th>Price alerts</th>
+<th>Login</th><th>Saved places</th><th>Price alerts</th><th>Deal alerts</th>
 <th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
 <section id="brain"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
@@ -3675,7 +3711,7 @@ class Dashboard(BaseHTTPRequestHandler):
             f'{esc(" @" + u["username"]) if u.get("username") else ""}<br><small>first message {esc(u.get("first_seen", ""))}'
             f' · <a href="/user?id={esc(u["id"])}">open chat</a></small></div>' for u in new[:10]) \
             or '<div class="u"><small>No new customers since you last looked.</small></div>'
-        body = PAGE.format(new_count=len(new) or "", new_rows=new_rows, health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
+        body = PAGE.format(new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
                 for m, label in GEMINI_MODELS + ([] if not s["gemini_model"] or s["gemini_model"] in dict(GEMINI_MODELS) else [(s["gemini_model"], s["gemini_model"])])),
@@ -3709,6 +3745,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 f"<td>{esc(login_of(p['id']).get('email') if login_of(p['id']).get('uid') else '-')}</td>"
                 f"<td>{esc(', '.join(login_of(p['id']).get('places', [])[:4]) or '-')}</td>"
                 f"<td>{esc('; '.join(a['origin'] + '→' + a['dest'] + ' < ' + format(a['target'], ',') for a in alerts_of(p['id'])) or '-')}</td>"
+                f"<td>{esc(', '.join(_REGION_NAME.get(r, r) for r in p.get('deals', [])) or '-')}</td>"
                 f"<td class=\"n\">{esc(p.get('messages', 0))}</td><td>{esc(p.get('last_seen', ''))}</td>"
                 f"<td><a href=\"/user?id={esc(p['id'])}\">Open chat</a></td></tr>" for p in load_users())
             or '<tr><td colspan="8"><small>No one yet.</small></td></tr>',
