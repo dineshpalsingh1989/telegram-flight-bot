@@ -21,7 +21,8 @@ PORT = 8000
 SETTINGS_FILE = Path(__file__).with_name("settings.json")  # holds secrets: keep it private
 DEFAULTS = {"bot_token": "", "serpapi_key": "", "currency": "MYR", "max_results": 8, "allowed_chat_ids": "", "gemini_key": "", "gemini_model": "auto",
             "nearby_days": True,  # nearby_days: also compare the days around each search (+1 SerpApi search)
-            "ai_always": False}  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
+            "ai_always": False,  # ai_always: Gemini reads every chat message, not only the ones the free brain can't
+            "firebase_api_key": "", "firebase_db_url": ""}  # optional /login: customers' places saved in Firebase
 GEMINI_MODELS = [  # (model id, label) from the key's model list and free-tier limits, checked Dec 2026
     ("auto", "Auto - easy messages to Flash-Lite, hard ones to Gemini 4; switches when one hits its limit"),
     ("gemini-3.5-flash-lite", "Flash-Lite 3.5 - best for free: 15 a minute, 500 a day"),
@@ -35,6 +36,7 @@ HELP = ("Here's what you can ask me 👇\n\n"
         "🎁 \"promo to Bangkok\" (cheapest fares + sales on the web)\n"
         "🎤 or just send a voice message\n\n"
         "/home KUL sets the city you fly from · /reset starts over\n"
+        "/login saves your home city and places (optional)\n"
         "Quick search: /fly KUL PER 2027-01-15 (add a return date for a return trip)")
 
 status = {"bot": "not started"}
@@ -1072,6 +1074,176 @@ def load_chat(chat_id, limit=500):
     return [json.loads(line) for line in f.read_text("utf-8").splitlines()[-limit:] if line.strip()]
 
 
+# ---------- optional login: a customer's home and places saved in Firebase, under their Telegram id ----------
+# Firebase Auth (email + password) and the Realtime Database, over their REST APIs: no extra library.
+
+login_steps = {}  # chat id -> {"step": "email" | "password" | "confirm", ...}: in memory only, never on disk
+_EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
+LOGIN_PROBLEMS = {"TOO_MANY_ATTEMPTS_TRY_LATER": "Too many tries 🙏 Please wait a few minutes, then /login again.",
+                  "USER_DISABLED": "This account is switched off. Please contact us.",
+                  "PASSWORD_LOGIN_DISABLED": "Login isn't ready yet 🙏 You can still search as normal.",
+                  "OPERATION_NOT_ALLOWED": "Login isn't ready yet 🙏 You can still search as normal."}
+
+
+def login_on(s):
+    return bool(s.get("firebase_api_key") and s.get("firebase_db_url"))
+
+
+def _firebase(url, body, form=False):
+    """POST to Firebase Auth. Returns (answer, None) or (None, its error code, e.g. EMAIL_NOT_FOUND)."""
+    data = urllib.parse.urlencode(body).encode() if form else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={
+        "Content-Type": "application/x-www-form-urlencoded" if form else "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read()), None
+    except urllib.error.HTTPError as e:
+        try:
+            code = json.loads(e.read())["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            code = f"HTTP_{e.code}"
+        return None, str(code).split(" ")[0]  # "WEAK_PASSWORD : Password should be..." -> WEAK_PASSWORD
+
+
+def _auth(action, email, password, s):  # action: signInWithPassword or signUp
+    return _firebase(f"https://identitytoolkit.googleapis.com/v1/accounts:{action}?key={s['firebase_api_key']}",
+                     {"email": email, "password": password, "returnSecureToken": True})
+
+
+def login_of(chat_id):
+    """users/<id>/login.json: email, uid, refresh token (a credential: private like all of users/), places."""
+    return read_json(USERS_DIR / str(int(chat_id)) / "login.json", {})
+
+
+def _save_login(chat_id, me):
+    (USERS_DIR / str(int(chat_id))).mkdir(parents=True, exist_ok=True)
+    write_json(USERS_DIR / str(int(chat_id)) / "login.json", me)
+
+
+def _db(chat_id, token, s, data=None):
+    """Read (data None) or update the record at users/<telegram id> in the Realtime Database."""
+    url = f"{s['firebase_db_url'].rstrip('/')}/users/{int(chat_id)}.json?auth={urllib.parse.quote(token)}"
+    req = urllib.request.Request(url, data=None if data is None else json.dumps(data).encode(),
+                                 method="GET" if data is None else "PATCH", headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read())
+
+
+def cloud_save(chat_id, slots, s, token=None):
+    """Save their home, the place they just looked at and the trip, if they logged in. Runs in the background."""
+    try:
+        me = login_of(chat_id)
+        if not me.get("uid") or not login_on(s):
+            return
+        if not token:  # shortcut: a new ID token per save (+1 small call); cache it for an hour if saves get busy
+            got, err = _firebase(f"https://securetoken.googleapis.com/v1/token?key={s['firebase_api_key']}",
+                                 {"grant_type": "refresh_token", "refresh_token": me["refresh"]}, form=True)
+            if err:
+                return record("problem", f"login token: {err}", chat=chat_id)
+            token, me["refresh"] = got["id_token"], got["refresh_token"]
+        place = slots.get("dest") or (slots.get("last_area") or "").title()
+        if place and slots.get("done"):
+            me["places"] = [place] + [x for x in me.get("places", []) if x != place][:19]
+        _save_login(chat_id, me)
+        trip = {k: slots[k] for k in ("origin", "dest", "out", "ret", "last_area") if slots.get(k)}
+        _db(chat_id, token, s, {"uid": me["uid"], "email": me["email"], "home": homes.get(str(chat_id), ""),
+                                "places": me.get("places", []), "last_trip": trip or None,
+                                "updated": time.strftime("%Y-%m-%d %H:%M:%S")})
+    except Exception:  # the cloud copy is a bonus: never stop the bot over it
+        log_error()
+
+
+def _logged_in(chat_id, email, got, s, new):
+    login_steps.pop(chat_id, None)
+    me = dict(login_of(chat_id), email=email, uid=got["localId"], refresh=got["refreshToken"], offered=True)
+    cloud = {}
+    try:
+        cloud = _db(chat_id, got["idToken"], s) or {}
+    except Exception:  # e.g. the database rules aren't set: still logged in, the report shows it
+        log_error()
+    me["places"] = list(dict.fromkeys(me.get("places", []) + (cloud.get("places") or [])))[:20]
+    if cloud.get("home") and str(chat_id) not in homes:  # a home saved before: no need to ask again
+        remember_home(chat_id, cloud["home"])
+    _save_login(chat_id, me)
+    _io.submit(cloud_save, chat_id, {}, s, got["idToken"])
+    record("login", "signed up" if new else "logged in", chat=chat_id)
+    lines = ["🎉 Account created! You're logged in ✅" if new else "Welcome back! You're logged in ✅",
+             "I'll remember your home city and the places you look at, even if you change phone 💾"]
+    if me["places"]:
+        lines.append("Your places: " + ", ".join(me["places"][:8]))
+    return "\n".join(lines + ["", "Where do you want to fly? ✈️ (/logout to log out)"])
+
+
+def login_reply(token, chat_id, msg, text, s):
+    """/login, /logout, /cancel and the email and password steps. A password is deleted from the chat at once
+    and never reaches the logs, Gemini or the brain."""
+    low = text.strip().lower()
+    if not login_on(s):
+        login_steps.pop(chat_id, None)
+        return "Login isn't switched on yet 🙏 You can still search as normal."
+    if low == "/logout":
+        login_steps.pop(chat_id, None)
+        _save_login(chat_id, {"offered": True})
+        return "Logged out 👋 Your places stay saved in your account: /login to get them back."
+    if low in ("/cancel", "cancel", "batal"):
+        login_steps.pop(chat_id, None)
+        return "Okay, no login. Where do you want to fly? ✈️"
+    if low == "/login":
+        me = login_of(chat_id)
+        if me.get("uid"):
+            return f"You're already logged in as {me['email']} ✅ (/logout to log out)"
+        login_steps[chat_id] = {"step": "email"}
+        return "Let's log you in 🔐 What's your email?\n(new email? I'll create your account) · /cancel to stop"
+    st = login_steps[chat_id]
+    if st["step"] == "email":
+        if not _EMAIL_RE.fullmatch(text.strip()):
+            return "That doesn't look like an email 🤔 Try again, e.g. ali@gmail.com (or /cancel)"
+        st.update(step="password", email=text.strip().lower())
+        return "Thanks! Now type your password (at least 6 characters).\nI'll delete your message right after I read it 🔒"
+    try:  # a password: off the screen right away
+        tg(token, "deleteMessage", chat_id=chat_id, message_id=msg["message_id"])
+    except Exception:  # already gone, or no message id
+        pass
+    if st["step"] == "password":
+        got, err = _auth("signInWithPassword", st["email"], text, s)
+        if got:
+            return _logged_in(chat_id, st["email"], got, s, new=False)
+        if err == "INVALID_PASSWORD":
+            return "Wrong password 🙏 Type it again (or /cancel)."
+        if err in ("EMAIL_NOT_FOUND", "INVALID_LOGIN_CREDENTIALS"):  # the 2nd: Firebase hides which one it is
+            st.update(step="confirm", password=text)
+            return ("🆕 This email is new here. To create your account, type the same password again." if err == "EMAIL_NOT_FOUND"
+                    else "🆕 If this email is new, type the same password again to create your account.\n"
+                         "(Already have an account? Then that password was wrong: send /login to try again.)")
+    elif st["step"] == "confirm":
+        if text != st.pop("password", None):
+            st["step"] = "password"
+            return "The passwords don't match 🙏 Type your password again."
+        got, err = _auth("signUp", st["email"], text, s)
+        if got:
+            return _logged_in(chat_id, st["email"], got, s, new=True)
+        if err == "EMAIL_EXISTS":
+            st["step"] = "password"
+            return "This email already has an account, so that password was wrong 🙏 Type the right one (or /cancel)."
+        if err == "WEAK_PASSWORD":
+            st["step"] = "password"
+            return "Please use at least 6 characters 🙏 Type a new password."
+    login_steps.pop(chat_id, None)
+    record("problem", f"login: {err}", chat=chat_id)
+    return LOGIN_PROBLEMS.get(err, f"Login didn't work ({err}) 🙏 Please try /login again later.")
+
+
+def offer_login(chat_id, s):
+    """Once, after they've chatted a bit and seen results: a tip that /login keeps their places."""
+    me = login_of(chat_id)
+    if not login_on(s) or me.get("uid") or me.get("offered"):
+        return False
+    if read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("messages", 0) < 4:
+        return False
+    _save_login(chat_id, dict(me, offered=True))
+    return True
+
+
 # ---------- Gemini: translator for what the free brain can't read, and voice notes ----------
 
 class WordMeaning(BaseModel):
@@ -1695,11 +1867,21 @@ def handle(token, msg, s):
 
     if not text and msg.get("caption"):  # a photo with words: read the words
         text = msg["caption"].strip()
-    log_chat(chat_id, "user", text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"),
-             msg.get("from"))
+    if chat_id in login_steps and text.startswith("/") and text.lower() not in ("/login", "/logout", "/cancel"):
+        login_steps.pop(chat_id)  # /start, /help... in the middle of a login: they changed their mind
+    secret = login_steps.get(chat_id, {}).get("step") in ("password", "confirm") and text
+    log_chat(chat_id, "user", "[password, deleted]" if secret
+             else text or ("[voice note]" if msg.get("voice") or msg.get("audio") else "[not text]"), msg.get("from"))
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return send(f"Not allowed. Your chat ID is {chat_id}.")
+    if text and (chat_id in login_steps or text.lower() in ("/login", "/logout")):
+        try:
+            return send(login_reply(token, chat_id, msg, text, s))
+        except (urllib.error.URLError, OSError):
+            login_steps.pop(chat_id, None)
+            log_error()
+            return send("I couldn't reach the login server 🙏 Please try /login again in a minute.")
     heard = ""
     voice = msg.get("voice") or msg.get("audio")
     if voice and not text:
@@ -1882,6 +2064,10 @@ def handle(token, msg, s):
     if as_html:
         extra["parse_mode"] = "HTML"
         reply = html.escape(heard) + reply
+        if login_of(chat_id).get("uid"):
+            _io.submit(cloud_save, chat_id, dict(trips.get(chat_id, {})), s)
+        elif offer_login(chat_id, s):
+            reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Send /login</i>"
     else:
         reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
     send(reply, disable_web_page_preview=True, **extra)
@@ -2024,6 +2210,8 @@ a{{color:#0b5cd5}}
 <small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
 <div class="f"><label for="gk">Gemini API key (AI agent)</label><input id="gk" name="gemini_key" type="password" value="{gemini_key}"><small>From aistudio.google.com, Get API key. Lets the bot understand normal chat.</small></div>
 <div class="f"><label for="gm">Gemini model</label><select id="gm" name="gemini_model">{model_options}</select><small>Auto is best: it picks the model for each message and switches when one runs out.</small></div>
+<div class="f"><label for="fk">Firebase web API key (optional /login)</label><input id="fk" name="firebase_api_key" type="password" value="{firebase_api_key}"><small>Firebase console → Project settings → apiKey. Turn on Authentication → Email/Password.</small></div>
+<div class="f"><label for="fd">Firebase Realtime Database URL</label><input id="fd" name="firebase_db_url" value="{firebase_db_url}"><small>e.g. https://your-project-default-rtdb.firebaseio.com · customers are saved under users/&lt;Telegram id&gt;</small></div>
 <div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
 <small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
 <div class="f"><label for="ac">Allowed Telegram chat IDs</label><input id="ac" name="allowed_chat_ids" value="{allowed_chat_ids}">
@@ -2284,6 +2472,10 @@ def report(hours=24):
     for e in kinds("serpapi"):
         serp[e["text"]] = serp.get(e["text"], 0) + 1
     out.append(f"SerpApi searches: {sum(serp.values())}" + (f" ({', '.join(f'{k} {v}' for k, v in serp.items())})" if serp else ""))
+    logins = kinds("login")
+    if logins:
+        out.append(f"Logins: {sum(e['text'] == 'signed up' for e in logins)} new accounts, "
+                   f"{sum(e['text'] == 'logged in' for e in logins)} logged in")
     for day, models in sorted(read_json(USAGE_FILE, {}).items()):
         if day >= since[:10]:
             out.append(f"Gemini {day}: " + "; ".join(f"{m} {u['calls']} req, {u['tokens']:,} tokens, {u['failed']} failed"

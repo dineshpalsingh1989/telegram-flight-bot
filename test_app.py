@@ -871,6 +871,77 @@ for chat, msgs, want in ((995, ["cheapest flight to china", "kl"], "Cheapest pla
             app.handle("t", {"chat": {"id": chat}, "text": m}, s)
     assert want in sent[-1][1]["text"], (msgs, sent[-1][1]["text"])
 
+# /login: email, then password (deleted from the chat at once); a new email types the password twice to register
+from concurrent.futures import Future
+def run_now(f, *a, **k):  # background saves run inline, inside the mocks (never a real Firebase call)
+    fut = Future()
+    try:
+        fut.set_result(f(*a, **k))
+    except Exception as e:
+        fut.set_exception(e)
+    return fut
+s_fb = dict(s, firebase_api_key="k", firebase_db_url="https://db.test/")
+auth_calls, db_calls, accounts = [], [], {}
+def fake_firebase(url, body, form=False):
+    auth_calls.append(url)
+    if "securetoken" in url:
+        return {"id_token": "tok2", "refresh_token": "r2"}, None
+    if "signUp" in url:
+        if body["email"] in accounts:
+            return None, "EMAIL_EXISTS"
+        accounts[body["email"]] = body["password"]
+    elif accounts.get(body["email"]) != body["password"]:
+        return None, "INVALID_LOGIN_CREDENTIALS"  # Firebase hides whether the email exists
+    return {"idToken": "tok", "refreshToken": "r1", "localId": "uid-" + body["email"]}, None
+cloud = {}
+def fake_db(chat_id, token, s_, data=None):
+    db_calls.append((chat_id, token, data))
+    return cloud.setdefault(chat_id, {}).update(data) if data is not None else cloud.get(chat_id)
+def say(chat, text, mid=1):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "_firebase", side_effect=fake_firebase), \
+         mock.patch.object(app, "_db", side_effect=fake_db), mock.patch.object(app._io, "submit", side_effect=run_now), \
+         mock.patch.object(app, "http_json", side_effect=by_engine5):
+        app.handle("t", {"chat": {"id": chat}, "message_id": mid, "text": text}, s_fb)
+    return sent[-1][1].get("text", "")
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle("t", {"chat": {"id": 1995}, "text": "/login"}, s)
+assert "isn't switched on" in sent[-1][1]["text"], "no Firebase settings: login is off"
+assert "email" in say(1995, "/login")
+assert "doesn't look like an email" in say(1995, "kl to perth")
+assert "password" in say(1995, "Ali@Gmail.com")
+assert "If this email is new" in say(1995, "secret123", mid=41)
+assert ("deleteMessage", {"chat_id": 1995, "message_id": 41}) in sent, "the password is deleted from the chat"
+assert "don't match" in say(1995, "secret999", mid=42)
+assert "If this email is new" in say(1995, "secret123", mid=43)
+assert "Account created" in say(1995, "secret123", mid=44) and accounts == {"ali@gmail.com": "secret123"}
+me = app.login_of(1995)
+assert me["uid"] == "uid-ali@gmail.com" and me["refresh"] == "r1" and "secret" not in json.dumps(me)
+chat_log = (app.USERS_DIR / "1995" / "chat.jsonl").read_text("utf-8")
+assert "secret" not in chat_log and "[password, deleted]" in chat_log, "a password never reaches the logs or Gemini"
+assert cloud[1995]["uid"] == "uid-ali@gmail.com" and cloud[1995]["email"] == "ali@gmail.com"
+assert "already logged in" in say(1995, "/login")
+# a logged-in search saves the place under their Telegram id
+app.homes["1995"] = "KUL"
+say(1995, "cheapest flight to china")
+assert cloud[1995]["places"] == ["China"] and cloud[1995]["home"] == "KUL", cloud[1995]
+assert "Logged out" in say(1995, "/logout") and not app.login_of(1995).get("uid")
+# the same account from another Telegram: wrong password first, then right; cloud places and home come back
+cloud[1996] = {"uid": "uid-ali@gmail.com", "home": "PEN", "places": ["NRT"]}
+say(1996, "/login"), say(1996, "ali@gmail.com")
+assert "If this email is new" in say(1996, "wrong", mid=7)
+assert "so that password was wrong" in say(1996, "wrong", mid=8), "an existing email is never registered twice"
+reply = say(1996, "secret123", mid=9)
+assert "Welcome back" in reply and "NRT" in reply and app.homes["1996"] == "PEN", reply
+assert "Okay, no login" in (say(1997, "/login"), say(1997, "/cancel"))[1] and 1997 not in app.login_steps
+say(1997, "/login")
+assert "Hi" in say(1997, "/start") and 1997 not in app.login_steps, "a command in the middle of a login cancels it"
+# the tip comes once, only after a few messages and a result, and never for someone logged in
+for i in range(3):
+    say(1998, "hi")
+app.homes["1998"] = "KUL"
+assert "/login" in say(1998, "cheapest flight to china") and "/login" not in say(1998, "cheapest flight to japan")
+assert not app.offer_login(1995, s)
+
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
 print("OK")

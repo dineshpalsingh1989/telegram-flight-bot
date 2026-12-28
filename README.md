@@ -122,7 +122,36 @@ Just type, or send a voice note (needs a Gemini key). Some things to try:
 | `/fly KUL PER 2026-12-08 2026-12-14` | Search directly (leave out the second date for one way) |
 | `/home KUL` | Set the city you fly from |
 | `/reset` | Forget the trip you're planning |
+| `/login` / `/logout` | Optional account: saves your home city and places in Firebase |
 | `/help` | Show help and your chat ID |
+
+## Login (optional)
+
+After a customer has chatted a little and seen results, the bot mentions once: *"want me to remember your home city and places next time? Send /login"*.
+
+1. `/login` → the bot asks for their email.
+2. They type their password. **The bot deletes that message straight away**, and it is never written to the logs or sent to Gemini.
+3. Known email + right password → logged in. New email → they type the same password again to confirm, and the account is created.
+4. Once logged in, every search saves their home, the places they looked at (last 20) and their last trip to the Realtime Database at `users/<Telegram id>`. Logging in from another Telegram brings their home and places back.
+
+Setup (Firebase console):
+
+- Put the web **apiKey** and the **Realtime Database URL** in the dashboard (Firebase fields).
+- **Authentication → Sign-in method → Email/Password**: on.
+- **Realtime Database → Rules**: each record can only be read and written by the account that owns it:
+
+```json
+{
+  "rules": {
+    "users": {
+      "$tg": {
+        ".read": "auth != null && (!data.exists() || data.child('uid').val() === auth.uid)",
+        ".write": "auth != null && (!data.exists() || data.child('uid').val() === auth.uid) && newData.child('uid').val() === auth.uid"
+      }
+    }
+  }
+}
+```
 
 ## The brain
 
@@ -231,11 +260,13 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `tools/make_screenshots.py` | Rebuilds the README pictures |
 | `logs/events.jsonl` | The postman agent's log (created when the bot runs) |
 | `ai_usage.json` | Gemini requests and tokens per model, per day |
+| `users/<id>/login.json` | A logged-in customer's email, Firebase id and login token (never the password) |
 
 ## Security
 
 - Your keys live in `settings.json`, users' home airports in `homes.json`, customers' chats in `users/`, learned words in `brain/`, and the monitor's log (which includes messages it didn't understand) in `logs/`. All stay on your machine and are git-ignored.
 - Customer chats are personal data: tell your users their messages are saved.
+- Passwords go straight to Firebase Auth and the message is deleted from the chat. `users/<id>/login.json` keeps a refresh token, which works like a key to that customer's record: keep `users/` private.
 - The dashboard only listens on `127.0.0.1` and rejects other hosts and cross-site posts.
 - Put your own chat ID in **Allowed chat IDs**, or anyone who finds your bot can spend your SerpApi searches.
 
