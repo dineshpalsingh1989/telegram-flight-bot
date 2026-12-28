@@ -1,7 +1,8 @@
 """Watchdog for the flight bot: run every 2 minutes by flightbot-watchdog.timer (see deploy/setup.sh).
 
 Checks the bot is alive and answering. Fixes what it can (restarts a frozen bot, makes the bot answer a customer
-who was left waiting) and tells the owner on Telegram (owner_chat_id in the dashboard settings).
+who was left waiting). Everything it finds goes to the dashboard (Health panel); only a customer left without a reply
+is also sent to the owner on Telegram (owner_chat_id in the dashboard settings).
 Stdlib only. Remembers what it already reported in logs/watchdog.json, so each problem is told once."""
 import json, os, re, subprocess, sys, time, urllib.parse, urllib.request
 from pathlib import Path
@@ -116,10 +117,12 @@ def check(here=HERE, now=None, tg=tg, http=http, restart=restart):
         http(DASH + "/bell")
         state.pop("down", None)
     except Exception as e:
-        restart()
-        if not state.get("down"):
-            tell.append(f"🚨 The bot wasn't responding ({type(e).__name__}). I restarted it.")
-        state["down"] = now
+        if state.get("down"):  # twice in a row: not just a restart in progress
+            restart()
+            tell.append(f"🚨 The bot wasn't responding ({type(e).__name__}) for 2 checks in a row. I restarted it.")
+            state.pop("down")
+        else:
+            state["down"] = now
 
     try:  # 2. Telegram messages piling up unread = the bot stopped reading them
         pending = tg(s["bot_token"], "getWebhookInfo")["result"].get("pending_update_count", 0)
@@ -155,7 +158,7 @@ def check(here=HERE, now=None, tg=tg, http=http, restart=restart):
                 fixed = "I made the bot answer their last message again."
             except Exception:
                 fixed = "I couldn't make the bot answer: reply from the dashboard."
-        tell.append(f"⏳ {name} {kind} ({minutes} min) after: \"{said}\"\n{fixed}\n{page}{cid}")
+        tell.append(("owner", f"⏳ {name} {kind} ({minutes} min) after: \"{said}\"\n{fixed}\n{page}{cid}"))
     state["handled"] = handled[-200:]
 
     gaps = slow_replies(here / "users", now)  # 4. lag: at most one message an hour
@@ -172,16 +175,25 @@ def check(here=HERE, now=None, tg=tg, http=http, restart=restart):
                     f"Ask Claude to \"check the agent\" for details.")
 
     owner = str(s.get("owner_chat_id") or "").strip()
-    for text in tell:
+    log = here / "logs" / "events.jsonl"
+    for item in tell:
+        to_owner, text = item if isinstance(item, tuple) else (None, item)
+        text = text.strip()
         print(text, flush=True)  # also in: journalctl -u flightbot-watchdog
-        if owner and s.get("bot_token"):
+        try:  # the dashboard shows these (Health panel)
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), "kind": "watchdog",
+                                    "text": text}, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+        if to_owner and owner and s.get("bot_token"):  # Telegram only when a customer is waiting
             try:
                 tg(s["bot_token"], "sendMessage", chat_id=owner, text="🐕 Bot watchdog\n" + text, disable_web_page_preview="true")
             except Exception as e:
                 print("could not tell the owner:", e, file=sys.stderr)
     state_file.parent.mkdir(exist_ok=True)
     state_file.write_text(json.dumps(state), "utf-8")
-    return tell
+    return [x[1] if isinstance(x, tuple) else x for x in tell]
 
 
 if __name__ == "__main__":

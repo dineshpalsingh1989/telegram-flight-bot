@@ -1430,11 +1430,15 @@ assert len([m for m in msgs if m.startswith("⏳")]) == 2 and not restarts, msgs
 assert any("Zatul got no reply" in m for m in msgs) and any("AS was told" in m and "Let me check" in m for m in msgs)
 assert sorted(f["id"] for u, f in posted if u.endswith("/retry")) == ["1", "2"], posted
 assert any(m.startswith("🐢") for m in msgs) and told[0]["chat_id"] == "42" and told[0]["text"].startswith("🐕")
+assert len(told) == 2 and all("⏳" in x["text"] for x in told), "Telegram only for customers left waiting, not lag"
+assert '"kind": "watchdog"' in (home / "logs" / "events.jsonl").read_text("utf-8"), "everything goes to the dashboard"
 assert not wd.check(home, now + 60, fake_wd_tg, fake_http, lambda: restarts.append(1)), "each problem is told once"
 chat("1", ("2027-01-10 11:58:00", "user", "kl to tokyo"))  # still stuck after answering again: a person should look
 assert "please reply from the dashboard" in wd.check(home, now + 120, fake_wd_tg, fake_http, lambda: 0)[0]
 down[0] = True
+assert not wd.check(home, now + 180, fake_wd_tg, fake_http, lambda: restarts.append(1)) and not restarts, "once: maybe restarting"
 assert "restarted it" in wd.check(home, now + 200, fake_wd_tg, fake_http, lambda: restarts.append(1))[0] and restarts
+assert all("⏳" in x["text"] for x in told), "a restart is on the dashboard, not Telegram"
 down[0], pending[0] = False, 3
 wd.check(home, now + 300, fake_wd_tg, fake_http, lambda: restarts.append(1))
 assert len(restarts) == 1, "messages waiting: give the bot a few minutes first"
@@ -1443,6 +1447,11 @@ pending[0] = 0
 with open(home / "logs" / "events.jsonl", "a", encoding="utf-8") as f:
     f.write(json.dumps({"time": "x", "kind": "error", "text": "Traceback...\nKeyError: 'price'"}) + "\n")
 assert "KeyError: 'price'" in wd.check(home, now + 600, fake_wd_tg, fake_http, lambda: 0)[0]
+_saved_log = app.LOG_FILE
+app.LOG_FILE = home / "logs" / "events.jsonl"
+row = app.watchdog_row()
+app.LOG_FILE = _saved_log
+assert "Watchdog" in row and "restarted it" in row and "KeyError" in row, row
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)

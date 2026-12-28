@@ -1641,6 +1641,27 @@ def alert_every(left):
     return 1 if left is None or left >= 100 else 3 if left >= ALERT_RESERVE else None
 
 
+def watchdog_row():
+    """The Pi's watchdog (deploy/watchdog.py): when it last checked, and what it found lately."""
+    f = LOG_FILE.with_name("watchdog.json")
+    if not f.exists():
+        return "<tr><td>Watchdog</td><td>⚪ off</td><td>runs on the Pi only (deploy/setup.sh installs it)</td></tr>"
+    ago = time.time() - f.stat().st_mtime
+    found = []
+    try:
+        for line in LOG_FILE.read_text("utf-8").splitlines()[-400:]:
+            e = json.loads(line)
+            if e.get("kind") == "watchdog":
+                found.append(f"{e['time'][5:16]} · {e['text']}")
+    except (OSError, ValueError):
+        pass
+    state = ("✅ checked " + time.strftime("%H:%M", time.localtime(f.stat().st_mtime)) if ago < 600
+             else "❌ stopped since " + time.strftime("%d %b %H:%M", time.localtime(f.stat().st_mtime)))
+    detail = "<br>".join(html.escape(x) for x in found[-5:][::-1]) or "nothing wrong found"
+    return (f"<tr><td>Watchdog</td><td>{state}</td><td>every 2 min · only a customer left without a reply "
+            f"is also sent to your Telegram<br><small>{detail}</small></td></tr>")
+
+
 def alert_note(alerts, s):
     left = f" ({alert_mode['left']:,} searches left)" if alert_mode["left"] is not None else ""
     if s.get("travelpayouts_token"):
@@ -1966,7 +1987,7 @@ def gemini(s):
     if s["gemini_key"] not in _clients:
         _clients.clear()
         _clients[s["gemini_key"]] = genai.Client(api_key=s["gemini_key"],
-                                                 http_options=genai_types.HttpOptions(timeout=45_000))  # ms
+                                                 http_options=genai_types.HttpOptions(timeout=45_000, api_version="v1beta"))  # ms; v1 refuses system instructions for some models
     return _clients[s["gemini_key"]]
 
 
@@ -2022,7 +2043,7 @@ def generate(s, hard=False, **kw):
             # a slow model hands over after 15 s, not 45: a customer waited 55 s once for a busy smart model.
             # Gemma gets 35 s: it's the safety net once Flash-Lite failed, and it often takes ~30 s
             wait = 35_000 if model.startswith("gemma") else 15_000
-            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=wait)})
+            call["config"] = kw["config"].model_copy(update={"http_options": genai_types.HttpOptions(timeout=wait, api_version="v1beta")})
         if model.startswith("gemma") and isinstance(call.get("config"), genai_types.GenerateContentConfig):
             call.update(_for_gemma(call["config"], call["contents"]))
         try:
@@ -3433,6 +3454,7 @@ class Dashboard(BaseHTTPRequestHandler):
         alerts = sum(len(read_json(f, [])) for f in USERS_DIR.glob("*/alerts.json"))
         health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
                         f"<td>{alert_note(alerts, s)}</td></tr>")
+        health_rows += watchdog_row()
         health_time = "Last checked " + next(iter(health.values()))["time"] if health else ""
         new = new_customers()
         new_rows = "".join(
