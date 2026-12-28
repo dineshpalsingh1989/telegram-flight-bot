@@ -1146,6 +1146,43 @@ d.headers, d.path, d.client_address = {"Host": f"127.0.0.1:{app.PORT}"}, "/bell"
 d.do_GET()
 assert json.loads(d.wfile.write.call_args[0][0]) == {"count": 0}, "the Pi's watchdog polls /bell from the Pi itself"
 
+# model checker: tests every free model, rests a broken one so Auto skips it, and skips ones already proven today
+app._resting.clear(); app.model_checks.clear(); app.ai_usage.clear()
+def probe(model, **kw):
+    if model == "gemini-helium":
+        raise app.genai_errors.ServerError(503, {"error": {"message": "busy"}})
+    if model == "gemma-4-26b-a4b-it":
+        raise app.genai_errors.ClientError(404, {"error": {"message": "gone"}})
+    return mock.Mock(usage_metadata=mock.Mock(total_token_count=5))
+fake_client = mock.Mock(); fake_client.models.generate_content.side_effect = probe
+s_key = dict(s, gemini_key="k")
+app.count_ai("gemini-3.5-flash-lite", mock.Mock(usage_metadata=mock.Mock(total_token_count=50)))  # a customer was answered
+with mock.patch.object(app, "gemini", return_value=fake_client):
+    checks = app.check_models(s_key)
+tried = [c.kwargs["model"] for c in fake_client.models.generate_content.call_args_list]
+assert "gemini-3.5-flash-lite" not in tried and checks["gemini-3.5-flash-lite"]["detail"] == "answered customers today"
+assert set(tried) == set(app.LITE + app.BIG + app.SMART) - {"gemini-3.5-flash-lite"}, tried
+assert checks["gemini-3.8-flash"]["ok"] is True and checks["gemini-helium"] == {**checks["gemini-helium"], "ok": False, "detail": "Google busy"}
+assert app._resting["gemini-helium"] > app.time.time() and app._resting["gemma-4-26b-a4b-it"] > app.time.time() + 80000
+fake_client.models.generate_content.reset_mock()
+with mock.patch.object(app, "gemini", return_value=fake_client):
+    app.check_models(s_key)
+assert not fake_client.models.generate_content.called, "nothing is due again for 3 hours"
+app.ai_usage[app.date.today().isoformat()]["gemini-4-hydrogen"] = {"calls": 20, "tokens": 0, "failed": 0}
+with mock.patch.object(app, "gemini", return_value=fake_client):
+    checks = app.check_models(s_key, force=True)
+tried = [c.kwargs["model"] for c in fake_client.models.generate_content.call_args_list]
+assert "gemini-4-hydrogen" not in tried and checks["gemini-4-hydrogen"]["ok"] is None, "a used-up model isn't spent further"
+assert "gemini-3.5-flash-lite" in tried, "Check all tests every model"
+assert app.check_models(dict(s, gemini_key="")) is app.model_checks
+d = app.Dashboard.__new__(app.Dashboard)
+d.wfile, d.send_response, d.send_header, d.end_headers = mock.Mock(), mock.Mock(), mock.Mock(), mock.Mock()
+with mock.patch.object(app, "load_settings", return_value=s_key):
+    d.page()
+dash = d.wfile.write.call_args[0][0].decode()
+assert "❌" in dash and "Google busy" in dash and 'action="/models"' in dash and "models OK" in dash
+app._resting.clear(); app.model_checks.clear(); app.ai_usage.clear()
+
 # dashboard login: a hashed password, a signed cookie, and nothing shown without it
 h = app.hash_password("secret123")
 assert "secret123" not in h and app.check_password("secret123", h) and not app.check_password("wrong", h)
