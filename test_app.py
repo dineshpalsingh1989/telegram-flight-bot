@@ -56,7 +56,7 @@ assert u("nak pergi perth", "dari kl", "esok", "balik 20/12") == {"dest": "PER",
 assert u("KUL PER 5 jan")["out"] == "2027-01-05", "past month rolls to next year"
 assert u("perth next friday")["out"] == "2026-12-11"
 assert u("bali 3 ogos sehala") == {"dest": "DPS", "out": "2027-08-03", "oneway": True}
-assert app.next_question(u("perth")).startswith("Flying to PER. Where are you flying from")
+assert app.next_question(u("perth")).startswith("Perth, nice choice! ✈️ Where are you flying from")
 assert app.next_question(u("kl to perth 8 dec")).startswith("Return trip?")
 assert app.next_question(u("kl to perth 8 dec one way")) is None
 assert not app.understand("hello there", {}, T)
@@ -94,7 +94,7 @@ fake_tg = lambda token, method, **kw: sent.append((method, kw)) or ({"file_path"
 with mock.patch.object(app, "tg", side_effect=fake_tg), \
      mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(destination="PER"))):
     app.handle("t", {"chat": {"id": 77}, "text": "saya mahu ke 珀斯"}, s_ai)
-assert "Flying to PER. Where are you flying from" in sent[-1][1]["text"], sent[-1]
+assert "Perth, nice choice! ✈️ Where are you flying from" in sent[-1][1]["text"], sent[-1]
 assert app.unknown[0]["text"] == "saya mahu ke 珀斯" and app.unknown[0]["next"] == "sent to Gemini"
 
 # the brain learns: Gemini reads a new place word once, then the free brain knows it (no Gemini next time)
@@ -108,7 +108,7 @@ assert json.loads((app.BRAIN_DIR / "places.json").read_text("utf-8"))["珀斯"][
 no_ai = mock.Mock(side_effect=AssertionError("Gemini must not be called"))
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app.genai, "Client", no_ai):
     app.handle("t", {"chat": {"id": 81}, "text": "nak pergi 珀斯"}, s_ai)
-assert "Flying to PER" in sent[-1][1]["text"], sent[-1]
+assert "Perth, best! ✈️ Awak terbang dari mana" in sent[-1][1]["text"], sent[-1]  # Malay in, Malay out
 # a known date but an unknown foreign place still goes to Gemini (it used to stop at "where to?")
 with mock.patch.object(app, "tg", side_effect=fake_tg), \
      mock.patch.object(app.genai, "Client", return_value=fake_gemini(app.TripAI(destination="BKK", learned_words=[app.WordMeaning(text="曼谷", means="BKK")]))):
@@ -387,7 +387,7 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
     app.handle("t", {"chat": {"id": 501}, "text": "perth 16 jan 2099 sehala"}, s)
     assert "your usual airport" in sent[-1][1]["text"] and "489 MYR" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 502}, "text": "/home pen"}, s)
-    assert app.homes["502"] == "PEN" and "PEN" in sent[-1][1]["text"]
+    assert app.homes["502"] == "PEN" and "search from Penang" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 503}, "text": "blah blah"}, s)
     assert app.unknown[0] == {"time": app.unknown[0]["time"], "text": "blah blah", "next": "help shown"}
 assert json.loads(app.HOMES_FILE.read_text("utf-8"))["502"] == "PEN", "saved to the (test) homes file"
@@ -427,7 +427,7 @@ assert u("bila paling murah ke perth")["flex_from"] == "2026-12-08" and u("bila 
 assert u("perth 20 dec", "any date around then is fine")["flex_from"] == "2026-12-13"
 assert u("cheapest dates in dec")["flex_from"] == "2026-12-08", "this month starts tomorrow"
 assert "flex_from" not in u("cheapest flight kl to perth 8 dec"), "a date given: just search that date"
-assert app.next_question(u("cheapest day to fly to perth")).startswith("Flying to PER. Where are you flying from")
+assert app.next_question(u("cheapest day to fly to perth")).startswith("Perth, nice choice! ✈️ Where are you flying from")
 assert app.next_question(u("cheapest day kl to perth")) is None, "no date or return needed"
 cal = {"prices": [{"outbound_date": "2099-01-05", "price": 1582}, {"outbound_date": "2099-01-06", "price": 1938},
                   {"outbound_date": "2099-01-07", "price": 1489}, {"outbound_date": "2099-01-17", "price": 1285, "low_price": True},
@@ -468,7 +468,7 @@ with mock.patch.object(app, "tg", side_effect=fake_tg):
     app.handle("t", {"chat": {"id": 801}, "text": "/start", "from": {"first_name": "Siti"}}, s)
     assert "Hi Siti!" in sent[-1][1]["text"] and "which city do you usually fly from" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 801}, "text": "penang"}, s)
-    assert app.homes["801"] == "PEN" and "Great, PEN it is!" in sent[-1][1]["text"]
+    assert app.homes["801"] == "PEN" and "Great, Penang it is!" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 801}, "text": "/start", "from": {"first_name": "Siti"}}, s)
     assert "Welcome back Siti" in sent[-1][1]["text"] and "PEN" in sent[-1][1]["text"]
     app.handle("t", {"chat": {"id": 802}, "text": "/start"}, s)
@@ -1785,6 +1785,38 @@ with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "
      mock.patch.object(app, "http_json") as hj:
     app.handle("t", {"chat": {"id": 2706}, "text": "Why mas to shanghai so cheap,"}, s)
 assert ra.called and not hj.called and sent[-1][1]["text"] == "MAS has a sale"
+
+# friendlier: city names, Malay in → Malay out, kind dead ends, home currency, Chinese holidays skipped on request
+assert app.city_name("TPE") == "Taipei" and app.city_name("KUL") == "KL" and app.city_name("PKU") == "Pekanbaru"
+assert app.city_name("ZZZ") == "ZZZ"
+assert app.next_question({"dest": "TPE"}).startswith("Taipei, nice choice!")
+assert app.next_question({"dest": "TPE", "origin": "MNL"}).startswith("Manila → Taipei 👍 What date")
+assert app.next_question({"dest": "TPE", "lang": "ms"}) == "Taipei, best! ✈️ Awak terbang dari mana? (cth. KL)"
+assert app.is_malay("nak pergi bangkok bulan depan") and not app.is_malay("kl to bangkok next month")
+assert app.not_understood({"lang": "ms", "done": True}).startswith("Maaf, saya tak faham")
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 2801}, "text": "saya nak pergi perth"}, s)
+    assert "Awak terbang dari mana" in sent[-1][1]["text"], sent[-1]
+    app.handle("t", {"chat": {"id": 2801}, "text": "I want to fly from KL on 15 jan 2099 one way please"}, s)
+    assert "489 MYR" in sent[-1][1]["text"] and "Ask me anything about these" in sent[-1][1]["text"], "English again"
+far = (app.date.today() + app.timedelta(days=400)).isoformat()
+assert "haven't opened seats" in app.calendar_text("KUL", "ICN", far, far, [], None, {}, "MYR")
+soon = (app.date.today() + app.timedelta(days=30)).isoformat()
+assert "couldn't find prices" in app.calendar_text("KUL", "ICN", soon, soon, [], None, {}, "MYR")
+app.homes["2802"] = "MNL"
+assert app.user_currency(2802) == "PHP", "flies from Manila: prices in pesos"
+app.homes["2803"] = "KUL"
+assert app.user_currency(2803) is None, "Malaysia: the dashboard's MYR"
+assert app.in_cn_holiday("2027-05-01", "2027-05-07") and app.in_cn_holiday("2027-02-05") and app.in_cn_holiday("2027-09-28", "2027-10-02")
+assert not app.in_cn_holiday("2027-04-01", "2027-04-07")
+sl = {"origin": "KUL", "dest": "PVG", "done": True}
+assert app._AVOID_CN_RE.search("please avoid chinese holidays/golden weeks date")
+cal_answer = {"prices": [{"outbound_date": "2027-05-01", "return_date": "2027-05-07", "price": 831},
+                         {"outbound_date": "2027-04-01", "return_date": "2027-04-07", "price": 893}]}
+with mock.patch.object(app, "http_json", return_value=cal_answer):
+    days_left = app.calendar("KUL", "PVG", "2027-04-01", "2027-05-30", s, {"avoid": "cn"}, 6)
+assert days_left == [("2027-04-01", "2027-04-07", 893)], "1-7 May is Labour Day golden week: skipped"
+assert "no Chinese holidays" in app.prefs_txt({"avoid": "cn"}, "MYR")
 
 # share button: the cheapest fare and the bot's link, ready to forward
 app.status["bot"] = "running as @travelstarr_bot"

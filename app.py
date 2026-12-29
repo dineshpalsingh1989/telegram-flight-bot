@@ -214,7 +214,8 @@ def calendar(origin, dest, start, end, s, prefs=None, days=None):
             return []
         raise RuntimeError(data["error"])
     days_found = [(p["outbound_date"], p.get("return_date"), p["price"]) for p in data.get("prices", [])
-                  if p.get("price") and p.get("outbound_date")]
+                  if p.get("price") and p.get("outbound_date")
+                  and not (prefs.get("avoid") == "cn" and in_cn_holiday(p["outbound_date"], p.get("return_date")))]
     return sorted(days_found, key=lambda x: (x[2], x[0]))
 
 
@@ -226,7 +227,11 @@ def calendar_text(origin, dest, start, end, found, days, prefs, currency):
     head = (f"📅 <b>Cheapest days {origin} → {dest}</b>\n{nice_date(start)[:-5]} – {nice_date(end)} · {kind}"
             + (f" · {e(wanted)}" if wanted else ""))
     if not found:
-        return head + "\n\nNo prices found for these days. Try another month or a nearby airport."
+        if date.fromisoformat(start) > date.today() + timedelta(days=330):
+            return head + ("\n\n🙏 Airlines haven't opened seats that far ahead yet (they usually open about 11 months "
+                           "before). Try dates before " + nice_date((date.today() + timedelta(days=330)).isoformat())
+                           + ", or ask me again nearer the time.")
+        return head + "\n\n😕 I couldn't find prices for these days. Try another month, or a nearby airport and I'll check again."
     lines = [head, ""]
     for i, (out, ret, price) in enumerate(found[:5], 1):
         when = nice_date(out)[:-5] + (f" → {nice_date(ret)[:-5]}" if ret else "")
@@ -295,6 +300,8 @@ def prefs_txt(prefs, currency):
         bits.append(f"{prefs['time']} flights")
     if prefs.get("max_price"):
         bits.append(f"under {prefs['max_price']:,} {currency}")
+    if prefs.get("avoid") == "cn":
+        bits.append("no Chinese holidays")
     return ", ".join(bits)
 
 
@@ -360,8 +367,8 @@ def run_search(query, s, prefs=None):
             trip = trip.replace(f" · {wanted}", "") + (f" · {prefs_txt(loose, s['currency'])}" if prefs_txt(loose, s["currency"]) else "") \
                 + f" · 😕 nothing under {prefs['max_price']:,} {s['currency']}, the cheapest instead"
     if everything and not options:
-        raise ValueError(f"{plural(len(everything), 'flight')} found, but none match: {wanted}. "
-                         "Try without that, e.g. say a higher budget or another time.")
+        raise ValueError(f"😕 {plural(len(everything), 'flight')} found, but none match: {wanted}. "
+                         "Tap 📋 Show all flights to see them anyway, or tell me another day or time.")
     history.insert(0, {"time": time.strftime("%Y-%m-%d %H:%M"), "trip": trip, "found": len(options),
                        "cheapest": options[0].get("price") if options else None})
     del history[50:]
@@ -1048,7 +1055,8 @@ def flex_range(slots, today, month=None, start=None, end=None):
 def stay_question(slots):
     """A return trip over many days needs the length of the stay: ask it, or None if we have it."""
     if slots.get("roundtrip") and "days" not in slots and not (slots.get("out") and slots.get("ret")):
-        return "Return trip 👍 How many days will you stay? (e.g. 5 days, or 1 week)"
+        return ("Pergi balik 👍 Berapa hari nak duduk sana? (cth. 5 hari, atau seminggu)" if slots.get("lang") == "ms" else
+                "Return trip 👍 How many days will you stay? (e.g. 5 days, or 1 week)")
     return None
 
 
@@ -1061,23 +1069,53 @@ def trip_days(slots):
     return day_diff(slots["out"], slots["ret"]) if slots.get("out") and slots.get("ret") else None
 
 
+_MALAY_RE = re.compile(r"\b(nak|pergi|dari|tiket|murah|bila|balik|cari|tak|boleh|saya|aku|berapa|hari|bulan|esok|"
+                       r"minggu|lusa|sehala|terbang|tolong|ada|dengan|untuk|mana|kat|jom)\b")
+
+
+def is_malay(text):
+    return len(set(_MALAY_RE.findall((text or "").lower()))) >= 2
+
+
 def next_question(slots):
+    ms = slots.get("lang") == "ms"
+    dest, origin = city_name(slots.get("dest", "")), city_name(slots.get("origin", ""))
+    where_from = (f"{dest}, best! ✈️ Awak terbang dari mana? (cth. KL)" if ms else
+                  f"{dest}, nice choice! ✈️ Where are you flying from? (e.g. KL)")
     if "flex_from" in slots:  # cheapest days: only the places (and the stay, for a return) are needed
-        return ("Which city do you want the cheapest days for?" if "dest" not in slots else
-                f"Flying to {slots['dest']}. Where are you flying from? (e.g. KL)" if "origin" not in slots else
-                stay_question(slots))
+        return (("Nak cari hari paling murah ke mana? 😊" if ms else "Which city do you want the cheapest days for? 😊")
+                if "dest" not in slots else where_from if "origin" not in slots else stay_question(slots))
     if "dest" not in slots:
-        return "Where do you want to fly to?"
+        return "Nak terbang ke mana? 😊" if ms else "Where do you want to fly to? 😊"
     if "origin" not in slots:
-        return f"Flying to {slots['dest']}. Where are you flying from? (e.g. KL)"
+        return where_from
     if "out" not in slots:
-        return f"{slots['origin']} → {slots['dest']}. What date do you want to fly? (e.g. 8 Dec)"
+        return (f"{origin} → {dest} 👍 Nak terbang bila? (cth. 8 Dis)" if ms else
+                f"{origin} → {dest} 👍 What date do you want to fly? (e.g. 8 Dec)")
     if "ret" not in slots and not slots.get("oneway"):
-        return stay_question(slots) or "Return trip? Tell me the date you fly back (e.g. 14 Dec), how long you stay (e.g. 5 days), or say one way."
+        return stay_question(slots) or (
+            "Pergi balik? Bagitau tarikh balik (cth. 14 Dis), berapa hari (cth. 5 hari), atau cakap sehala." if ms else
+            "Return trip? Tell me the date you fly back (e.g. 14 Dec), how long you stay (e.g. 5 days), or say one way.")
     return None
 
 
-PREF_KEYS = ("adults", "children", "direct", "max_price", "time")
+PREF_KEYS = ("adults", "children", "direct", "max_price", "time", "avoid")
+# "please avoid golden week": China's busy holidays, skipped in cheapest-day lists. Checked Dec 2026; refresh each year
+_AVOID_CN_RE = re.compile(r"\b(avoid|not|no|except|skip|without|outside|elak|tak ?nak|bukan|jangan)\b.{0,40}"
+                          r"\b(golden weeks?|chinese (?:new year|holidays?)|china(?:'s)? holidays?|cny|cuti cina|tahun baru cina)")
+_CN_NEW_YEAR = {2027: ("2027-02-03", "2027-02-13"), 2028: ("2028-01-22", "2028-02-02"), 2029: ("2029-02-09", "2029-02-19")}
+
+
+def in_cn_holiday(out, ret=None):
+    """True if a trip from out to ret touches Chinese New Year or a Golden Week (1-5 May, 1-7 Oct)."""
+    a, b = out[:10], (ret or out)[:10]
+    for y in {int(a[:4]), int(b[:4])}:
+        spans = [(f"{y}-05-01", f"{y}-05-05"), (f"{y}-10-01", f"{y}-10-07")]
+        if y in _CN_NEW_YEAR:
+            spans.append(_CN_NEW_YEAR[y])
+        if any(a <= e and b >= s for s, e in spans):
+            return True
+    return False
 HOMES_FILE = Path(__file__).with_name("homes.json")  # chat id -> usual departure airport
 homes = read_json(HOMES_FILE, {})
 trips = {}  # chat_id -> trip slots being filled in
@@ -2099,7 +2137,7 @@ def find_issues(hours=24, now=None):
                     issues.append({"kind": "customer said it's wrong", "said": text, "time": c["time"], "chat": who})
                 prev_said, said, last_said = said, text, text
                 continue
-            kind = ("didn't understand" if text.startswith("Sorry, I didn't get that") else
+            kind = ("didn't understand" if text.startswith(("Sorry, I didn't get that", "Maaf, saya tak faham")) else
                     "no flights matched" if "none match" in text else
                     "something went wrong" if text.startswith(("Something went wrong", "Couldn't", "I couldn't")) else
                     "bot repeated itself" if text == last_bot and len(text) > 80 and not said.startswith("[")
@@ -2705,6 +2743,29 @@ for _n, _c in list(CITIES.items()):  # KUL -> "Kuala Lumpur", for searching the 
     if len(_n) > 3:
         _CODE_NAME.setdefault(_c, _n.title())
 
+# the name people say, for questions and short messages ("Taipei", not "TPE"); airport codes stay in result headers
+_NICE_NAMES = {"KUL": "KL", "SZB": "Subang", "TPE": "Taipei", "NRT": "Tokyo (Narita)", "HND": "Tokyo (Haneda)",
+               "KIX": "Osaka", "CGK": "Jakarta", "BKK": "Bangkok", "DMK": "Bangkok (Don Mueang)", "SIN": "Singapore",
+               "MNL": "Manila", "ICN": "Seoul", "GMP": "Seoul (Gimpo)", "BKI": "Kota Kinabalu", "DPS": "Bali",
+               "JHB": "Johor Bahru", "HKG": "Hong Kong", "PEK": "Beijing", "PKX": "Beijing (Daxing)", "PVG": "Shanghai",
+               "SHA": "Shanghai (Hongqiao)", "CTS": "Sapporo", "CAN": "Guangzhou", "SZX": "Shenzhen", "HKT": "Phuket",
+               "SGN": "Ho Chi Minh City", "HAN": "Hanoi", "DAD": "Da Nang", "PEN": "Penang", "KCH": "Kuching",
+               "LGK": "Langkawi", "MEL": "Melbourne", "SYD": "Sydney", "PER": "Perth", "LHR": "London", "DXB": "Dubai",
+               "JED": "Jeddah", "MED": "Madinah", "IST": "Istanbul", "CDG": "Paris", "PKU": "Pekanbaru", "CEB": "Cebu"}
+
+
+def city_name(code):
+    """KUL -> "KL", TPE -> "Taipei", PKU -> "Pekanbaru": a city name for a person; the code if we have no name."""
+    if code in _NICE_NAMES:
+        return _NICE_NAMES[code]
+    names = [n for n in _WORLD_NAMES.get(code, []) if not re.search(r"airport|air ?base|airfield|international|lapangan|county", n)]
+    return (names[0].title() if names else None) or _CODE_NAME.get(code) or code
+
+
+_WORLD_NAMES = {}
+for _n, _c in WORLD["cities"].items():
+    _WORLD_NAMES.setdefault(_c, []).append(_n)
+
 PROMO_RE = re.compile(r"\b(promo|promos|promotion|sale|sales|deal|deals|discount|diskaun|tawaran|offers?)\b")
 
 
@@ -2997,7 +3058,7 @@ def promo_reply(chat_id, slots, s, buttons):
     web = _io.submit(web_promos, origin, dest or where, s)
     abroad, skip = slots.pop("abroad", False), slots.pop("skip", None)
     lines = [f"🎁 <b>Deals {e(origin)}" + (f" → {e(dest or where)}" if dest or where else "") + "</b>"]
-    days = list(recent) if use_recent else []
+    days = [d for d in recent if not (slots.get("avoid") == "cn" and in_cn_holiday(d[0], d[1]))] if use_recent else []
     for part in fares:
         try:
             days += part.result(timeout=90)
@@ -3146,7 +3207,7 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         found.append(run_search(query, s, prefs))
         slots["last_price"] = min((o["price"] for o in found[-1][1] if o.get("price")), default=None)
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
-        raise ValueError(f"{e} Send the corrected detail, or say \"start over\".") from None
+        raise ValueError(f"{e} Or say \"start over\" for a new trip.") from None
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     slots.pop("mode", None)
     remember_home(chat_id, slots["origin"])
@@ -3168,16 +3229,21 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         record("promo", f"{offer['airline']} {slots['origin']}->{offer['dest']} {offer['price']}")
         if buttons is not None:
             buttons["extra_rows"] = buttons.get("extra_rows", []) + offer_keys([offer], slots["origin"])
-    return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else "") + promo), True
+    close = ("" if not found[-1][1] else
+             "\n\n💬 Tanya je apa-apa, cth. \"ada direct?\" atau \"harga ni pergi balik ke?\" 😊" if slots.get("lang") == "ms" else
+             "\n\n💬 Ask me anything about these, like \"any direct?\" or \"is that the return price?\" 😊")
+    return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else "") + promo + close), True
 
 
 def not_understood(slots):
     """Gemini couldn't tell either: say what we can do next, not the whole help."""
+    sorry = "Maaf, saya tak faham 🙏" if slots.get("lang") == "ms" else "Sorry, I didn't get that 🙏"
     if slots.get("done"):
-        return ("Sorry, I didn't get that 🙏 You can say e.g. \"both ways, 5 days\", \"what about Bali\", "
-                "\"direct only\" or a new date.")
+        return sorry + (" Boleh cakap macam \"pergi balik, 5 hari\", \"Bali pula?\", \"direct je\" atau tarikh baru."
+                        if slots.get("lang") == "ms" else
+                        " You can say e.g. \"both ways, 5 days\", \"what about Bali\", \"direct only\" or a new date.")
     question = next_question(slots) if slots else None
-    return f"Sorry, I didn't get that 🙏 {question}" if question else "Sorry, I didn't get that. " + HELP
+    return f"{sorry} {question}" if question else "Sorry, I didn't get that. " + HELP
 
 
 # what customers type (or tap on the menu) instead of /commands: the whole message must be just this
@@ -3212,8 +3278,17 @@ def currency_request(low):
     return named[0][1] if named else ""
 
 
+_HOME_CURRENCY = {"PHP": {"MNL", "CEB", "CRK", "DVO", "ILO", "KLO", "PPS", "TAG", "BCD", "ZAM", "MPH"},
+                  "SGD": {"SIN"}, "THB": {"BKK", "DMK", "HKT", "CNX", "KBV", "USM", "HDY", "CEI"},
+                  "IDR": {"CGK", "DPS", "SUB", "KNO", "PKU", "PDG", "UPG", "YIA", "BTH", "PLM", "LOP", "BPN"},
+                  "BND": {"BWN"}, "VND": {"SGN", "HAN", "DAD", "CXR", "PQC"}, "AUD": {"PER", "SYD", "MEL", "BNE", "ADL", "OOL", "DRW"}}
+
+
 def user_currency(chat_id):
-    return read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("currency")
+    """The currency they chose, or their home airport's (Manila → PHP); None = the dashboard's (MYR)."""
+    chosen = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("currency")
+    home = homes.get(str(chat_id))
+    return chosen or next((cur for cur, codes in _HOME_CURRENCY.items() if home in codes), None)
 
 
 def set_user_currency(chat_id, code):
@@ -3342,7 +3417,7 @@ def handle(token, msg, s):
         m = re.fullmatch(r"/home\s+([a-z]{3})", low)
         if m:
             remember_home(chat_id, m[1].upper())
-            return send(f"Saved: you usually fly from {m[1].upper()}.")
+            return send(f"Got it! 😊 I'll search from {city_name(m[1].upper())} from now on (say \"from ...\" any time to change it).")
         return send(f"Your usual airport: {homes.get(str(chat_id), 'not set')}. Change it by saying e.g. \"home KUL\"")
     code = currency_request(low)
     if code is not None:  # before the trip words: "philippine peso" is not Manila
@@ -3383,16 +3458,22 @@ def handle(token, msg, s):
                         slots["origin"] = here[0][1]
                     else:
                         trips[chat_id] = {}
-                        return send(f"Great, {here[0][1]} it is! ✈️ Where do you want to go?\n\n"
+                        return send(f"Great, {city_name(here[0][1])} it is! ✈️ Where do you want to go?\n\n"
                                     "e.g. \"Perth next Friday\", \"cheapest day to Bangkok in March\" or \"promo to Bali\"")
                 if len(here) == 1 and PROMO_RE.search(low):  # "promo from KL"
                     slots["origin"] = here[0][1]
             follow_up = bool(slots.get("done")) and len(low.split()) >= 4  # a sentence about the results shown
             dates_before = [slots.get(k) for k in ("out", "ret", "flex_from")]
+            if is_malay(text):
+                slots["lang"] = "ms"
+            elif len(low.split()) >= 3 and re.fullmatch(r"[a-z0-9 ,.?!'-]+", low) and not _MALAY_RE.search(low):
+                slots.pop("lang", None)  # a plain English sentence: back to English
             before = dict(slots)
             got = understand(text, slots)
             if _DOMESTIC_RE.search(low):  # "domestic, from JB or KUL": where they fly from, not two places to compare
                 slots.pop("choices", None)
+            if _AVOID_CN_RE.search(low):  # "please avoid chinese holidays/golden weeks": skipped from now on
+                slots["avoid"], got = "cn", True
             # a question about the results just shown ("is that return price?"): answer it, don't search again
             about_results = (before.get("done") and _QUESTION_RE.search(low.strip()) and not _DATE_RE.search(low)
                              # "why MAS to shanghai so cheap?" names the trip shown: still a question about it
@@ -3436,7 +3517,7 @@ def handle(token, msg, s):
                 buttons["reply_markup"] = MENU
             elif not got and THANKS.fullmatch(low):
                 reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
-                         if slots.get("done") or not slots else "👍 " + (next_question(slots) or ""))
+                         if slots.get("done") or not slots else (next_question(slots) or "👍"))
             elif unknown_word and not s["gemini_key"]:
                 reply = (f"Sorry, I don't know \"{unknown_word}\" yet 🙏 Try the nearest big city, "
                          "or its 3-letter airport code (e.g. CTS for Sapporo).")
@@ -3565,7 +3646,7 @@ def handle(token, msg, s):
         reply = html.escape(heard) + reply
         if login_of(chat_id).get("uid"):
             _io.submit(cloud_save, chat_id, dict(trips.get(chat_id, {})), s)
-        elif offer_login(chat_id, s):
+        elif not re.search(r"couldn't find|haven't opened|none match|No prices", reply) and offer_login(chat_id, s):  # never after "nothing found"
             reply += "\n\n💾 <i>Tip: want me to remember your home city and places next time? Just say \"login\"</i>"
     else:
         reply = heard + reply  # send() cuts plain text to fit; HTML is never cut (it could break a tag)
