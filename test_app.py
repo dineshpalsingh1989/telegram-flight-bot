@@ -1845,11 +1845,12 @@ kinds_found = {i["kind"] for i in found}
 assert {"didn't understand", "customer repeated themselves", "no flights matched", "customer said it's wrong"} <= kinds_found, found
 assert all(i["chat"] == "2705" and i["time"] == now_s for i in found if i["chat"] == "2705")
 assert sum(i["kind"] == "bot repeated itself" and i["chat"] == "2705" for i in found) == 1, "a new message got the same answer once; 'hi' twice is fine"
-review = app.Review(summary="Pekanbaru wasn't known.", ideas=[app.ReviewIdea(problem="Indonesian cities unknown",
+review = app.Review(summary="Pekanbaru wasn't known.", behaviour="Most want cheap Asia trips; many stop at the date question.", ideas=[app.ReviewIdea(problem="Indonesian cities unknown",
                     example="pekanbaru 22 jan", fix="add Indonesian cities")],
                     teach=[app.TeachWord(word="pekanbaru", means="PKU"), app.TeachWord(word="hack", means="rm -rf")])
 with mock.patch.object(app, "generate", return_value=mock.Mock(parsed=review)):
     r = app.run_review(s_ai)
+assert r["behaviour_text"].startswith("Most want cheap Asia trips")
 assert r["learned"] == ["pekanbaru = PKU"] and app.BRAIN["places"]["pekanbaru"]["code"] == "PKU", "only safe words are learned"
 assert json.loads(app.REVIEW_FILE.read_text("utf-8"))["ideas"][0]["fix"] == "add Indonesian cities"
 assert "Indonesian cities unknown" in app.review_html() and "Open chat" in app.review_html()
@@ -1859,6 +1860,34 @@ app.forget("pekanbaru")
 with mock.patch.object(app, "generate", side_effect=app.genai_errors.ServerError(503, {"error": {"message": "busy"}})):
     r = app.run_review(s_ai)
 assert "couldn't review" in r["summary"] and r["issues"], "Gemini busy: the free part is still saved"
+
+# customer behaviour: what they ask, where to, why visits end (a visit = messages < 2 h apart)
+import time as _time
+bdir = app.USERS_DIR / "2901"
+bdir.mkdir(parents=True, exist_ok=True)
+ago = lambda h: _time.strftime("%Y-%m-%d %H:%M:%S", _time.localtime(_time.time() - h * 3600))
+bdir.joinpath("chat.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in [
+    {"time": ago(50), "who": "user", "text": "/start"},
+    {"time": ago(50), "who": "bot", "text": "Hi Ali! 👋 I'm your cheap flight finder ✈️"},                  # visit 1: left after the welcome
+    {"time": ago(30), "who": "user", "text": "kl to taipei 25 feb"},
+    {"time": ago(30), "who": "bot", "text": "Return trip? Tell me the date you fly back (e.g. 14 Dec), how long you stay (e.g. 5 days), or say one way."},
+    {"time": ago(29), "who": "user", "text": "one way"},
+    {"time": ago(29), "who": "bot", "text": "✈️ KUL → TPE · Thu 25 Feb 2099, one way\n🔥 From 400 MYR · 9 options, cheapest first"},
+    {"time": ago(29), "who": "user", "text": "[tapped option 1]"},                                         # visit 2: tapped
+    {"time": ago(10), "who": "user", "text": "hotels"},
+    {"time": ago(10), "who": "bot", "text": "Return trip 👍 How many days will you stay? (e.g. 5 days, or 1 week)"},  # visit 3: left at a question
+    {"time": ago(0.2), "who": "user", "text": "promo to bali"},                                            # visit 4: still going
+]), "utf-8")
+b = app.behaviour(7, skip={"2705", "2706"} | {p.name for p in app.USERS_DIR.iterdir() if p.name != "2901"})
+assert b["customers"] == 1 and b["visits"] == 4 and b["with_results"] == 1 and b["tapped"] == 1 and b["returning"] == 1, b
+assert b["stopped"] == {"left after the welcome": 1, "tapped a flight (likely went to book)": 1,
+                        "left while the bot asked a question": 1}, b["stopped"]
+assert b["places"] == {"Taipei": 1} and b["asked"]["hello / start"] == 1 and b["asked"]["tapped a flight"] == 1, b
+assert b["asked"]["hotels"] == 1 and b["asked"]["deals / promo"] == 1 and b["msgs_to_results"] == 2, b
+assert b["examples"]["left while the bot asked a question"][0]["said"] == "hotels"
+assert "Why visits ended" in app.behaviour_html(s) and "Tapped a flight" in app.behaviour_html(s)
+assert app._stop_reason("Sorry, I didn't get that 🙏", False, False) == "bot didn't understand"
+assert app._stop_reason("😕 6 flights found, but none match: direct only.", False, False) == "no flights found"
 
 # nightly backup (no keys inside) + quiet Telegram copy; Monday's summary; each only once
 zip_path = app.make_backup()
