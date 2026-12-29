@@ -187,7 +187,97 @@ def search(origin, dest, out, ret, s, prefs=None):
     options = data.get("best_flights", []) + data.get("other_flights", [])
     options.sort(key=lambda o: o.get("price") or float("inf"))
     link = data.get("search_metadata", {}).get("google_flights_url", "")
+    _insights[(origin, dest, out, ret, s["currency"])] = data.get("price_insights") or {}  # Google's low / typical / high
+    remember_price(origin, dest, out, ret, s["currency"], options[0].get("price") if options else None,
+                   data.get("price_insights"), sum((prefs or {}).get(k) or 0 for k in ("adults", "children")) or 1)
     return options, link
+
+
+# ---- price memory: every search teaches the brain what a route usually costs ----
+_insights = {}  # (origin, dest, out, ret, currency) -> Google's price_insights for that exact search
+_price_lock = threading.Lock()
+
+
+def prices_file():  # looked up each time: tests move BRAIN_DIR
+    return BRAIN_DIR / "prices.json"
+
+
+def price_key(origin, dest, out, ret, cur):
+    """One entry per route, month, currency and trip type: "KUL-BKK|2027-03|MYR|R"."""
+    return f"{origin}-{dest}|{out[:7]}|{cur}|{'R' if ret else 'O'}"
+
+
+def remember_price(origin, dest, out, ret, cur, price, insight, people=1):
+    """The day's lowest price for this route and month (1 traveller only: 2 adults cost double), and Google's verdict."""
+    if not price and not (insight or {}).get("price_level"):
+        return
+    today = date.today().isoformat()
+    with _price_lock:
+        data = read_json(prices_file(), {})
+        e = data.setdefault(price_key(origin, dest, out, ret, cur), {"days": {}})
+        if price and people == 1:
+            e["days"][today] = min(price, e["days"].get(today, price))
+            e["days"] = dict(sorted(e["days"].items())[-90:])
+        if (insight or {}).get("price_level"):
+            e["google"] = {"level": insight["price_level"], "range": (insight.get("typical_price_range") or [])[:2], "at": today}
+        BRAIN_DIR.mkdir(exist_ok=True)
+        write_json(prices_file(), data)
+
+
+def usual_price(e):
+    """The middle of the daily lowest prices seen before today (5 days at least), or None."""
+    past = sorted(v for d, v in e.get("days", {}).items() if d < date.today().isoformat())
+    return past[len(past) // 2] if len(past) >= 5 else None
+
+
+def price_note(origin, dest, out, ret, cur, price):
+    """ "🟢 Good price..." for the results: Google's verdict for this exact search first, else what the brain has seen."""
+    if not price:
+        return ""
+    g = _insights.get((origin, dest, out, ret, cur)) or {}
+    rng = g.get("typical_price_range") or []
+    if g.get("price_level") in ("low", "typical", "high"):
+        usual = f"usually {rng[0]:,.0f}–{rng[1]:,.0f} {cur}" if len(rng) == 2 else ""
+        return {"low": f"🟢 Good price: cheaper than usual for this trip" + (f" ({usual})" if usual else ""),
+                "typical": f"🟡 Normal price for this trip" + (f" ({usual})" if usual else ""),
+                "high": f"🔴 Pricier than usual" + (f" ({usual})" if usual else "") + ". Other dates may be cheaper"}[g["price_level"]]
+    usual = usual_price(read_json(prices_file(), {}).get(price_key(origin, dest, out, ret, cur), {}))
+    if not usual:
+        return ""
+    pct = round(100 * (price - usual) / usual)
+    if pct <= -15:
+        return f"🟢 Good price: {-pct}% below what I usually see for this trip (about {usual:,.0f} {cur})"
+    if pct >= 15:
+        return f"🔴 {pct}% above what I usually see for this trip (about {usual:,.0f} {cur}). Other dates may be cheaper"
+    return ""
+
+
+# ---- customer memory: what each customer looked at, for a personal "welcome back" ----
+def remember_interest(chat_id, slots, price, cur):
+    it = dict(read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("interests") or {})
+    old = it.get(slots["dest"], {})
+    it[slots["dest"]] = {"origin": slots["origin"], "out": slots["out"], "ret": slots.get("ret"), "price": price, "cur": cur,
+                         "seen": date.today().isoformat(), "times": old.get("times", 0) + 1}
+    update_profile(chat_id, interests=dict(sorted(it.items(), key=lambda kv: kv[1]["seen"])[-8:]))  # the last 8 places
+
+
+def welcome_back(chat_id):
+    """(line, button) about the place they looked at last (within 60 days), or ("", None)."""
+    it = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("interests") or {}
+    recent = [(d, x) for d, x in it.items() if x["seen"] >= (date.today() - timedelta(days=60)).isoformat()]
+    if not recent:
+        return "", None
+    d, x = max(recent, key=lambda kv: kv[1]["seen"])
+    name = city_name(d)
+    if x["out"] <= date.today().isoformat():  # that trip's date has passed
+        return f"Last time you looked at {name}. Want me to find new dates?", {"text": f"🔎 Cheapest to {name}"[:40], "callback_data": f"p:{d}"}
+    line = f"Last time you looked at {name} ({nice_date(x['out'])})" + (f", from {x['price']:,} {x['cur']}" if x.get("price") else "") + "."
+    e = read_json(prices_file(), {}).get(price_key(x["origin"], d, x["out"], x["ret"], x["cur"]), {})
+    later = [v for day, v in e.get("days", {}).items() if day > x["seen"]]
+    if later and x.get("price"):
+        low = min(later)
+        line += (f" Since then I've seen {nice_date(x['out'])[-8:]} fares from {low:,} {x['cur']}" + (" 🎉" if low < x["price"] else "") + ".")
+    return line, {"text": f"🔎 Check {name} again"[:40], "callback_data": f"f{x['origin']}{d}{x['out']}{x['ret'] or ''}"}
 
 
 def calendar(origin, dest, start, end, s, prefs=None, days=None):
@@ -2925,11 +3015,29 @@ def clicks(days=30, now=None, skip=()):
                 w["from"][o] = w["from"].get(o, 0) + 1
                 months[f"{mon} {year}"] = months.get(f"{mon} {year}", 0) + 1
     month_key = lambda m: time.strptime(m, "%b %Y")
+    ideas, prices, fresh = [], read_json(prices_file(), {}), (date.today() - timedelta(days=7)).isoformat()
+    for d, w in wants.items():
+        if w["week"] < 2:
+            continue
+        for k, e in prices.items():
+            if not k.split("|")[0].endswith("-" + d):
+                continue
+            last = max(e.get("days", {}).items(), default=None)
+            usual = usual_price(e)
+            g = e.get("google") or {}
+            if g.get("level") == "low" and g.get("at", "") >= fresh:
+                why = f"Google says {k.split('|')[0]} is cheaper than usual in {time.strftime('%b %Y', time.strptime(k.split('|')[1], '%Y-%m'))}"
+            elif last and usual and last[0] >= fresh and last[1] <= usual * 0.85:
+                why = f"{k.split('|')[0]} {k.split('|')[1]}: {last[1]:,.0f} {k.split('|')[2]}, {round(100 - 100 * last[1] / usual)}% below usual"
+            else:
+                continue
+            ideas.append(f"{city_name(d)}: {w['week']} searches this week, and {why}. Good for a deal post or alert.")
+            break
     return {"days": days, "taps": len(taps), "taps_week": sum(x["time"] >= week for x in taps),
             "tappers_week": len({x["chat"] for x in taps if x["time"] >= week}),
             "kinds": dict(sorted(kinds.items(), key=lambda kv: -kv[1][0])), "per_day": [(d, count[d]) for d, _ in per_day],
             "promos": sent[:20], "wants": dict(sorted(wants.items(), key=lambda kv: (-kv[1]["all"], kv[0]))[:15]),
-            "months": dict(sorted(months.items(), key=lambda kv: month_key(kv[0]))), "budgets": sorted(budgets)}
+            "months": dict(sorted(months.items(), key=lambda kv: month_key(kv[0]))), "budgets": sorted(budgets), "ideas": ideas}
 
 
 class ReviewIdea(BaseModel):
@@ -4007,6 +4115,9 @@ def trip_search(chat_id, slots, s, found, buttons=None):
         slots["last_price"] = min((o["price"] for o in found[-1][1] if o.get("price")), default=None)
     except ValueError as e:  # keep what they told us, so they only fix the wrong part
         raise ValueError(f"{e} Or say \"start over\" for a new trip.") from None
+    verdict = price_note(slots["origin"], slots["dest"], slots["out"], slots.get("ret"), s["currency"], slots["last_price"])
+    if found[-1][1]:
+        remember_interest(chat_id, slots, slots["last_price"], s["currency"])
     slots["done"] = True  # keep the trip, so "back on 23 feb" or "what about bangkok" changes it
     slots.pop("mode", None)
     remember_home(chat_id, slots["origin"])
@@ -4031,7 +4142,8 @@ def trip_search(chat_id, slots, s, found, buttons=None):
     close = ("" if not found[-1][1] else
              "\n\n💬 Tanya je apa-apa, cth. \"ada direct?\" atau \"harga ni pergi balik ke?\" 😊" if slots.get("lang") == "ms" else
              "\n\n💬 Ask me anything about these, like \"any direct?\" or \"is that the return price?\" 😊")
-    return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(tip)}" if tip else "") + promo + close), True
+    return (html.escape(note) + tg_results(*found[-1], s) + (f"\n\n{html.escape(verdict)}" if verdict and found[-1][1] else "")
+            + (f"\n\n{html.escape(tip)}" if tip else "") + promo + close), True
 
 
 def not_understood(slots):
@@ -4197,7 +4309,9 @@ def handle(token, msg, s):
                           "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)", reply_markup=MENU)
             aa_welcome(token, chat_id, s)  # an AirAsia sale on now: shown once, with "tell me when there's more?"
             return result
-        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}", reply_markup=MENU)
+        line, _ = welcome_back(chat_id)
+        return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n" + (f"{line}\n" if line else "")
+                    + f"\n{HELP}", reply_markup=MENU)
     if low == "/help":
         return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
     if low == "/places":
@@ -4331,8 +4445,13 @@ def handle(token, msg, s):
             elif slots.get("choices"):  # "sapporo or switzerland"
                 reply, as_html = compare_reply(chat_id, slots, s, buttons)
             elif not got and GREETING.fullmatch(low):
-                reply = "Hi! " + HELP
-                buttons["reply_markup"] = MENU
+                line, key = welcome_back(chat_id)
+                if line:  # they've been here before: about their trip, not the whole help
+                    reply = f"Hi again! 👋 {line}\nWant me to check it? Or tell me a new place 😊"
+                    buttons["reply_markup"] = {"inline_keyboard": [[key]]}
+                else:
+                    reply = "Hi! " + HELP
+                    buttons["reply_markup"] = MENU
             elif not got and THANKS.fullmatch(low):
                 reply = ("You're welcome 😊 Have a great trip! ✈️ Send a new place or date any time."
                          if slots.get("done") or not slots else (next_question(slots) or "👍"))
@@ -5168,6 +5287,8 @@ def clicks_html(s):
                   or '<tr><td colspan="9"><small>No promo sent in the last 30 days.</small></td></tr>')
                + "</table></div><p><small>Taps are counted until that airline's next promo (3 days at most). Clicks on "
                "\"Open on AirAsia\" and other website links can't be counted: Telegram opens them without telling the bot.</small></p>")
+    out.append("<h3>💡 Ideas from the brain</h3>" + ("<ul>" + "".join(f"<li>{esc(i)}</li>" for i in c["ideas"]) + "</ul>" if c["ideas"] else
+               "<p><small>No ideas yet. One shows up when a place is searched a lot this week and its price is low right now.</small></p>"))
     b = c["budgets"]
     buckets = [("under 300", lambda x: x < 300), ("300 – 799", lambda x: 300 <= x < 800), ("800 – 1,499", lambda x: 800 <= x < 1500), ("1,500 and up", lambda x: x >= 1500)]
     out.append('<h3>What people want (last 30 days)</h3><div class="scroll"><table><tr><th>Destination</th><th class="n">Searches</th>'
@@ -5306,6 +5427,8 @@ class Dashboard(BaseHTTPRequestHandler):
                          + (' <a href="/#brain">refresh</a>' if study["running"] else "") + "</div>") if study["state"] else "",
             brain_summary=(f"{len(BRAIN['places'])} places in <code>brain/places.json</code> · "
                            f"{len(BRAIN['words'])} trip words in <code>brain/words.json</code> · "
+                           f"prices remembered for {len(read_json(prices_file(), {}))} route-months in <code>brain/prices.json</code> · "
+                           f"{sum(bool(read_json(f, {}).get('interests')) for f in USERS_DIR.glob('*/profile.json'))} customers' interests remembered · "
                            "click a folder to open it"),
             brain_rows="".join(
                 f'<details class="folder"><summary>{esc(name)} <span class="count">{len(items)} words</span></summary>'

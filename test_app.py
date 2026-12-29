@@ -71,7 +71,15 @@ with mock.patch.object(app, "http_json", return_value=fake), mock.patch.object(a
     app.handle("t", {"chat": {"id": 5}, "text": "from KL, 15 jan 2099 one way"}, s)
     assert "489 MYR" in sent[-1][1]["text"] and "reply_markup" in sent[-1][1]
     app.handle("t", {"chat": {"id": 5}, "text": "hi"}, s)
-    assert sent[-1][1]["text"].startswith("Hi!")
+    hi = sent[-1][1]
+    assert hi["text"].startswith("Hi again!") and "Last time you looked at Perth" in hi["text"] and "489 MYR" in hi["text"], hi["text"]
+    assert hi["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fKULPER2099-01-15", "one tap: the same trip again"
+    app.handle("t", {"chat": {"id": 6}, "text": "hi"}, s)
+    assert sent[-1][1]["text"].startswith("Hi!"), "a new customer gets the help"
+with mock.patch.object(app, "http_json", return_value=dict(fake, price_insights={"price_level": "high", "typical_price_range": [300, 400]})), \
+        mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle("t", {"chat": {"id": 7}, "text": "kl to perth 16 jan 2099 one way"}, s)
+    assert "🔴 Pricier than usual (usually 300–400 MYR)" in sent[-1][1]["text"], "results say if the price is good"
 
 # Gemini translator: fake Gemini answers with trip JSON; bad values are dropped, good ones fill the trip
 def fake_gemini(answer=None, text=None):
@@ -2073,6 +2081,34 @@ mh_row = next(x for x in c["promos"] if x["title"] == "Time for New Destinations
 assert mh_row["no"] == 1 and mh_row["to"] >= 2 and mh_row["searched"] is None, mh_row
 page = get("/", cookie).wfile.write.call_args[0][0].decode()
 assert 'id="clicks"' in page and "Which buttons they tap" in page and "TRZ" in page and "Time for New Destinations" in page
+
+# ---- price memory: Google's verdict for this search, else the brain's own usual price; customer memory; ideas ----
+app._insights[("KUL", "TRZ", "2099-03-05", None, "MYR")] = {"price_level": "low", "typical_price_range": [500, 700]}
+assert app.price_note("KUL", "TRZ", "2099-03-05", None, "MYR", 398) == "🟢 Good price: cheaper than usual for this trip (usually 500–700 MYR)"
+key = app.price_key("KUL", "TRZ", "2099-03-07", "2099-03-10", "MYR")
+past = {(app.date.today() - app.timedelta(days=i)).isoformat(): 600 + i for i in range(1, 7)}
+app.write_json(app.prices_file(), {key: {"days": past}})
+assert "% below what I usually see" in app.price_note("KUL", "TRZ", "2099-03-07", "2099-03-10", "MYR", 450)
+assert app.price_note("KUL", "TRZ", "2099-03-07", "2099-03-10", "MYR", 600) == "", "a normal price: nothing to say"
+app.remember_price("KUL", "TRZ", "2099-03-07", "2099-03-10", "MYR", 480, {"price_level": "low", "typical_price_range": [550, 700]})
+app.remember_price("KUL", "TRZ", "2099-03-07", "2099-03-10", "MYR", 300, None, people=2)
+e = app.read_json(app.prices_file(), {})[key]
+assert e["days"][app.date.today().isoformat()] == 480 and e["google"]["level"] == "low", "2 travellers' total isn't a price"
+app.remember_interest(3201, {"origin": "KUL", "dest": "TRZ", "out": "2099-03-07", "ret": "2099-03-10"}, 520, "MYR")
+prof = app.read_json(app.USERS_DIR / "3201" / "profile.json", {})
+prof["interests"]["TRZ"]["seen"] = (app.date.today() - app.timedelta(days=2)).isoformat()
+app.write_json(app.USERS_DIR / "3201" / "profile.json", prof)
+line, key_btn = app.welcome_back(3201)
+assert "Last time you looked at" in line and "from 520 MYR" in line and "fares from 480 MYR 🎉" in line, line
+assert key_btn["callback_data"] == "fKULTRZ2099-03-072099-03-10"
+assert app.welcome_back(3999) == ("", None)
+for i in range(2):  # TRZ searched by two more customers this week, and Google says it's low
+    (app.USERS_DIR / f"33{i}").mkdir(parents=True, exist_ok=True)
+    app.USERS_DIR.joinpath(f"33{i}", "chat.jsonl").write_text(json.dumps({"time": stamp, "who": "bot", "text":
+        "✈️ KUL → TRZ · Sat 7 Mar 2099 – Tue 10 Mar 2099, return\n🔥 From 480 MYR · 3 options, cheapest first"}) + "\n", "utf-8")
+ideas = app.clicks(30)["ideas"]
+assert any("searches this week" in i and "cheaper than usual" in i for i in ideas), ideas
+assert "💡 Ideas from the brain" in get("/", cookie).wfile.write.call_args[0][0].decode()
 app.LOG_FILE = real_log
 
 
