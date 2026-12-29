@@ -2814,6 +2814,115 @@ def behaviour(days=7, now=None, skip=()):
             "examples": {k: sorted(v, key=lambda x: x["time"], reverse=True)[:5] for k, v in examples.items()}}
 
 
+TAPS_FILE = LOG_FILE.with_name("taps.jsonl")  # every button tap: when, who, which button (its own file: events stay readable)
+TAP_KINDS = [(r"d\d+:\d+", "✈️ Opened a flight's details"), (r"f[A-Z]{6}.*", "📅 Tapped a cheaper day / deal fare"),
+             (r"h[A-Z]{3}.*", "🏨 Hotels, same dates"), (r"t[A-Z]{3}.*", "🗺️ Plan my trip"), (r"hc:\d", "💰 Compare hotel prices"),
+             (r"all", "📋 Show all flights"), (r"file:.*", "📄 Trip plan as PDF / Word"), (r"p:.*", "🔎 Saved place / price-drop search"),
+             (r"deals:yes", "🎁 Deal alerts: yes"), (r"deals:no", "🎁 Deal alerts: no thanks"), (r"deals:stop", "🎁 Deal alerts: stop"),
+             (r"dr:.*", "🎁 Picked a deal region"), (r"aa:yes", "🔥 AirAsia promos: yes"), (r"aa:no", "🔥 AirAsia promos: no thanks"),
+             (r"aa:stop", "🔥 AirAsia promos: stop"), (r"mh:yes", "✈️ MAS promos: yes"), (r"mh:no", "✈️ MAS promos: no thanks"),
+             (r"mh:stop", "✈️ MAS promos: stop"), (r"menu:(.*)", r"☰ Menu: \1")]
+_BUDGET_RE = re.compile(r"\b(?:under|below|bawah|budget|bajet|max|less than|within|not more than)\s*(?:of\s*)?(?:rm|myr)?\s*(\d[\d,]{1,5})\b", re.I)
+_RESULT_RE = re.compile(r"✈️ ([A-Z]{3}) → ([A-Z]{3}) · \w{3} \d{1,2} (\w{3}) (\d{4})[^\n]*\n🔥 From ([\d,.]+) ([A-Z]{3})")
+
+
+def log_tap(chat_id, data):
+    try:
+        with _log_lock:
+            TAPS_FILE.parent.mkdir(exist_ok=True)
+            if TAPS_FILE.exists() and TAPS_FILE.stat().st_size > 3_000_000:  # shortcut: one old file kept, months of taps
+                os.replace(TAPS_FILE, TAPS_FILE.with_name("taps.old.jsonl"))
+            with TAPS_FILE.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"time": time.strftime("%Y-%m-%d %H:%M:%S"), "chat": chat_id, "data": str(data)[:64]},
+                                   ensure_ascii=False) + "\n")
+    except Exception:  # counting must never break a button
+        traceback.print_exc()
+
+
+def tap_kind(data):
+    for rx, label in TAP_KINDS:
+        m = re.fullmatch(rx, data)
+        if m:
+            return m.expand(label)
+    return "other button"
+
+
+def clicks(days=30, now=None, skip=()):
+    """The ads-style numbers, free: button taps, how each promo did, and what customers search for."""
+    now = now or time.time()
+    stamp = lambda secs: time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(secs))
+    since, week, last_week = stamp(now - days * 86400), stamp(now - 7 * 86400), stamp(now - 14 * 86400)
+    taps = []
+    for f in (TAPS_FILE.with_name("taps.old.jsonl"), TAPS_FILE):
+        try:
+            taps += [x for x in (json.loads(l) for l in f.read_text("utf-8").splitlines() if l.strip())
+                     if x["time"] >= since and str(x.get("chat")) not in skip]
+        except (OSError, ValueError):
+            pass
+    kinds = {}
+    for x in taps:
+        k = kinds.setdefault(tap_kind(x["data"]), [0, 0])
+        k[0] += 1
+        k[1] += x["time"] >= week
+    per_day = [(stamp(now - i * 86400)[:10], 0) for i in range(13, -1, -1)]
+    count = {d: 0 for d, _ in per_day}
+    for x in taps:
+        if x["time"][:10] in count:
+            count[x["time"][:10]] += 1
+    # each promo that went out: the yes / no / stop taps after it, until that airline's next one (3 days at most)
+    sent = []
+    for who, file, group, name in (("aa", AA_FILE, "banners", "AirAsia"), ("mh", MH_FILE, "promos", "Malaysia Airlines")):
+        st = read_json(file, {})
+        sent += [{"who": who, "airline": name, "title": b["title"], "url": b.get("url", ""), "sent": b["sent"], "to": b.get("sent_to", 0)}
+                 for b in st.get(group, {}).values() if b.get("sent") not in (None, "old", "skipped")]
+        sent += [{"who": who, "airline": name, "title": f"Price drop {k}: {r['drop']['cur']} {r['drop']['price']:,.0f}",
+                  "url": r.get("url", ""), "sent": r["drop"]["sent"], "to": r["drop"].get("sent_to", 0), "dest": k.split("-")[1]}
+                 for k, r in st.get("routes", {}).items() if (r.get("drop") or {}).get("sent")]
+    sent.sort(key=lambda x: x["sent"], reverse=True)
+    for x in sent:
+        start = x["sent"] + ":00"
+        nxt = min([y["sent"] + ":00" for y in sent if y["who"] == x["who"] and y["sent"] > x["sent"]]
+                  + [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.mktime(time.strptime(start, "%Y-%m-%d %H:%M:%S")) + 3 * 86400))])
+        after = [y["data"] for y in taps if start <= y["time"] < nxt]
+        x.update({a: after.count(f"{x['who']}:{a}") for a in ("yes", "no", "stop")},
+                 searched=after.count(f"p:{x['dest']}") if x.get("dest") else None)
+    # what they want: the trips the bot showed them (one per customer, place and day), and the budgets they typed
+    wants, budgets, months = {}, [], {}
+    for chat_file in USERS_DIR.glob("*/chat.jsonl"):
+        if chat_file.parent.name in skip:
+            continue
+        try:
+            lines = [json.loads(x) for x in chat_file.read_text("utf-8").splitlines() if x.strip()]
+        except (OSError, ValueError):
+            continue
+        seen = set()
+        for c in lines:
+            if c.get("time", "") < since:
+                continue
+            if c["who"] == "user":
+                budgets += [int(m.replace(",", "")) for m in _BUDGET_RE.findall(c["text"]) if 30 <= int(m.replace(",", "")) <= 50000]
+                continue
+            for o, d, mon, year, price, cur in _RESULT_RE.findall(c["text"]):
+                w = wants.setdefault(d, {"all": 0, "week": 0, "last_week": 0, "from": {}, "cheapest": None})
+                money = float(price.replace(",", ""))
+                if w["cheapest"] is None or money < w["cheapest"][0]:
+                    w["cheapest"] = (money, cur)
+                if (d, c["time"][:10]) in seen:  # the same customer trying other dates: one search
+                    continue
+                seen.add((d, c["time"][:10]))
+                w["all"] += 1
+                w["week"] += c["time"] >= week
+                w["last_week"] += last_week <= c["time"] < week
+                w["from"][o] = w["from"].get(o, 0) + 1
+                months[f"{mon} {year}"] = months.get(f"{mon} {year}", 0) + 1
+    month_key = lambda m: time.strptime(m, "%b %Y")
+    return {"days": days, "taps": len(taps), "taps_week": sum(x["time"] >= week for x in taps),
+            "tappers_week": len({x["chat"] for x in taps if x["time"] >= week}),
+            "kinds": dict(sorted(kinds.items(), key=lambda kv: -kv[1][0])), "per_day": [(d, count[d]) for d, _ in per_day],
+            "promos": sent[:20], "wants": dict(sorted(wants.items(), key=lambda kv: (-kv[1]["all"], kv[0]))[:15]),
+            "months": dict(sorted(months.items(), key=lambda kv: month_key(kv[0]))), "budgets": sorted(budgets)}
+
+
 class ReviewIdea(BaseModel):
     problem: str = Field(description="what went wrong, in plain words")
     example: str = Field(description="one customer message that shows it")
@@ -4028,6 +4137,8 @@ def handle(token, msg, s):
 
     if not text and msg.get("caption"):  # a photo with words: read the words
         text = msg["caption"].strip()
+    if any(text == b["text"] for row in MENU["keyboard"] for b in row):
+        log_tap(chat_id, "menu:" + text.split(" ", 1)[-1])
     if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
         text = word_command(text) or text
     if chat_id in login_steps and text.startswith("/") and text.lower() not in ("/login", "/logout", "/cancel"):
@@ -4363,6 +4474,7 @@ def handle_button(token, cq, s):
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
         return
+    log_tap(chat_id, cq.get("data", ""))
     day = re.fullmatch(r"f([A-Z]{3})([A-Z]{3})(\d{4}-\d\d-\d\d)(\d{4}-\d\d-\d\d)?", cq.get("data", ""))
     if day:
         origin, dest, out, ret = day.groups()
@@ -4676,7 +4788,7 @@ html{{scroll-behavior:smooth}}
 <div class="brand"><img src="/logo.png" alt=""><div><b>TiketMurah AI</b><small>Admin dashboard</small></div></div>
 <a href="#overview" class="on">Overview</a><a href="#health">Health</a><a href="#today">Today</a><a href="#customers">Customers</a>
 <a href="#searches">Searches</a><a href="#test">Test search</a><a href="#gemini">Gemini</a><a href="#brain">Brain</a>
-<a href="#airasia">AirAsia</a><a href="#mas">MAS</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
+<a href="#airasia">AirAsia</a><a href="#mas">MAS</a><a href="#clicks">Clicks</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
 <form method="post" action="/logout" class="out"><p>Signed in as <b>{user_name}</b></p><button>Sign out</button></form>
 </nav>
 <div>
@@ -4766,6 +4878,10 @@ price drop goes to customers who said yes and fly from that city. Customers are 
 no Gemini. A new flight promo goes to customers as Malaysia Airlines' own picture with a link to their site. Promos that were
 already there on the first check are not sent. Their route pages show no prices, so there are no price-drop alerts here.</small></p>
 {mh_html}</section>
+<section id="clicks" class="full"><h2>Clicks &amp; interest</h2>
+<p><small>Like an ads report, from what the bot already sees (free, no Gemini, no names, your own chat isn't counted): which
+buttons customers tap, how each promo did, and what they search for.</small></p>
+{clicks_html}</section>
 <section id="behaviour" class="full"><h2>Customer behaviour (last 7 days)</h2>
 <p><small>From the chats, free: what customers ask, where they want to go, and why their visits end (a visit ends after
 2 quiet hours; your own chat isn't counted). The self-review explains it in words every night.</small></p>
@@ -4999,6 +5115,67 @@ def behaviour_html(s):
     return "".join(out)
 
 
+def clicks_html(s):
+    c = clicks(30, skip={str(s.get("owner_chat_id") or "")})
+    esc = lambda v: html.escape(str(v), quote=True)
+    pct = lambda n, of: f"{round(100 * n / of)}%" if of else "-"
+    promos = [x for x in c["promos"] if not x.get("dest")]
+    told, yes = sum(x["to"] for x in promos), sum(x["yes"] for x in promos)
+    rising = sorted(((d, w["week"] - w["last_week"]) for d, w in c["wants"].items() if w["week"] > w["last_week"]), key=lambda x: -x[1])
+    top = next(iter(c["wants"]), None)
+    cards = [("Button taps", c["taps_week"], f"last 7 days · {c['taps']} in 30 days"),
+             ("Customers who tapped", c["tappers_week"], "last 7 days"),
+             ("Promo yes rate", pct(yes, told), f"{yes} said yes of {told} promo messages"),
+             ("Top destination", city_name(top) if top else "-", f"{c['wants'][top]['all']} searches in 30 days" if top else "no searches yet")]
+    out = ['<div class="kpis" style="margin:12px 0">' + "".join(
+        f'<div class="kpi"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
+        for k, v, sub in cards) + "</div>"]
+    peak = max([n for _, n in c["per_day"]] + [1])
+    out.append('<h3>Button taps per day (last 14 days)</h3><div role="img" aria-label="Button taps per day: '
+               + esc(", ".join(f"{d[5:]} {n}" for d, n in c["per_day"])) + '" style="display:flex;gap:6px;align-items:flex-end;height:120px;margin:8px 0 4px">'
+               + "".join(f'<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%" title="{esc(d)}: {n} taps">'
+                         f'<small style="font-variant-numeric:tabular-nums">{n or ""}</small>'
+                         f'<div style="width:100%;max-width:28px;height:{max(round(90 * n / peak), 2)}px;background:{"#0b5cd5" if n else "#d6dee9"};border-radius:4px 4px 0 0"></div></div>'
+                         for d, n in c["per_day"]) + '</div><div style="display:flex;gap:6px">'
+               + "".join(f'<small style="flex:1;text-align:center;color:#55657d">{esc(d[8:])}</small>' for d, _ in c["per_day"]) + "</div>")
+    bar = lambda n, of: f'<div style="height:8px;border-radius:4px;background:#0b5cd5;width:{max(round(100 * n / of), 2) if of else 0}%"></div>'
+    most = max([v[0] for v in c["kinds"].values()] + [1])
+    out.append('<div class="two" style="align-items:start"><div class="scroll"><table><tr><th>Which buttons they tap</th>'
+               '<th class="n">7 days</th><th class="n">30 days</th><th style="width:30%"></th></tr>'
+               + ("".join(f"<tr><td>{esc(k)}</td><td class=\"n\">{v[1]}</td><td class=\"n\">{v[0]}</td><td>{bar(v[0], most)}</td></tr>"
+                          for k, v in c["kinds"].items()) or '<tr><td colspan="4"><small>No taps counted yet: counting started with this update.</small></td></tr>')
+               + "</table></div>")
+    out.append('<div class="scroll"><table><tr><th>Trending this week</th><th class="n">This week</th><th class="n">Last week</th></tr>'
+               + ("".join(f"<tr><td>📈 {esc(city_name(d))}</td><td class=\"n\">{c['wants'][d]['week']}</td><td class=\"n\">{c['wants'][d]['last_week']}</td></tr>"
+                          for d, _ in rising[:6]) or '<tr><td colspan="3"><small>Nothing rising yet.</small></td></tr>')
+               + "</table></div></div>")
+    out.append('<h3>How each promo did</h3><div class="scroll"><table><tr><th>Airline</th><th>Promo</th><th>Sent</th>'
+               '<th class="n">Sent to</th><th class="n">Said yes</th><th class="n">No thanks</th><th class="n">Stopped</th>'
+               '<th class="n">Tapped search</th><th class="n">Yes rate</th></tr>'
+               + ("".join(f'<tr><td>{esc(x["airline"])}</td><td>' + (f'<a href="{esc(x["url"])}" target="_blank" rel="noopener">{esc(x["title"])}</a>' if x["url"] else esc(x["title"]))
+                          + f'</td><td>{esc(x["sent"])}</td><td class="n">{x["to"]}</td><td class="n">{x["yes"]}</td><td class="n">{x["no"]}</td>'
+                          f'<td class="n">{x["stop"]}</td><td class="n">{"-" if x["searched"] is None else x["searched"]}</td>'
+                          f'<td class="n">{pct(x["yes"], x["to"]) if not x.get("dest") else "-"}</td></tr>' for x in c["promos"])
+                  or '<tr><td colspan="9"><small>No promo sent in the last 30 days.</small></td></tr>')
+               + "</table></div><p><small>Taps are counted until that airline's next promo (3 days at most). Clicks on "
+               "\"Open on AirAsia\" and other website links can't be counted: Telegram opens them without telling the bot.</small></p>")
+    b = c["budgets"]
+    buckets = [("under 300", lambda x: x < 300), ("300 – 799", lambda x: 300 <= x < 800), ("800 – 1,499", lambda x: 800 <= x < 1500), ("1,500 and up", lambda x: x >= 1500)]
+    out.append('<h3>What people want (last 30 days)</h3><div class="scroll"><table><tr><th>Destination</th><th class="n">Searches</th>'
+               '<th class="n">This week</th><th class="n">Last week</th><th>Mostly from</th><th class="n">Cheapest we showed</th></tr>'
+               + ("".join(f'<tr><td>{esc(city_name(d))} <small>{esc(d)}</small></td><td class="n">{w["all"]}</td><td class="n">{w["week"]}</td>'
+                          f'<td class="n">{w["last_week"]}</td><td>{esc(city_name(max(w["from"], key=w["from"].get)))}</td>'
+                          f'<td class="n">{esc(w["cheapest"][1])} {w["cheapest"][0]:,.0f}</td></tr>' for d, w in c["wants"].items())
+                  or '<tr><td colspan="6"><small>No searches yet.</small></td></tr>') + "</table></div>")
+    out.append('<div class="two" style="align-items:start"><div class="scroll"><table><tr><th>When they want to fly</th><th class="n">Searches</th></tr>'
+               + ("".join(f'<tr><td>{esc(m)}</td><td class="n">{n}</td></tr>' for m, n in c["months"].items())
+                  or '<tr><td colspan="2"><small>none yet</small></td></tr>') + "</table></div>"
+               '<div class="scroll"><table><tr><th>Budgets they typed</th><th class="n">Times</th></tr>'
+               + "".join(f'<tr><td>{esc(k)}</td><td class="n">{sum(map(f, b))}</td></tr>' for k, f in buckets)
+               + f'<tr><td><b>Middle budget</b></td><td class="n"><b>{f"{b[len(b) // 2]:,}" if b else "-"}</b></td></tr></table></div></div>')
+    return "".join(out)
+
+
 def review_html():
     r = read_json(REVIEW_FILE, None)
     if not r:
@@ -5104,7 +5281,7 @@ class Dashboard(BaseHTTPRequestHandler):
         body = PAGE.format(
             kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                          for k, v, sub, tone in kpis),
-            review_html=review_html(), behaviour_html=behaviour_html(s), aa_html=aa_html(s), mh_html=mh_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
+            review_html=review_html(), behaviour_html=behaviour_html(s), clicks_html=clicks_html(s), aa_html=aa_html(s), mh_html=mh_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
             new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'

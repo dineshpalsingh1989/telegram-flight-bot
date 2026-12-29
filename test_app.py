@@ -13,6 +13,7 @@ app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"  # never the real customer folders
 app.USAGE_FILE, app.ai_usage = Path(tempfile.mkdtemp()) / "ai_usage.json", {}
 app.LOG_FILE = Path(tempfile.mkdtemp()) / "logs" / "events.jsonl"  # never the real monitor log
+app.TAPS_FILE = app.LOG_FILE.with_name("taps.jsonl")  # nor the real tap counts
 
 assert app.parse_query("/fly kul per 2099-01-15") == ("KUL", "PER", "2099-01-15", None)
 assert app.parse_query("/fly KUL PER 2099-01-15 2099-01-22")[3] == "2099-01-22"
@@ -2045,6 +2046,32 @@ w = saved.call_args[0][0]["mh_watch"]
 assert w["every_hours"] == 24 and w["tags"] == "Flights, MHholidays" and w["auto_send"] is False, w
 post("/mh/skip", {"key": "https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"}, cookie)
 assert app.read_json(app.MH_FILE, {})["promos"]["https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"]["sent"] == "skipped"
+
+# ---- Clicks & interest: button taps, promo response, what people search for ----
+assert app.tap_kind("d3:1") == "✈️ Opened a flight's details" and app.tap_kind("fKULBKK2027-01-05") == "📅 Tapped a cheaper day / deal fare"
+assert app.tap_kind("menu:Deal alerts") == "☰ Menu: Deal alerts" and app.tap_kind("zzz") == "other button"
+app.TAPS_FILE = tmp / "logs" / "taps.jsonl"
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "mh:no", "message": {"chat": {"id": 3101}, "message_id": 1}}, s)
+    app.handle("t", {"chat": {"id": 3101}, "text": "🎁 Deal alerts"}, s)
+logged = [json.loads(x) for x in app.TAPS_FILE.read_text("utf-8").splitlines()]
+assert [x["data"] for x in logged] == ["mh:no", "menu:Deal alerts"] and logged[0]["chat"] == 3101, logged
+app.log_tap(999, "d1:0")  # the owner's own taps aren't counted
+(app.USERS_DIR / "3201").mkdir(parents=True, exist_ok=True)
+stamp = app.time.strftime("%Y-%m-%d %H:%M:%S")
+app.USERS_DIR.joinpath("3201", "chat.jsonl").write_text("\n".join(json.dumps(x) for x in [
+    {"time": stamp, "who": "user", "text": "bangkok under rm800 in march"},
+    {"time": stamp, "who": "bot", "text": "✈️ KUL → TRZ · Fri 5 Mar 2027 – Tue 9 Mar 2027, return\n🔥 From 412 MYR · 9 options, cheapest first"},
+    {"time": stamp, "who": "bot", "text": "✈️ KUL → TRZ · Sat 6 Mar 2027 – Wed 10 Mar 2027, return\n🔥 From 398 MYR · 9 options, cheapest first"}]) + "\n", "utf-8")
+c = app.clicks(30, skip={"999"})
+assert c["kinds"]["✈️ MAS promos: no thanks"] == [1, 1] and "✈️ Opened a flight's details" not in c["kinds"], c["kinds"]
+w = c["wants"]["TRZ"]
+assert w["all"] == 1 and w["week"] == 1 and w["cheapest"] == (398.0, "MYR") and w["from"] == {"KUL": 1}, w
+assert c["months"]["Mar 2027"] >= 1 and 800 in c["budgets"], c
+mh_row = next(x for x in c["promos"] if x["title"] == "Time for New Destinations")
+assert mh_row["no"] == 1 and mh_row["to"] >= 2 and mh_row["searched"] is None, mh_row
+page = get("/", cookie).wfile.write.call_args[0][0].decode()
+assert 'id="clicks"' in page and "Which buttons they tap" in page and "TRZ" in page and "Time for New Destinations" in page
 app.LOG_FILE = real_log
 
 
