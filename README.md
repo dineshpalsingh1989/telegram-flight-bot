@@ -246,6 +246,20 @@ Messages go out only between 10 am and 9 pm, and each sale goes out once. "airas
 
 The bot uses an honest name ("TiketMurahBot"), reads at most 25 pages a check, 3 seconds apart, and never touches booking pages. If AirAsia blocks it or changes its pages, the dashboard says "Couldn't read everything" and the bot doesn't try to get around it. The route list comes from AirAsia's sitemap, once a month (`logs/aa_routes.json`); what it saw is in `logs/airasia.json`.
 
+## Malaysia Airlines watch
+
+Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaairlines.com/my/en/promotions
+(`/content/mh/my/en/promotions.model.json`, one request, allowed by their robots.txt), with plain code, no Gemini.
+
+- Promos already there on the first check are old news and are not sent.
+- A new promo tagged **Flights** (the tags are a dashboard setting) that hasn't passed its end date goes to customers
+  as Malaysia Airlines' own picture with an "Open on Malaysia Airlines" button, between 10 am and 9 pm.
+- It has its own opt-in, separate from AirAsia: customers never asked get the first promo once with "Yes / No thanks";
+  after that only those who said yes. "mas promos" shows what's on, "stop mas" stops them. Customers who said no to
+  AirAsia promos (or blocked the bot) are not asked.
+- Their route pages show no prices, so there are no price-drop alerts for Malaysia Airlines.
+- Dashboard section "Malaysia Airlines watch": the promos, Send / Don't send, who said yes, and the settings.
+
 ## Customers
 
 Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @username, language, first and last seen, message count) and `chat.jsonl` (every message both ways, and which flights they tapped) and `trip.json` (the trip being planned, so a restart never makes the bot forget it). When Gemini helps, it reads the last few messages of `chat.jsonl` so it knows what "5 days" or "both ways" is answering. The dashboard's **Customers** table lists them, and **Open chat** shows a whole conversation. Telegram doesn't give bots a user's country, so it shows the airport they fly from and their app language instead.
