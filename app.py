@@ -2879,13 +2879,21 @@ def clicks(days=30, now=None, skip=()):
                   "url": r.get("url", ""), "sent": r["drop"]["sent"], "to": r["drop"].get("sent_to", 0), "dest": k.split("-")[1]}
                  for k, r in st.get("routes", {}).items() if (r.get("drop") or {}).get("sent")]
     sent.sort(key=lambda x: x["sent"], reverse=True)
+    answers = []  # yes / no / stop under promos: the watchers log them in events.jsonl (from the first promo on)
+    for f in (LOG_FILE.with_name("events.old.jsonl"), LOG_FILE):
+        try:
+            answers += [x for x in (json.loads(l) for l in f.read_text("utf-8").splitlines() if '"airasia"' in l or '"mas promo"' in l)
+                        if re.fullmatch(r"(aa|mh):(yes|no|stop)", x.get("text", "")) and x["time"] >= since and str(x.get("chat")) not in skip]
+        except (OSError, ValueError):
+            pass
     for x in sent:
         start = x["sent"] + ":00"
         nxt = min([y["sent"] + ":00" for y in sent if y["who"] == x["who"] and y["sent"] > x["sent"]]
                   + [time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.mktime(time.strptime(start, "%Y-%m-%d %H:%M:%S")) + 3 * 86400))])
-        after = [y["data"] for y in taps if start <= y["time"] < nxt]
-        x.update({a: after.count(f"{x['who']}:{a}") for a in ("yes", "no", "stop")},
-                 searched=after.count(f"p:{x['dest']}") if x.get("dest") else None)
+        x.update({a: len({y["chat"] for y in answers if y["text"] == f"{x['who']}:{a}" and start <= y["time"] < nxt})
+                  for a in ("yes", "no", "stop")},  # people, not taps: tapping yes twice is one yes
+                 searched=len({y["chat"] for y in taps if y["data"] == f"p:{x['dest']}" and start <= y["time"] < nxt})
+                 if x.get("dest") else None)
     # what they want: the trips the bot showed them (one per customer, place and day), and the budgets they typed
     wants, budgets, months = {}, [], {}
     for chat_file in USERS_DIR.glob("*/chat.jsonl"):
