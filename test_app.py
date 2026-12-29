@@ -1887,6 +1887,7 @@ assert b["asked"]["hotels"] == 1 and b["asked"]["deals / promo"] == 1 and b["msg
 assert b["examples"]["left while the bot asked a question"][0]["said"] == "hotels"
 assert "Why visits ended" in app.behaviour_html(s) and "Tapped a flight" in app.behaviour_html(s)
 assert app._stop_reason("Sorry, I didn't get that 🙏", False, False) == "bot didn't understand"
+assert app._stop_reason("You're welcome 😊 Have a great trip! ✈️", False, True) == "said thanks (happy)"
 assert app._stop_reason("😕 6 flights found, but none match: direct only.", False, False) == "no flights found"
 
 # nightly backup (no keys inside) + quiet Telegram copy; Monday's summary; each only once

@@ -2186,6 +2186,10 @@ def _stop_reason(bot_text, tapped, saw_results):
         return "an error"
     if "cheap flight finder" in b or "which city do you usually fly from" in b.lower():
         return "left after the welcome"
+    if b.startswith("🎁 Where would you like cheap flight deals"):
+        return "opened the deals menu, didn't pick"
+    if b.startswith(("You're welcome", "Sama-sama")) or "Have a great trip" in b:
+        return "said thanks (happy)"
     if tapped:
         return "tapped a flight (likely went to book)"
     if re.search(r"options, cheapest first|Hotels in|day-by-day|trip plan", b) or b.startswith("🎁 Deals"):
@@ -4377,7 +4381,7 @@ def mark_seen():
     write_json(seen_file(), {"seen": time.strftime("%Y-%m-%d %H:%M:%S")})
 
 
-_GOOD_STOP = ("tapped a flight (likely went to book)", "saw results, didn't tap")
+_GOOD_STOP = ("tapped a flight (likely went to book)", "saw results, didn't tap", "said thanks (happy)")
 
 
 def behaviour_html(s):
