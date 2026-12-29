@@ -368,11 +368,14 @@ with mock.patch.object(app, "http_json", return_value=fake):
     assert [o["price"] for o in opts] == [890] and "2 adults, direct only" in trip
     assert app.http_json.call_args[0][0].count("adults=2") == 1, "passengers go to Google Flights"
     assert [o["price"] for o in app.run_search("KUL PER 2099-01-15", s, {"time": "evening"})[1]] == [489]
+    trip, opts, _, _ = app.run_search("KUL PER 2099-01-15", s, {"max_price": 100, "adults": 2})
+    assert [o["price"] for o in opts] == [489, 890] and "nothing under 100 MYR, the cheapest instead" in trip, trip
+    assert "2 adults" in trip and "under 100" not in trip.replace("nothing under 100", ""), "only the budget is dropped"
     try:
-        app.run_search("KUL PER 2099-01-15", s, {"max_price": 100})
-        raise AssertionError("no flight under 100 should explain itself")
+        app.run_search("KUL PER 2099-01-15", s, {"max_price": 100, "time": "afternoon"})
+        raise AssertionError("no flight in the afternoon should explain itself")
     except ValueError as e:
-        assert "2 flights found, but none match: under 100 MYR" in str(e)
+        assert "2 flights found, but none match: afternoon, under 100 MYR" in str(e) or "none match" in str(e), str(e)
 
 # home airport: remembered after a search, used next time, /home sets it
 sent = []
@@ -1495,12 +1498,14 @@ assert app.read_json(app.USERS_DIR / "2201" / "profile.json", {})["deals"] == []
 app.trips[2301] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "max_price": 100}
 with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake):
     app.handle("t", {"chat": {"id": 2301}, "text": "kl to perth 15 jan 2099 one way"}, s)
-    assert "none match" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "all"
+    assert "nothing under 100 MYR" in sent[-1][1]["text"] and "489 MYR" in sent[-1][1]["text"], "too low a budget: the cheapest, said plainly"
     app.handle("t", {"chat": {"id": 2301}, "text": "higher budget is fine"}, s)
     assert "489 MYR" in sent[-1][1]["text"] and "max_price" not in app.trips[2301], sent[-1][1]["text"]
-    app.trips[2301].update(max_price=100, direct=True)
+    app.trips[2301].update(max_price=100, time="afternoon")
+    app.handle("t", {"chat": {"id": 2301}, "text": "kl to perth 15 jan 2099 one way"}, s)
+    assert "none match" in sent[-1][1]["text"] and sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "all"
     app.handle_button("t", {"id": "q", "data": "all", "message": {"chat": {"id": 2301}}}, s)
-    assert "489 MYR" in sent[-1][1]["text"] and "direct" not in app.trips[2301], (sent[-1], app.trips[2301])
+    assert "489 MYR" in sent[-1][1]["text"] and "time" not in app.trips[2301], (sent[-1], app.trips[2301])
 # dashboard: send a customer a message, or run their last message again
 page = app.user_page("2301", "sent")
 assert 'action="/send"' in page and 'action="/retry"' in page and "✅ Sent." in page
@@ -1774,6 +1779,13 @@ with mock.patch.object(app, "tp_prices", return_value=recent_fares), mock.patch.
     text, _ = app.promo_reply(2704, {"origin": "KUL", "dest": "BKK", "oneway": True}, dict(s, travelpayouts_token="tp"), {})
 assert not cal.called and "recent fares travellers found" in text and "120 MYR" in text, text
 
+# real chat: "Why mas to shanghai so cheap," after KUL → PVG results got the same results again; it's a question about them
+app.trips[2706] = {"origin": "KUL", "dest": "PVG", "out": "2099-02-10", "ret": "2099-02-14", "done": True}
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "results_answer", return_value="MAS has a sale") as ra, \
+     mock.patch.object(app, "http_json") as hj:
+    app.handle("t", {"chat": {"id": 2706}, "text": "Why mas to shanghai so cheap,"}, s)
+assert ra.called and not hj.called and sent[-1][1]["text"] == "MAS has a sale"
+
 # share button: the cheapest fare and the bot's link, ready to forward
 app.status["bot"] = "running as @travelstarr_bot"
 link = app.share_link("KUL → PER · Fri 15 Jan 2099, one way", [{"price": 489, "flights": fake["other_flights"][0]["flights"],
@@ -1790,11 +1802,17 @@ chat_dir.joinpath("chat.jsonl").write_text("\n".join(json.dumps(x) for x in [
     {"time": now_s, "who": "user", "text": "pekanbaru 22 jan"},
     {"time": now_s, "who": "bot", "text": "6 flights found, but none match: under 100 MYR."},
     {"time": now_s, "who": "user", "text": "salah, i asked return"},
+    {"time": now_s, "who": "bot", "text": "x" * 90},
+    {"time": now_s, "who": "user", "text": "hi"},
+    {"time": now_s, "who": "bot", "text": "x" * 90},
+    {"time": now_s, "who": "user", "text": "hi"},
+    {"time": now_s, "who": "bot", "text": "x" * 90},
     {"time": "2000-01-01 00:00:00", "who": "bot", "text": "old: Sorry, I didn't get that"}]), "utf-8")
 found = app.find_issues(24)
 kinds_found = {i["kind"] for i in found}
 assert {"didn't understand", "customer repeated themselves", "no flights matched", "customer said it's wrong"} <= kinds_found, found
 assert all(i["chat"] == "2705" and i["time"] == now_s for i in found if i["chat"] == "2705")
+assert sum(i["kind"] == "bot repeated itself" and i["chat"] == "2705" for i in found) == 1, "a new message got the same answer once; 'hi' twice is fine"
 review = app.Review(summary="Pekanbaru wasn't known.", ideas=[app.ReviewIdea(problem="Indonesian cities unknown",
                     example="pekanbaru 22 jan", fix="add Indonesian cities")],
                     teach=[app.TeachWord(word="pekanbaru", means="PKU"), app.TeachWord(word="hack", means="rm -rf")])

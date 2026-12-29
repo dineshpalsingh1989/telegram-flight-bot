@@ -352,6 +352,13 @@ def run_search(query, s, prefs=None):
     wanted = prefs_txt(prefs, s["currency"])
     trip = (f"{origin} → {dest} · {nice_date(out)}" + (f" – {nice_date(ret)}, return" if ret else ", one way")
             + (f" · {wanted}" if wanted else ""))
+    if everything and not options and prefs.get("max_price"):
+        # only the budget is too low: show the cheapest anyway, said plainly (the self-review's top finding, Dec 2026)
+        loose = {k: v for k, v in prefs.items() if k != "max_price"}
+        options = [o for o in everything if matches(o, loose)]
+        if options:
+            trip = trip.replace(f" · {wanted}", "") + (f" · {prefs_txt(loose, s['currency'])}" if prefs_txt(loose, s["currency"]) else "") \
+                + f" · 😕 nothing under {prefs['max_price']:,} {s['currency']}, the cheapest instead"
     if everything and not options:
         raise ValueError(f"{plural(len(everything), 'flight')} found, but none match: {wanted}. "
                          "Try without that, e.g. say a higher budget or another time.")
@@ -2082,7 +2089,7 @@ def find_issues(hours=24, now=None):
             lines = [json.loads(x) for x in chat_file.read_text("utf-8").splitlines() if x.strip()]
         except (OSError, ValueError):
             continue
-        said, last_bot, last_said, who = "", None, None, chat_file.parent.name
+        said, prev_said, last_bot, last_said, who = "", None, None, None, chat_file.parent.name
         for c in lines:
             text, recent = str(c.get("text", "")), c.get("time", "") >= since
             if c.get("who") == "user":
@@ -2090,12 +2097,13 @@ def find_issues(hours=24, now=None):
                     issues.append({"kind": "customer repeated themselves", "said": text, "time": c["time"], "chat": who})
                 elif recent and _COMPLAINT_RE.search(text.lower()):
                     issues.append({"kind": "customer said it's wrong", "said": text, "time": c["time"], "chat": who})
-                said, last_said = text, text
+                prev_said, said, last_said = said, text, text
                 continue
             kind = ("didn't understand" if text.startswith("Sorry, I didn't get that") else
                     "no flights matched" if "none match" in text else
                     "something went wrong" if text.startswith(("Something went wrong", "Couldn't", "I couldn't")) else
-                    "bot repeated itself" if text == last_bot and len(text) > 80 and not said.startswith("[") else None)
+                    "bot repeated itself" if text == last_bot and len(text) > 80 and not said.startswith("[")
+                    and said != prev_said else None)  # the same answer to a new message (not "hi" twice)
             if recent and kind:
                 issues.append({"kind": kind, "said": said, "bot": text[:400], "time": c["time"], "chat": who})
             last_bot = text
@@ -3387,7 +3395,9 @@ def handle(token, msg, s):
                 slots.pop("choices", None)
             # a question about the results just shown ("is that return price?"): answer it, don't search again
             about_results = (before.get("done") and _QUESTION_RE.search(low.strip()) and not _DATE_RE.search(low)
-                             and not _places(apply_brain(text), apply_brain(text).lower())
+                             # "why MAS to shanghai so cheap?" names the trip shown: still a question about it
+                             and all(code in (before.get("origin"), before.get("dest"))
+                                     for _, code, _ in _places(apply_brain(text), apply_brain(text).lower()))
                              and all(slots.get(k) == before.get(k) for k in _TRIP_KEYS) and not _CHEAPER_RE.search(low)
                              and not PROMO_RE.search(low))
             # words in another script the brain hasn't learned ("单程 esok"): let Gemini read them and teach us
