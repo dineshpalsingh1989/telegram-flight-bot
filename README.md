@@ -230,6 +230,22 @@ The free brain reads messages with rules. On top of that it keeps a list of lear
 
 It can learn place names, one way, direct, back (return), to, from, today, tomorrow, the day after tomorrow, morning, afternoon, evening, weekend, cheapest and trip lengths ("5 days"). It never learns numbers, dates, words it already knows, or English words as "ignore".
 
+## AirAsia watch
+
+Every 6 hours (you can change it in the dashboard) the bot reads two kinds of public airasia.com pages with plain code, no Gemini. AirAsia's robots.txt allows both:
+
+- **The homepage sale banners.** A new banner with a sale word ("off to", "free seats", "as low as"...) and no skip word (hotel, ride, perfume...) counts as a flight sale. It goes to customers as AirAsia's own picture, with an **Open on AirAsia** button. Customers who were never asked get it once with **🔔 Yes, tell me AirAsia promos / No thanks**. After that, only the ones who said yes get sales.
+- **The route pages** ("Cheap Flights from Kuala Lumpur to Bangkok from MYR 253"). The bot keeps each route's price history. When a price falls 20% below its usual price, customers who said yes and fly from that city get a message with a search button.
+
+Messages go out only between 10 am and 9 pm, and each sale goes out once. "airasia promos" shows the sales on now; "stop airasia" stops them. A customer who blocked the bot is never sent promos again. A new customer who says /start during a sale sees it once. The dashboard's **AirAsia** section shows:
+
+- every banner, with **Send to customers** and **Don't send** buttons
+- the route prices
+- who said yes
+- settings: on/off, how often, which routes, the drop %, automatic sending, and the sale and skip words
+
+The bot uses an honest name ("TiketMurahBot"), reads at most 25 pages a check, 3 seconds apart, and never touches booking pages. If AirAsia blocks it or changes its pages, the dashboard says "Couldn't read everything" and the bot doesn't try to get around it. The route list comes from AirAsia's sitemap, once a month (`logs/aa_routes.json`); what it saw is in `logs/airasia.json`.
+
 ## Customers
 
 Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @username, language, first and last seen, message count) and `chat.jsonl` (every message both ways, and which flights they tapped) and `trip.json` (the trip being planned, so a restart never makes the bot forget it). When Gemini helps, it reads the last few messages of `chat.jsonl` so it knows what "5 days" or "both ways" is answering. The dashboard's **Customers** table lists them, and **Open chat** shows a whole conversation. Telegram doesn't give bots a user's country, so it shows the airport they fly from and their app language instead.

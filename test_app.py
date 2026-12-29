@@ -1910,6 +1910,83 @@ with mock.patch.object(app, "run_review"), mock.patch.object(app, "tg_file"), mo
     app.daily_jobs(s_owner, monday)
 assert tgm.call_count == 1 and tgm.call_args.kwargs["disable_notification"] and "Weekly summary" in tgm.call_args.kwargs["text"]
 assert "💡 Self-review" in app.weekly_summary() or not json.loads(app.REVIEW_FILE.read_text("utf-8"))["ideas"]
+
+# ---- AirAsia watcher: banners and route pages from airasia.com, no Gemini; customers opt in, asked once ----
+app.AA_FILE, app.AA_ROUTES_FILE = tmp / "airasia.json", tmp / "aa_routes.json"
+def banner(t, sub, img, url):
+    return '{\\"title\\":\\"%s\\",\\"subTitle\\":\\"%s\\",\\"backgroundImageUrl\\":\\"%s\\",\\"redirectionUrl\\":\\"%s\\"}' % (t, sub, img, url)
+home_page = ('<script>self.__next_f.push([1,"{\\"items\\":[' + ",".join([
+    banner("Enjoy MYR 200 OFF to China", "Fly to Beijing, Shanghai \\u0026 more from as low as MYR 380.",
+           "https://static.airasia.com/cosmos/images/carouselwidget/my/china.jpg", "https://www.airasia.com/campaigns/china/"),
+    banner("Up to 20% OFF Hotels in Malaysia", "Savings on stays with code JOMSTAY",
+           "https://static.airasia.com/cosmos/images/carouselwidget/my/hotel.jpg", "https://www.airasia.com/hotels/en/gb/"),
+    banner("One-Time Change Fee, on us", "Enjoy one flight change with no extra charges.",
+           "https://static.airasia.com/cosmos/images/carouselwidget/my/fee.jpg", "https://evil.example/phish")]) + ']}"])</script>')
+got = app.aa_banners(home_page)
+assert [b["title"] for b in got] == ["Enjoy MYR 200 OFF to China", "Up to 20% OFF Hotels in Malaysia", "One-Time Change Fee, on us"], got
+assert "Shanghai & more" in got[0]["sub"] and got[2]["url"] == app.AA_HOME, "only links to airasia.com"
+cfg = app.aa_settings({})
+assert [app.aa_is_flight(b, cfg) for b in got] == [True, False, False], "a flight sale; not hotels or a fee notice"
+assert app.aa_route_price("<title>Cheap Flights from Kuala Lumpur to Bangkok from MYR 1,253 | AirAsia MOVE</title>") == ("MYR", 1253.0)
+assert app.word_command("stop airasia") == "/stopaa" and app.word_command("airasia promos") == "/aa"
+app.write_json(app.AA_ROUTES_FILE, {"at": app.time.time(), "routes": {"KUL-BKK": "https://www.airasia.com/flights/from-kuala-lumpur-kul-to-bangkok-bkk/"}})
+prices = iter([300, 310, 300, 200])
+def aa_get(url, timeout=30):
+    return home_page if url == app.AA_HOME else f"<title>Cheap Flights from Kuala Lumpur to Bangkok from MYR {next(prices)} | AirAsia</title>"
+s_aa = dict(s, bot_token="t", aa_watch={"routes": "KUL-BKK", "alert_routes": False})
+with mock.patch.object(app, "_aa_get", side_effect=aa_get), mock.patch.object(app.time, "sleep"):
+    for _ in range(4):
+        st = app.aa_check(s_aa, force=True)
+    assert app.aa_check(s_aa) is not None and next(prices, None) is None, "not due again yet: no more pages read"
+r = st["routes"]["KUL-BKK"]
+assert r["price"] == 200 and r["usual"] == 300 and r["drop"]["sent"] is None and not st["problem"], st
+for cid, prof in {3001: {"aa_promos": True}, 3002: {}, 3003: {"aa_promos": False}, 3004: {"aa_asked": "2026-12-01"}}.items():
+    (app.USERS_DIR / str(cid)).mkdir(parents=True, exist_ok=True)
+    app.write_json(app.USERS_DIR / str(cid) / "profile.json", {"id": cid, "messages": 3, **prof})
+    app.homes[str(cid)] = "KUL"
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.aa_deliver(s_aa, hour=3)
+    assert not sent, "never at night"
+    app.aa_deliver(s_aa, hour=12)
+    photos = {m[1]["chat_id"]: m[1] for m in sent if m[0] == "sendPhoto"}
+    drops = [m[1] for m in sent if m[0] == "sendMessage"]
+    assert 3001 in photos and 3002 in photos and 3003 not in photos and 3004 not in photos, photos.keys()
+    assert photos[3001]["photo"].endswith("china.jpg") and "AirAsia sale is ON" in photos[3001]["caption"]
+    assert photos[3001]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "aa:stop"
+    assert photos[3002]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "aa:yes", "never asked: the question"
+    assert [d["chat_id"] for d in drops] == [3001] and "MYR 200" in drops[0]["text"] and "usually about 300" in drops[0]["text"]
+    assert drops[0]["reply_markup"]["inline_keyboard"][1][0]["callback_data"] == "p:BKK"
+    assert app.read_json(app.USERS_DIR / "3002" / "profile.json", {})["aa_asked"], "asked once"
+    n = len(sent)
+    app.aa_deliver(s_aa, hour=13)
+    assert len(sent) == n, "each sale and drop goes out once"
+    app.handle_button("t", {"id": "q", "data": "aa:yes", "message": {"chat": {"id": 3002}, "message_id": 1}}, s)
+    assert app.read_json(app.USERS_DIR / "3002" / "profile.json", {})["aa_promos"] is True and "stop airasia" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 3002}, "text": "airasia promos"}, s)
+    assert "Enjoy MYR 200 OFF to China" in sent[-1][1]["text"] and "on the list" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 3002}, "text": "stop airasia"}, s)
+    assert app.read_json(app.USERS_DIR / "3002" / "profile.json", {})["aa_promos"] is False and "stopped" in sent[-1][1]["text"]
+    sent.clear()
+    app.handle("t", {"chat": {"id": 3005}, "text": "/start", "from": {"first_name": "Ali"}}, s)
+    assert sent[0][0] == "sendMessage" and sent[1][0] == "sendPhoto" and "Good timing" in sent[1][1]["caption"], sent
+    app.trips.pop(3005, None)
+    app.handle("t", {"chat": {"id": 3005}, "text": "/start"}, s)
+    assert [m[0] for m in sent].count("sendPhoto") == 1, "a new customer sees the sale once"
+blocked = mock.Mock(side_effect=app.urllib.error.HTTPError("u", 403, "blocked", {}, None))
+with mock.patch.object(app, "tg", blocked):
+    assert not app._aa_send("t", 3001, "sendPhoto", photo="x")
+assert app.read_json(app.USERS_DIR / "3001" / "profile.json", {})["aa_promos"] is False, "blocked the bot: no more promos"
+page = get("/", cookie).wfile.write.call_args[0][0].decode()
+assert 'id="airasia"' in page and "Enjoy MYR 200 OFF to China" in page and "KUL-BKK" in page and "📣 sent to" in page, "dashboard shows the watcher"
+d, saved = post("/aawatch", {"on": "on", "every_hours": "1", "drop_pct": "30", "routes": "KUL-PVG", "sale_words": "sale"}, cookie)
+w = saved.call_args[0][0]["aa_watch"]
+assert w["every_hours"] == 3 and w["drop_pct"] == 30 and w["routes"] == "KUL-PVG" and w["auto_send"] is False and w["on"] is True, w
+st = app.read_json(app.AA_FILE, {})
+st["banners"]["new sale"] = dict(st["banners"]["enjoy myr 200 off to china"], title="New sale", sent=None)
+app.write_json(app.AA_FILE, st)
+post("/aa/skip", {"key": "new sale"}, cookie)
+assert app.read_json(app.AA_FILE, {})["banners"]["new sale"]["sent"] == "skipped", "you can stop one going out"
 app.LOG_FILE = real_log
 
 

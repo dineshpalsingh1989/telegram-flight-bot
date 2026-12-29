@@ -52,6 +52,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "you book on the airline's official site or Google Flights.\n\n"
         "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
         "🎁 \"deal alerts\": the cheapest flights to Asia, Japan, Europe... every week\n"
+        "🔥 \"airasia promos\": I tell you when AirAsia starts a sale\n"
         "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
         "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
         "Or tap the buttons below 👇")
@@ -2110,6 +2111,358 @@ def deals_button(token, chat_id, data, message_id, s):
         say("I couldn't find deals there right now 😕 I'll try again next week.")
 
 
+# ---------- AirAsia watcher: airasia.com's public sale banners and route pages (robots.txt allows both), no Gemini ----------
+AA_FILE = LOG_FILE.with_name("airasia.json")  # what it saw: banners, route prices, when it last looked
+AA_ROUTES_FILE = LOG_FILE.with_name("aa_routes.json")  # "KUL-BKK" -> its AirAsia page, from their sitemap (monthly)
+AA_HOME = "https://www.airasia.com/en/gb/"
+AA_UA = "Mozilla/5.0 (compatible; TiketMurahBot/1.0; price watcher)"  # honest name: if AirAsia blocks it, it stops, no tricks
+AA_DEFAULTS = {"on": True, "every_hours": 6, "auto_send": True, "alert_routes": True, "drop_pct": 20,
+               "routes": "KUL-BKK, KUL-DPS, KUL-PVG, KUL-SIN, KUL-HKT, KUL-NRT, KUL-ICN, KUL-BKI, KUL-KCH, PEN-KUL",
+               "sale_words": "sale, off to, free seats, as low as, fares from, fly from, low fare, low fares, promo fare, promo fares",
+               "skip_words": "hotel, hotels, ride, perfume, duty-free, insurance, movetix, concert, snap, voucher"}
+AA_MAX_ROUTES = 25  # pages a check, 3 s apart: less than one person browsing
+_aa_lock = threading.Lock()
+_AA_BANNER_RE = re.compile(r'\{"title":"((?:[^"\\]|\\.)*)","subTitle":"((?:[^"\\]|\\.)*)",'
+                           r'"backgroundImageUrl":"(https://static\.airasia\.com/[^"\\]+)","redirectionUrl":"([^"\\]*)"')
+_AA_PRICE_RE = re.compile(r"<title>[^<]*?\bfrom ([A-Z]{3}) ([\d,]+(?:\.\d+)?)")
+_AA_ROUTE_RE = re.compile(r"<loc>(https://www\.airasia\.com/flights/from-[a-z0-9-]+-([a-z]{3})-to-[a-z0-9-]+-([a-z]{3})/)</loc>")
+
+
+def aa_settings(s):
+    return {**AA_DEFAULTS, **(s.get("aa_watch") or {})}
+
+
+def _aa_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": AA_UA, "Accept-Language": "en"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def aa_banners(page):
+    """The homepage's banners [{title, sub, img, url}]: their JSON sits escaped inside a script."""
+    def text(x):
+        try:
+            return json.loads(f'"{x}"').strip()
+        except ValueError:
+            return x.strip()
+    out, seen = [], set()
+    for t, sub, img, url in _AA_BANNER_RE.findall(page.replace('\\"', '"')):
+        t = text(t)
+        if t and t.lower() not in seen:
+            seen.add(t.lower())
+            out.append({"title": t[:120], "sub": text(sub)[:400], "img": img,
+                        "url": url if url.startswith("https://www.airasia.com/") else AA_HOME})  # only AirAsia's own site
+    return out
+
+
+def aa_is_flight(b, cfg):
+    """A flight sale: one of the sale words, none of the skip words (hotels, rides, perfume...)."""
+    text = f"{b['title']} {b['sub']} {b['url']}".lower()
+    has = lambda w: re.search(rf"(?<!\w){re.escape(w)}(?!\w)", text)
+    words = lambda k: [w.strip().lower() for w in cfg[k].split(",") if w.strip()]
+    return any(has(w) for w in words("sale_words")) and not any(has(w) for w in words("skip_words"))
+
+
+def aa_route_price(page):
+    """"Cheap Flights from Kuala Lumpur to Bangkok from MYR 253" -> ("MYR", 253.0), or None."""
+    m = _AA_PRICE_RE.search(page)
+    return (m[1], float(m[2].replace(",", ""))) if m else None
+
+
+def aa_route_map():
+    """Route -> AirAsia page, from their flights sitemap (about 27 MB, read as it streams): fetched once a month."""
+    data = read_json(AA_ROUTES_FILE, {})
+    if data.get("routes") and time.time() - data.get("at", 0) < 30 * 86400:
+        return data["routes"]
+    routes = {}
+    for sm in re.findall(r"<loc>(https://www\.airasia\.com/flights/sitemap/routes-en-gb-\d+\.xml)</loc>",
+                         _aa_get("https://www.airasia.com/flights/sitemap.xml")):
+        req = urllib.request.Request(sm, headers={"User-Agent": AA_UA})
+        with urllib.request.urlopen(req, timeout=120) as r:
+            for line in r:
+                for url, o, d in _AA_ROUTE_RE.findall(line.decode("utf-8", "replace")):
+                    routes.setdefault(f"{o}-{d}".upper(), url)
+    if not routes:  # the sitemap changed: keep the old list
+        return data.get("routes", {})
+    AA_ROUTES_FILE.parent.mkdir(exist_ok=True)
+    write_json(AA_ROUTES_FILE, {"at": time.time(), "routes": routes})
+    return routes
+
+
+def aa_route_list(cfg):
+    """The routes you typed in the dashboard, then (if ticked) the routes of customers' price alerts."""
+    want = [f"{o}-{d}" for o, d in re.findall(r"\b([A-Z]{3})\s*(?:-|>|→|to)\s*([A-Z]{3})\b", cfg["routes"].upper())]
+    if cfg["alert_routes"]:
+        want += [f"{a['origin']}-{a['dest']}" for f in USERS_DIR.glob("*/alerts.json") for a in read_json(f, [])]
+    return list(dict.fromkeys(want))[:AA_MAX_ROUTES]
+
+
+def aa_check(s, force=False):
+    """Every few hours (dashboard setting): read the banners and the route pages, note new sales and big drops."""
+    cfg = aa_settings(s)
+    with _aa_lock:
+        st = read_json(AA_FILE, {})
+        st.setdefault("banners", {}), st.setdefault("routes", {})
+        if not force and (not cfg["on"] or time.time() - st.get("checked_at", 0) < cfg["every_hours"] * 3600 - 120):
+            return st
+        now, today, problems = time.strftime("%Y-%m-%d %H:%M"), date.today().isoformat(), []
+        st["checked_at"], st["checked"] = time.time(), now
+        try:
+            found = aa_banners(_aa_get(AA_HOME))
+            if not found:
+                problems.append("homepage read, but no banners in it (AirAsia changed the page?)")
+        except Exception as e:  # blocked or offline: say so on the dashboard, try again next time
+            found = []
+            problems.append(f"homepage: {e}")
+        for b in found:
+            old = st["banners"].get(b["title"].lower())
+            if old:
+                old.update(b, last=now, live=True)
+            else:
+                st["banners"][b["title"].lower()] = dict(b, first=now, last=now, live=True, flight=aa_is_flight(b, cfg), sent=None)
+                record("airasia", "new banner: " + b["title"])
+        if found:
+            for k, b in list(st["banners"].items()):
+                b["live"] = k in {x["title"].lower() for x in found}
+                if not b["live"] and b["last"] < (date.today() - timedelta(days=30)).isoformat():
+                    del st["banners"][k]
+        try:
+            pages = aa_route_map()
+        except Exception as e:
+            pages = {}
+            problems.append(f"route list: {e}")
+        for i, key in enumerate(aa_route_list(cfg)):
+            r = st["routes"].setdefault(key, {"history": []})
+            if not pages.get(key):
+                r["note"] = "AirAsia has no page for this route" if pages else "route list not loaded"
+                continue
+            r["url"] = pages[key]
+            try:
+                if i:
+                    time.sleep(3)
+                got = aa_route_price(_aa_get(r["url"]))
+            except Exception as e:
+                r["note"] = f"couldn't read it ({e})"
+                problems.append(f"{key}: {e}")
+                continue
+            if not got:
+                r["note"] = "no price on the page"
+                continue
+            cur, price = got
+            past = sorted(p for _, p in r["history"][-20:])
+            usual = past[len(past) // 2] if len(past) >= 3 else None  # the middle price of the last 20 checks
+            r["history"] = (r["history"] + [[today, price]])[-60:]
+            r.update(cur=cur, price=price, usual=usual, note="", checked=now)
+            fresh = not r.get("alerted_on") or price < r.get("alerted", 0) or r["alerted_on"] < (date.today() - timedelta(days=7)).isoformat()
+            if usual and price <= usual * (1 - cfg["drop_pct"] / 100) and fresh:
+                r["drop"] = {"price": price, "usual": usual, "cur": cur, "at": now, "sent": None}
+                record("airasia", f"price drop {key}: {price:,.0f} (usually {usual:,.0f})")
+        st["problem"] = "; ".join(problems)[:400]
+        AA_FILE.parent.mkdir(exist_ok=True)
+        write_json(AA_FILE, st)
+        return st
+
+
+def aa_customers():
+    for pf in USERS_DIR.glob("*/profile.json"):
+        yield int(pf.parent.name), read_json(pf, {})
+
+
+def aa_keys(url, opted, search=None):
+    rows = [[{"text": "✈️ Open on AirAsia", "url": url}]] + ([[search]] if search else [])
+    return {"inline_keyboard": rows + [[{"text": "🔕 Stop AirAsia promos", "callback_data": "aa:stop"}] if opted else
+                                       [{"text": "🔔 Yes, tell me AirAsia promos", "callback_data": "aa:yes"},
+                                        {"text": "No thanks", "callback_data": "aa:no"}]]}
+
+
+def aa_caption(b, intro="🔥 <b>AirAsia sale is ON</b>"):
+    e = html.escape
+    return (f"{intro}\n<b>{e(b['title'])}</b>\n{e(b['sub'])}\n\n"
+            "<i>Spotted on airasia.com by TiketMurah AI. Book on AirAsia's official site, it sells out fast.</i>")
+
+
+def _aa_send(token, cid, method, **kw):
+    """True if sent; a customer who blocked the bot is never sent promos again."""
+    try:
+        tg(token, method, chat_id=cid, parse_mode="HTML", **kw)
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 403:
+            update_profile(cid, aa_promos=False)
+        else:
+            log_error()
+    except Exception:
+        log_error()
+    return False
+
+
+def aa_send_sale(s, b):
+    """The banner picture to everyone who said yes; to customers never asked, with the question (asked once)."""
+    n = 0
+    for cid, p in aa_customers():
+        want = p.get("aa_promos")
+        if want is False or (want is None and p.get("aa_asked")):
+            continue
+        n += _aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=aa_caption(b), reply_markup=aa_keys(b["url"], want))
+        if want is None:
+            update_profile(cid, aa_asked=date.today().isoformat())
+    record("airasia", f"sale sent to {n}: {b['title']}")
+    return n
+
+
+def aa_send_drop(s, key, r):
+    """A big drop goes to customers who said yes and fly from that route's city."""
+    o, d = key.split("-")
+    x = r["drop"]
+    text = (f"📉 <b>AirAsia price drop: {html.escape(city_name(o))} → {html.escape(city_name(d))}</b>\n"
+            f"Now from <b>{x['cur']} {x['price']:,.0f}</b> (usually about {x['usual']:,.0f}).\n\n"
+            "<i>AirAsia's own lowest fare on airasia.com. Prices change fast.</i>")
+    search = {"text": f"🔎 Check {city_name(d)[:20]} flights", "callback_data": f"p:{d}"}
+    n = sum(_aa_send(s["bot_token"], cid, "sendMessage", text=text, disable_web_page_preview=True,
+                     reply_markup=aa_keys(r["url"], True, search))
+            for cid, p in aa_customers() if p.get("aa_promos") is True and homes.get(str(cid)) == o)
+    record("airasia", f"drop {key} sent to {n}")
+    return n
+
+
+def aa_deliver(s, hour=None):
+    """In the daytime only (never wake anyone up): new flight sales (automatic, or the ones you approved) and drops."""
+    if not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+        return
+    cfg = aa_settings(s)
+    with _aa_lock:
+        st = read_json(AA_FILE, {})
+        now, changed = time.strftime("%Y-%m-%d %H:%M"), False
+        for b in st.get("banners", {}).values():
+            if b["live"] and b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"])):
+                b["sent_to"], b["sent"], changed = aa_send_sale(s, b), now, True
+        for key, r in st.get("routes", {}).items():
+            if r.get("drop") and r["drop"]["sent"] is None:
+                r["drop"]["sent_to"], r["drop"]["sent"] = aa_send_drop(s, key, r), now
+                r["alerted"], r["alerted_on"], changed = r["drop"]["price"], date.today().isoformat(), True
+        if changed:
+            write_json(AA_FILE, st)
+
+
+def aa_live_sales():
+    return [b for b in read_json(AA_FILE, {}).get("banners", {}).values()
+            if b["live"] and (b["flight"] or b.get("approved")) and b["sent"] != "skipped"]
+
+
+def aa_welcome(token, chat_id, s):
+    """A new customer, while AirAsia has a sale on: show it once, with the question."""
+    p = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {})
+    sales = aa_live_sales() if aa_settings(s)["on"] else []
+    if sales and p.get("aa_promos") is None and not p.get("aa_asked"):
+        if _aa_send(token, chat_id, "sendPhoto", photo=sales[-1]["img"], reply_markup=aa_keys(sales[-1]["url"], None),
+                    caption=aa_caption(sales[-1], "🎁 <b>Good timing! AirAsia has a sale on right now</b>")):
+            update_profile(chat_id, aa_asked=date.today().isoformat())
+
+
+def aa_reply(chat_id):
+    """"airasia promos": the sales on now, and the yes/stop button. (text, buttons)"""
+    opted = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("aa_promos") is True
+    sales = aa_live_sales()
+    e = html.escape
+    text = ("🔥 <b>AirAsia sales on now</b>\n" + "\n".join(f"• <b>{e(b['title'])}</b>: {e(b['sub'])}" for b in sales[-3:])
+            if sales else "No AirAsia sale on right now 🙏")
+    text += ("\n\n🔔 You're on the list: I'll tell you when AirAsia has a new sale or a big price drop."
+             if opted else "\n\nWant me to tell you when AirAsia has a new sale or a big price drop from your city? 👇")
+    return text, aa_keys(sales[-1]["url"] if sales else "https://www.airasia.com/promotions/", opted)
+
+
+def aa_button(token, chat_id, data):
+    """aa:yes / aa:no / aa:stop under a promo."""
+    update_profile(chat_id, aa_promos=data == "aa:yes", aa_asked=date.today().isoformat())
+    record("airasia", data, chat=chat_id)
+    home = homes.get(str(chat_id))
+    text = {"aa:yes": "🔔 Done! I'll tell you when AirAsia has a sale" + (f", or a big price drop from {city_name(home)}" if home else "")
+                      + ". Say \"stop airasia\" any time to stop."
+                      + ("" if home else "\nTell me your city too (e.g. \"home KL\") so I can watch prices from there 😊"),
+            "aa:no": "No problem 👍 Say \"airasia promos\" any time if you change your mind.",
+            "aa:stop": "🔕 AirAsia promos stopped. Say \"airasia promos\" any time to start again."}[data]
+    tg(token, "sendMessage", chat_id=chat_id, text=text)
+
+
+def aa_html(s):
+    """The dashboard's AirAsia watch section."""
+    cfg, st = aa_settings(s), read_json(AA_FILE, {})
+    esc = lambda v: html.escape(str(v), quote=True)
+    people = [p.get("aa_promos") for _, p in aa_customers()]
+    nxt = time.strftime("%d %b %H:%M", time.localtime(st.get("checked_at", time.time()) + cfg["every_hours"] * 3600))
+    out = [f"<p>{'✅ On' if cfg['on'] else '⚪ Off'} · last check <b>{esc(st.get('checked', 'not yet'))}</b>"
+           + (f" · next about {esc(nxt)}" if cfg["on"] else "")
+           + f" · customers: <b>{people.count(True)}</b> said yes, {people.count(False)} said no or blocked the bot, "
+           f"{people.count(None)} not asked yet</p>"]
+    if st.get("problem"):
+        out.append(f'<div class="err" role="alert">Couldn\'t read everything: {esc(st["problem"])}</div>')
+
+    def state(b):
+        if b["sent"] == "skipped":
+            return "🚫 you chose not to send"
+        if b["sent"]:
+            return f"📣 sent to {b.get('sent_to', 0)} · {esc(b['sent'])}"
+        if not b["live"]:
+            return "ended"
+        if b.get("approved") or (b["flight"] and cfg["auto_send"]):
+            return "⏳ goes out between 10 am and 9 pm"
+        return "🛈 not a flight sale" if not b["flight"] else "waiting for you"
+
+    def acts(k, b):
+        if b["sent"] or not b["live"]:
+            return ""
+        goes = b.get("approved") or (b["flight"] and cfg["auto_send"])
+        path, label = ("/aa/skip", "Don't send") if goes else ("/aa/send", "Send to customers")
+        return (f'<form method="post" action="{path}"><input type="hidden" name="key" value="{esc(k)}">'
+                f'<button class="small">{label}</button></form>')
+    def table(items, empty):
+        return ('<div class="scroll"><table><tr><th>Banner on airasia.com</th><th></th><th>Flight sale?</th><th>First seen</th>'
+                "<th>Status</th><th></th></tr>" + ("".join(
+                    f'<tr><td><a href="{esc(b["url"])}" target="_blank" rel="noopener"><img src="{esc(b["img"])}" alt="" '
+                    f'style="width:120px;border-radius:8px" loading="lazy"></a></td><td><b>{esc(b["title"])}</b><br>'
+                    f'<small>{esc(b["sub"])}</small></td><td>{"✅" if b["flight"] else "-"}</td><td>{esc(b["first"])}</td>'
+                    f"<td>{state(b)}</td><td>{acts(k, b)}</td></tr>" for k, b in items)
+                    or f'<tr><td colspan="6"><small>{empty}</small></td></tr>') + "</table></div>")
+    banners = sorted(st.get("banners", {}).items(), key=lambda kv: (not kv[1]["live"], kv[1]["first"]))
+    sales = [(k, b) for k, b in banners if b["flight"] or b.get("approved") or b["sent"]]
+    others = [(k, b) for k, b in banners if (k, b) not in sales]
+    out.append(table(sales, "No flight sale on airasia.com right now." if st.get("checked") else 'Nothing yet: press "Check AirAsia now".'))
+    if others:  # hotels, rides, notices: folded away, still sendable by hand
+        out.append(f'<details class="folder"><summary>Other banners (hotels, rides, notices) <span class="count">{len(others)}'
+                   f"</span></summary>{table(others, '')}</details>")
+    routes = [(k, st.get("routes", {}).get(k, {})) for k in aa_route_list(cfg)]
+
+    def change(r):
+        if not r.get("usual") or not r.get("price"):
+            return "-"
+        pct = round(100 * (r["price"] - r["usual"]) / r["usual"])
+        return f"{'📉 ' if pct <= -cfg['drop_pct'] else ''}{pct:+d}%"
+    out.append('<div class="scroll"><table><tr><th>Route</th><th class="n">AirAsia lowest now</th><th class="n">Usual</th>'
+               "<th class=\"n\">Change</th><th>Checked</th><th>Note</th></tr>" + ("".join(
+                   f"<tr><td>{esc(k)}</td><td class=\"n\">{esc(r.get('cur', ''))} {esc(format(r['price'], ',.0f') if r.get('price') else '-')}</td>"
+                   f"<td class=\"n\">{esc(format(r['usual'], ',.0f') if r.get('usual') else 'learning' if r.get('price') else '-')}</td><td class=\"n\">{change(r)}</td>"
+                   f"<td>{esc(r.get('checked', '-'))}</td><td><small>{esc(r.get('note', ''))}</small>"
+                   + (f' <a href="{esc(r["url"])}" target="_blank" rel="noopener">page</a>' if r.get("url") else "")
+                   + (f" · drop sent to {r['drop'].get('sent_to', 0)}" if (r.get("drop") or {}).get("sent") else "") + "</td></tr>"
+                   for k, r in routes) or '<tr><td colspan="6"><small>No routes: add some below.</small></td></tr>') + "</table></div>")
+    chk = lambda k: " checked" if cfg[k] else ""
+    out.append(f"""<form method="post" action="/aa/check" style="margin:12px 0"><button>Check AirAsia now</button>
+<small>Reads the homepage and the routes now (about {len(routes) * 3 // 60 + 1} min). Refresh after.</small></form>
+<h3>Watcher settings</h3><form method="post" action="/aawatch"><div class="fields">
+<div class="f"><label><input type="checkbox" name="on" style="width:auto"{chk('on')}> Watch AirAsia</label></div>
+<div class="f"><label><input type="checkbox" name="auto_send" style="width:auto"{chk('auto_send')}> Send new flight sales to customers by itself</label>
+<small>Off: they wait here for you to press "Send to customers". Customers are asked once; "stop airasia" stops them.</small></div>
+<div class="two"><div class="f"><label for="aah">Check every (hours)</label><input id="aah" name="every_hours" type="number" min="3" max="24" value="{cfg['every_hours']}"></div>
+<div class="f"><label for="aad">Price drop to tell customers (%)</label><input id="aad" name="drop_pct" type="number" min="5" max="70" value="{cfg['drop_pct']}"></div></div>
+<div class="f"><label for="aar">Routes to watch</label><textarea id="aar" name="routes" rows="2">{esc(cfg['routes'])}</textarea>
+<small>Airport codes, e.g. KUL-BKK, PEN-KUL. Up to {AA_MAX_ROUTES} pages a check, 3 seconds apart.</small></div>
+<div class="f"><label><input type="checkbox" name="alert_routes" style="width:auto"{chk('alert_routes')}> Also watch the routes of customers' price alerts</label></div>
+<div class="f"><label for="aas">Words that make a banner a flight sale</label><input id="aas" name="sale_words" value="{esc(cfg['sale_words'])}"></div>
+<div class="f"><label for="aak">Words that mean it's not (hotels, rides...)</label><input id="aak" name="skip_words" value="{esc(cfg['skip_words'])}"></div>
+</div><button>Save watcher settings</button></form>""")
+    return "".join(out)
+
+
 REVIEW_FILE = LOG_FILE.with_name("review.json")  # the self-review: what went wrong lately and what to improve
 BACKUP_DIR = Path(__file__).with_name("backups")  # nightly copies of customers' data (private: gitignored)
 DAILY_FILE = LOG_FILE.with_name("daily.json")  # which daily/weekly jobs already ran
@@ -2409,6 +2762,8 @@ def alert_loop():
             if s["bot_token"] and s["serpapi_key"]:
                 check_alerts(s, serpapi_left(s))
                 check_deals(s)
+            aa_check(s)
+            aa_deliver(s)
             daily_jobs(s)
         except Exception:
             log_error()
@@ -2834,7 +3189,7 @@ def _pace():
 
 
 def tg(token, method, **params):
-    if method == "sendMessage":
+    if method in ("sendMessage", "sendPhoto"):
         _pace()
     for attempt in (1, 2, 3):
         try:
@@ -3375,7 +3730,8 @@ def not_understood(slots):
 
 
 # what customers type (or tap on the menu) instead of /commands: the whole message must be just this
-WORD_COMMANDS = [("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
+WORD_COMMANDS = [("/stopaa", r"(stop|cancel|batal|no more) (the )?air ?asia( promos?| promotions?| sales?| alerts?)?"),
+                 ("/aa", r"(my )?air ?asia (promos?|promotions?|sales?|deals?|alerts?)|air ?asia promo monitor"), ("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
                  ("/places", r"(my |saved )?places|tempat saya"), ("/stopdeals", r"(stop|cancel|batal|no more) (my )?deals?( alerts?)?"), ("/deals", r"deals? alerts?|weekly deals|send me deals"),
                  ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
                  ("/alerts", r"(my |price )?alerts?"), ("/help", r"help|menu|tolong|commands?"),
@@ -3514,11 +3870,13 @@ def handle(token, msg, s):
     if low == "/start":
         if str(chat_id) not in homes:
             trips[chat_id] = {"ask_home": True}
-            return send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
-                        "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
-                        "Talk to me freely, any words or language, I'll understand 😊\n"
-                        "🔒 It's free: I never ask for money or card details. You book on the official airline site.\n\n"
-                        "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)", reply_markup=MENU)
+            result = send(f"Hi {name}! 👋 I'm your cheap flight finder ✈️\n"
+                          "I check every airline and every day to find you the lowest fares, and the promos too 🎁\n"
+                          "Talk to me freely, any words or language, I'll understand 😊\n"
+                          "🔒 It's free: I never ask for money or card details. You book on the official airline site.\n\n"
+                          "First, which city do you usually fly from? (e.g. KL, Penang, Singapore)", reply_markup=MENU)
+            aa_welcome(token, chat_id, s)  # an AirAsia sale on now: shown once, with "tell me when there's more?"
+            return result
         return send(f"Welcome back {name}! 👋 You fly from {homes[str(chat_id)]}.\n\n{HELP}", reply_markup=MENU)
     if low == "/help":
         return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
@@ -3533,6 +3891,12 @@ def handle(token, msg, s):
     if low == "/stopdeals":
         update_profile(chat_id, deals=[])
         return send("🔕 Deal alerts stopped. Say \"deal alerts\" any time to start again.")
+    if low == "/aa":
+        text_, keys = aa_reply(chat_id)
+        return send(text_, parse_mode="HTML", reply_markup=keys, disable_web_page_preview=True)
+    if low == "/stopaa":
+        update_profile(chat_id, aa_promos=False, aa_asked=date.today().isoformat())
+        return send("🔕 AirAsia promos stopped. Say \"airasia promos\" any time to start again.")
     if low == "/stopalerts":
         _save_alerts(chat_id, [])
         return send("🔕 All your price alerts are stopped.")
@@ -3828,6 +4192,8 @@ def handle_button(token, cq, s):
             return tg(token, "sendMessage", chat_id=chat_id, text=text)
         trip_of(chat_id).pop("done", None)  # "show all flights" drops the filters (so it counts as understood)
         return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from"), "button": True}, s)
+    if cq.get("data", "") in ("aa:yes", "aa:no", "aa:stop"):
+        return aa_button(token, chat_id, cq["data"])
     if cq.get("data", "").startswith(("deals:", "dr:")):
         return deals_button(token, chat_id, cq["data"], cq["message"].get("message_id"), s)
     if cq.get("data", "") in ("file:pdf", "file:docx"):
@@ -4104,7 +4470,7 @@ html{{scroll-behavior:smooth}}
 <div class="brand"><img src="/logo.png" alt=""><div><b>TiketMurah AI</b><small>Admin dashboard</small></div></div>
 <a href="#overview" class="on">Overview</a><a href="#health">Health</a><a href="#today">Today</a><a href="#customers">Customers</a>
 <a href="#searches">Searches</a><a href="#test">Test search</a><a href="#gemini">Gemini</a><a href="#brain">Brain</a>
-<a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
+<a href="#airasia">AirAsia</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
 <form method="post" action="/logout" class="out"><p>Signed in as <b>{user_name}</b></p><button>Sign out</button></form>
 </nav>
 <div>
@@ -4184,6 +4550,11 @@ dates and times, in any language. Next time it understands them free, without Ge
 One Gemini request per language (3 for all).</small></div>
 <button>Study with Gemini</button></form>{study_state}
 <p><small>{brain_summary}</small></p>{brain_rows}</section>
+<section id="airasia" class="full"><h2>AirAsia watch</h2>
+<p><small>Reads airasia.com's homepage sale banners and its public route pages (both allowed by its robots.txt), with
+plain code, no Gemini. A new flight sale goes to customers as AirAsia's own picture with a link to airasia.com; a big
+price drop goes to customers who said yes and fly from that city. Customers are asked once and can stop any time.</small></p>
+{aa_html}</section>
 <section id="behaviour" class="full"><h2>Customer behaviour (last 7 days)</h2>
 <p><small>From the chats, free: what customers ask, where they want to go, and why their visits end (a visit ends after
 2 quiet hours; your own chat isn't counted). The self-review explains it in words every night.</small></p>
@@ -4485,6 +4856,9 @@ class Dashboard(BaseHTTPRequestHandler):
         health_rows += (f"<tr><td>Price alerts</td><td>{'🔔 ' + str(alerts) + ' active' if alerts else '⚪ none'}</td>"
                         f"<td>{alert_note(alerts, s)}</td></tr>")
         health_rows += watchdog_row()
+        aa = read_json(AA_FILE, {})
+        health_rows += (f"<tr><td>AirAsia watch</td><td>{'⚪ off' if not aa_settings(s)['on'] else '❌ problem' if aa.get('problem') else '✅ ' + esc(aa.get('checked', 'starting'))}</td>"
+                        f"<td>{len(aa_live_sales())} flight sale(s) on now · <a href=\"#airasia\">details</a></td></tr>")
         zips = sorted(BACKUP_DIR.glob("backup-*.zip"))
         health_rows += (f"<tr><td>Backups</td><td>{'✅ ' + zips[-1].stem[7:] if zips else '⚪ none yet'}</td>"
                         f"<td>nightly at 3 am, the newest 7 kept on the Pi, and sent quietly to your Telegram "
@@ -4516,7 +4890,7 @@ class Dashboard(BaseHTTPRequestHandler):
         body = PAGE.format(
             kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                          for k, v, sub, tone in kpis),
-            review_html=review_html(), behaviour_html=behaviour_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
+            review_html=review_html(), behaviour_html=behaviour_html(s), aa_html=aa_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
             new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
@@ -4681,6 +5055,31 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/review":
             threading.Thread(target=run_review, args=(s,), daemon=True).start()
             return self.go("/#review")
+        if self.path == "/aawatch":
+            cfg = aa_settings(s)
+            num = lambda k, lo, hi: min(max(int(form[k]), lo), hi) if form.get(k, "").isdigit() else cfg[k]
+            cfg.update({k: form.get(k) == "on" for k in ("on", "auto_send", "alert_routes")},
+                       every_hours=num("every_hours", 3, 24), drop_pct=num("drop_pct", 5, 70),
+                       **{k: form.get(k, "")[:600] for k in ("routes", "sale_words", "skip_words")})
+            s["aa_watch"] = cfg
+            save_settings(s)
+            return self.go("/#airasia")
+        if self.path == "/aa/check":
+            threading.Thread(target=lambda: (aa_check(s, True), aa_deliver(s)), daemon=True).start()
+            return self.go("/#airasia")
+        if self.path in ("/aa/send", "/aa/skip"):
+            with _aa_lock:
+                st = read_json(AA_FILE, {})
+                b = st.get("banners", {}).get(form.get("key", ""))
+                if b and not b["sent"]:
+                    if self.path == "/aa/send":
+                        b["approved"] = True
+                    else:
+                        b["sent"], b["approved"] = "skipped", False
+                    write_json(AA_FILE, st)
+            if self.path == "/aa/send":  # goes now in the daytime; at night, at 10 am
+                threading.Thread(target=aa_deliver, args=(s,), daemon=True).start()
+            return self.go("/#airasia")
         if self.path == "/settings":
             s = load_settings()
             for k in DEFAULTS:
