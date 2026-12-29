@@ -1987,6 +1987,64 @@ st["banners"]["new sale"] = dict(st["banners"]["enjoy myr 200 off to china"], ti
 app.write_json(app.AA_FILE, st)
 post("/aa/skip", {"key": "new sale"}, cookie)
 assert app.read_json(app.AA_FILE, {})["banners"]["new sale"]["sent"] == "skipped", "you can stop one going out"
+
+# ---- Malaysia Airlines watcher: their promo list (JSON), no Gemini; first look is old news; own opt-in ----
+app.MH_FILE = tmp / "mhpromos.json"
+def tile(title, path, tags, ends=""):
+    return {"tileTitle": title + "\u200b", "promoTileDescription": "Fly with us.", "ctaUrl": path,
+            "promoTileImage": f"/content/dam/mh/my/en/promotions/{path.rsplit('/', 1)[-1]}/800x533.jpg",
+            "promoTag": [{"name": x.lower(), "title": x} for x in tags], "validityPeriod": ends}
+mh_tiles = [tile("Time for Joyful Journeys", "/my/en/promotions/time-for-joyful-journeys", ["Flights"], "14 Mar 2099"),
+            tile("Year-end sale", "/my/en/promotions/mhh-year-end-sales", ["MHholidays"], "31 Dec 2099"),
+            tile("The Dream Ticket", "/my/en/promotions/dream-ticket", ["Flights"], "10 Dec 2020"),
+            tile("Bad link", "https://evil.example/x", ["Flights"])]
+mh_page = lambda tiles: json.dumps({":items": {"root": {":items": {"grid": {"promo_listing": {"promoChildPageProperties": tiles}}}}}})
+got = app.mh_promos(json.loads(mh_page(mh_tiles)))
+assert [b["title"] for b in got] == ["Time for Joyful Journeys", "Year-end sale", "The Dream Ticket"], "own site only, no zero-width spaces"
+assert got[0]["url"] == "https://www.malaysiaairlines.com/my/en/promotions/time-for-joyful-journeys.html" and got[0]["img"].startswith("https://www.malaysiaairlines.com/content/")
+mcfg = app.mh_settings({})
+assert [app.mh_is_flight(b, mcfg) for b in got] == [True, False, False], "flights tag only, and not ended"
+assert app.word_command("mas promos") == "/mh" and app.word_command("stop mas") == "/stopmh" and app.word_command("malaysia airlines promo") == "/mh"
+s_mh = dict(s, bot_token="t")
+for cid, prof in {3101: {"mh_promos": True}, 3102: {}, 3103: {"aa_promos": False}, 3104: {"mh_asked": "2026-12-01"}}.items():
+    (app.USERS_DIR / str(cid)).mkdir(parents=True, exist_ok=True)
+    app.write_json(app.USERS_DIR / str(cid) / "profile.json", {"id": cid, "messages": 3, **prof})
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    with mock.patch.object(app, "_aa_get", return_value=mh_page(mh_tiles)):
+        st = app.mh_check(s_mh, force=True)
+    assert all(b["sent"] == "old" for b in st["promos"].values()) and not st["problem"], st
+    app.mh_deliver(s_mh, hour=12)
+    assert not sent, "what was already there on the first look isn't sent"
+    new_tile = tile("Time for New Destinations", "/my/en/promotions/time-for-new-destinations", ["Flights"])
+    with mock.patch.object(app, "_aa_get", return_value=mh_page(mh_tiles + [new_tile])):
+        app.mh_check(s_mh, force=True)
+    app.mh_deliver(s_mh, hour=3)
+    assert not sent, "never at night"
+    app.mh_deliver(s_mh, hour=12)
+    photos = {m[1]["chat_id"]: m[1] for m in sent if m[0] == "sendPhoto"}
+    assert {3101, 3102} <= set(photos) and not {3103, 3104} & set(photos), photos.keys()
+    assert "New Malaysia Airlines promo" in photos[3101]["caption"] and "Time for New Destinations" in photos[3101]["caption"]
+    assert "Malaysia Airlines' official site" in photos[3101]["caption"]
+    assert photos[3101]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "mh:stop"
+    assert photos[3102]["reply_markup"]["inline_keyboard"][-1][0]["callback_data"] == "mh:yes", "never asked: the question"
+    n = len(sent)
+    app.mh_deliver(s_mh, hour=13)
+    assert len(sent) == n, "each promo goes out once"
+    app.handle_button("t", {"id": "q", "data": "mh:yes", "message": {"chat": {"id": 3102}, "message_id": 1}}, s)
+    prof = app.read_json(app.USERS_DIR / "3102" / "profile.json", {})
+    assert prof["mh_promos"] is True and "aa_promos" not in prof and "stop mas" in sent[-1][1]["text"], "its own opt-in"
+    app.handle("t", {"chat": {"id": 3102}, "text": "mas promos"}, s)
+    assert "Time for Joyful Journeys" in sent[-1][1]["text"] and "on the list" in sent[-1][1]["text"]
+    app.handle("t", {"chat": {"id": 3102}, "text": "stop mas"}, s)
+    assert app.read_json(app.USERS_DIR / "3102" / "profile.json", {})["mh_promos"] is False and "stopped" in sent[-1][1]["text"]
+page = get("/", cookie).wfile.write.call_args[0][0].decode()
+assert 'id="mas"' in page and "Time for New Destinations" in page and "Malaysia Airlines watch" in page, "dashboard shows it"
+d, saved = post("/mhwatch", {"on": "on", "every_hours": "99", "tags": "Flights, MHholidays"}, cookie)
+w = saved.call_args[0][0]["mh_watch"]
+assert w["every_hours"] == 24 and w["tags"] == "Flights, MHholidays" and w["auto_send"] is False, w
+post("/mh/skip", {"key": "https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"}, cookie)
+assert app.read_json(app.MH_FILE, {})["promos"]["https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"]["sent"] == "skipped"
 app.LOG_FILE = real_log
 
 

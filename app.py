@@ -8,7 +8,7 @@ Data: SerpApi Google Flights (https://serpapi.com/google-flights-api). AI: Gemin
 """
 import base64, zipfile, zlib, difflib, hashlib, hmac, html, unicodedata, itertools, json, os, re, threading, time, traceback, urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -52,7 +52,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "you book on the airline's official site or Google Flights.\n\n"
         "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
         "🎁 \"deal alerts\": the cheapest flights to Asia, Japan, Europe... every week\n"
-        "🔥 \"airasia promos\": I tell you when AirAsia starts a sale\n"
+        "🔥 \"airasia promos\" / \"mas promos\": I tell you when AirAsia or Malaysia Airlines has a new sale\n"
         "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
         "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
         "Or tap the buttons below 👇")
@@ -2120,6 +2120,7 @@ AA_DEFAULTS = {"on": True, "every_hours": 6, "auto_send": True, "alert_routes": 
                "routes": "KUL-BKK, KUL-DPS, KUL-PVG, KUL-SIN, KUL-HKT, KUL-NRT, KUL-ICN, KUL-BKI, KUL-KCH, PEN-KUL",
                "sale_words": "sale, off to, free seats, as low as, fares from, fly from, low fare, low fares, promo fare, promo fares",
                "skip_words": "hotel, hotels, ride, perfume, duty-free, insurance, movetix, concert, snap, voucher"}
+PROMO_BRANDS = {"aa": ("AirAsia", "airasia.com", "airasia"), "mh": ("Malaysia Airlines", "malaysiaairlines.com", "mas")}
 AA_MAX_ROUTES = 25  # pages a check, 3 s apart: less than one person browsing
 _aa_lock = threading.Lock()
 _AA_BANNER_RE = re.compile(r'\{"title":"((?:[^"\\]|\\.)*)","subTitle":"((?:[^"\\]|\\.)*)",'
@@ -2268,17 +2269,18 @@ def aa_customers():
         yield int(pf.parent.name), read_json(pf, {})
 
 
-def aa_keys(url, opted, search=None):
-    rows = [[{"text": "✈️ Open on AirAsia", "url": url}]] + ([[search]] if search else [])
-    return {"inline_keyboard": rows + [[{"text": "🔕 Stop AirAsia promos", "callback_data": "aa:stop"}] if opted else
-                                       [{"text": "🔔 Yes, tell me AirAsia promos", "callback_data": "aa:yes"},
-                                        {"text": "No thanks", "callback_data": "aa:no"}]]}
+def aa_keys(url, opted, search=None, who="aa"):
+    name = PROMO_BRANDS[who][0]
+    rows = [[{"text": f"✈️ Open on {name}", "url": url}]] + ([[search]] if search else [])
+    return {"inline_keyboard": rows + [[{"text": f"🔕 Stop {name} promos", "callback_data": f"{who}:stop"}] if opted else
+                                       [{"text": f"🔔 Yes, tell me {name} promos", "callback_data": f"{who}:yes"},
+                                        {"text": "No thanks", "callback_data": f"{who}:no"}]]}
 
 
-def aa_caption(b, intro="🔥 <b>AirAsia sale is ON</b>"):
-    e = html.escape
+def aa_caption(b, intro="🔥 <b>AirAsia sale is ON</b>", who="aa"):
+    e, (name, site, _) = html.escape, PROMO_BRANDS[who]
     return (f"{intro}\n<b>{e(b['title'])}</b>\n{e(b['sub'])}\n\n"
-            "<i>Spotted on airasia.com by TiketMurah AI. Book on AirAsia's official site, it sells out fast.</i>")
+            f"<i>Spotted on {site} by TiketMurah AI. Book on {name}{chr(39) if name.endswith('s') else chr(39) + 's'} official site, it sells out fast.</i>")
 
 
 def _aa_send(token, cid, method, **kw):
@@ -2287,8 +2289,8 @@ def _aa_send(token, cid, method, **kw):
         tg(token, method, chat_id=cid, parse_mode="HTML", **kw)
         return True
     except urllib.error.HTTPError as e:
-        if e.code == 403:
-            update_profile(cid, aa_promos=False)
+        if e.code == 403:  # blocked the bot: no promos from any airline
+            update_profile(cid, aa_promos=False, mh_promos=False)
         else:
             log_error()
     except Exception:
@@ -2372,9 +2374,15 @@ def aa_reply(chat_id):
 
 
 def aa_button(token, chat_id, data):
-    """aa:yes / aa:no / aa:stop under a promo."""
-    update_profile(chat_id, aa_promos=data == "aa:yes", aa_asked=date.today().isoformat())
-    record("airasia", data, chat=chat_id)
+    """aa:yes / aa:no / aa:stop under an AirAsia promo; mh:... under a Malaysia Airlines one."""
+    who, answer = data.split(":")
+    update_profile(chat_id, **{f"{who}_promos": answer == "yes", f"{who}_asked": date.today().isoformat()})
+    record("airasia" if who == "aa" else "mas promo", data, chat=chat_id)
+    if who == "mh":
+        text = {"yes": "🔔 Done! I'll tell you when Malaysia Airlines has a new promo. Say \"stop mas\" any time to stop.",
+                "no": "No problem 👍 Say \"mas promos\" any time if you change your mind.",
+                "stop": "🔕 Malaysia Airlines promos stopped. Say \"mas promos\" any time to start again."}[answer]
+        return tg(token, "sendMessage", chat_id=chat_id, text=text)
     home = homes.get(str(chat_id))
     text = {"aa:yes": "🔔 Done! I'll tell you when AirAsia has a sale" + (f", or a big price drop from {city_name(home)}" if home else "")
                       + ". Say \"stop airasia\" any time to stop."
@@ -2459,6 +2467,194 @@ def aa_html(s):
 <div class="f"><label><input type="checkbox" name="alert_routes" style="width:auto"{chk('alert_routes')}> Also watch the routes of customers' price alerts</label></div>
 <div class="f"><label for="aas">Words that make a banner a flight sale</label><input id="aas" name="sale_words" value="{esc(cfg['sale_words'])}"></div>
 <div class="f"><label for="aak">Words that mean it's not (hotels, rides...)</label><input id="aak" name="skip_words" value="{esc(cfg['skip_words'])}"></div>
+</div><button>Save watcher settings</button></form>""")
+    return "".join(out)
+
+
+MH_FILE = LOG_FILE.with_name("mhpromos.json")  # the Malaysia Airlines promos it saw
+MH_SITE = "https://www.malaysiaairlines.com"
+MH_LIST = MH_SITE + "/content/mh/my/en/promotions.model.json"  # the data behind /my/en/promotions.html; robots.txt allows it
+MH_DEFAULTS = {"on": True, "every_hours": 6, "auto_send": True, "tags": "Flights"}
+_mh_lock = threading.Lock()
+
+
+def mh_settings(s):
+    return {**MH_DEFAULTS, **(s.get("mh_watch") or {})}
+
+
+def mh_promos(data):
+    """The promotions page's tiles [{title, sub, img, url, tags, ends}], wherever the page keeps its promo list."""
+    out, clean = [], lambda x: (x or "").replace("\u200b", "").strip()
+
+    def walk(o):
+        if isinstance(o, dict):
+            for x in o.get("promoChildPageProperties") or []:
+                path, img = x.get("ctaUrl") or "", x.get("promoTileImage") or ""
+                if clean(x.get("tileTitle")) and path.startswith("/"):  # only their own site's pages
+                    out.append({"title": clean(x["tileTitle"])[:120], "sub": clean(x.get("promoTileDescription"))[:400],
+                                "img": MH_SITE + img if img.startswith("/") else "",
+                                "url": MH_SITE + path.removesuffix(".html") + ".html",
+                                "tags": [y.get("title", "") for y in x.get("promoTag") or []], "ends": x.get("validityPeriod", "")})
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(data)
+    return out
+
+
+def mh_ended(b):
+    try:
+        return datetime.strptime(b["ends"], "%d %b %Y").date() < date.today()
+    except (KeyError, ValueError):  # no end date: still on
+        return False
+
+
+def mh_is_flight(b, cfg):
+    """A flight promo: tagged with one of the dashboard's tags (Flights), and not past its end date."""
+    tags = {w.strip().lower() for w in cfg["tags"].split(",") if w.strip()}
+    return bool(tags & {x.lower() for x in b["tags"]}) and not mh_ended(b)
+
+
+def mh_check(s, force=False):
+    """Every few hours: read Malaysia Airlines' promo list (one request) and note promos that weren't there before."""
+    cfg = mh_settings(s)
+    with _mh_lock:
+        st = read_json(MH_FILE, {})
+        if not force and (not cfg["on"] or time.time() - st.get("checked_at", 0) < cfg["every_hours"] * 3600 - 120):
+            return st
+        first = not st.get("promos")  # the first look: what's there already is old news, nothing goes to customers
+        st.setdefault("promos", {})
+        now = time.strftime("%Y-%m-%d %H:%M")
+        st["checked_at"], st["checked"], st["problem"] = time.time(), now, ""
+        try:
+            found = mh_promos(json.loads(_aa_get(MH_LIST)))
+            if not found:
+                st["problem"] = "promotions read, but no promos in it (Malaysia Airlines changed the page?)"
+        except Exception as e:  # blocked or offline: say so on the dashboard, try again next time
+            found, st["problem"] = [], f"promotions: {e}"[:400]
+        for b in found:
+            old = st["promos"].get(b["url"].lower())
+            if old:
+                old.update(b, last=now, live=not mh_ended(b))
+            else:
+                st["promos"][b["url"].lower()] = dict(b, first=now, last=now, live=not mh_ended(b),
+                                                      flight=mh_is_flight(b, cfg), sent="old" if first else None)
+                if not first:
+                    record("mas promo", "new promo: " + b["title"])
+        if found:
+            keys = {b["url"].lower() for b in found}
+            for k, b in list(st["promos"].items()):
+                if k not in keys:
+                    b["live"] = False
+                    if b["last"] < (date.today() - timedelta(days=30)).isoformat():
+                        del st["promos"][k]
+        MH_FILE.parent.mkdir(exist_ok=True)
+        write_json(MH_FILE, st)
+        return st
+
+
+def mh_send(s, b):
+    """The promo picture to everyone who said yes; customers never asked get it once with the question.
+    Customers who said no to AirAsia promos (or blocked the bot) aren't asked."""
+    n = 0
+    for cid, p in aa_customers():
+        want = p.get("mh_promos")
+        if want is False or (want is None and (p.get("mh_asked") or p.get("aa_promos") is False)):
+            continue
+        kw = dict(reply_markup=aa_keys(b["url"], want, who="mh"))
+        caption = aa_caption(b, "✈️ <b>New Malaysia Airlines promo</b>", "mh")
+        n += (_aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=caption, **kw) if b["img"] else
+              _aa_send(s["bot_token"], cid, "sendMessage", text=caption, **kw))
+        if want is None:
+            update_profile(cid, mh_asked=date.today().isoformat())
+    record("mas promo", f"promo sent to {n}: {b['title']}")
+    return n
+
+
+def mh_deliver(s, hour=None):
+    """In the daytime only: new flight promos (automatic, or the ones you approved)."""
+    if not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+        return
+    cfg = mh_settings(s)
+    with _mh_lock:
+        st = read_json(MH_FILE, {})
+        todo = [b for b in st.get("promos", {}).values()
+                if b["live"] and b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"]))]
+        for b in todo:
+            b["sent_to"], b["sent"] = mh_send(s, b), time.strftime("%Y-%m-%d %H:%M")
+        if todo:
+            write_json(MH_FILE, st)
+
+
+def mh_live():
+    return [b for b in read_json(MH_FILE, {}).get("promos", {}).values()
+            if b["live"] and (b["flight"] or b.get("approved")) and b["sent"] != "skipped"]
+
+
+def mh_reply(chat_id):
+    """"mas promos": the promos on now, and the yes/stop button. (text, buttons)"""
+    opted = read_json(USERS_DIR / str(int(chat_id)) / "profile.json", {}).get("mh_promos") is True
+    sales, e = mh_live(), html.escape
+    text = ("✈️ <b>Malaysia Airlines promos on now</b>\n" + "\n".join(f"• <b>{e(b['title'])}</b>: {e(b['sub'])}" for b in sales[-3:])
+            if sales else "No Malaysia Airlines promo on right now 🙏")
+    text += ("\n\n🔔 You're on the list: I'll tell you when Malaysia Airlines has a new promo."
+             if opted else "\n\nWant me to tell you when Malaysia Airlines has a new promo? 👇")
+    return text, aa_keys(sales[-1]["url"] if sales else MH_SITE + "/my/en/promotions.html", opted, who="mh")
+
+
+def mh_html(s):
+    """The dashboard's Malaysia Airlines watch section."""
+    cfg, st = mh_settings(s), read_json(MH_FILE, {})
+    esc = lambda v: html.escape(str(v), quote=True)
+    people = [p.get("mh_promos") for _, p in aa_customers()]
+    out = [f"<p>{'✅ On' if cfg['on'] else '⚪ Off'} · last check <b>{esc(st.get('checked', 'not yet'))}</b>"
+           f" · customers: <b>{people.count(True)}</b> said yes, {people.count(False)} said no or blocked the bot, "
+           f"{people.count(None)} not asked yet</p>"]
+    if st.get("problem"):
+        out.append(f'<div class="err" role="alert">Couldn\'t read it: {esc(st["problem"])}</div>')
+
+    def state(b):
+        goes = b.get("approved") or (b["flight"] and cfg["auto_send"])
+        return ("🚫 you chose not to send" if b["sent"] == "skipped" else "already there when the watcher started" if b["sent"] == "old"
+                else f"📣 sent to {b.get('sent_to', 0)} · {esc(b['sent'])}" if b["sent"] else "ended" if not b["live"]
+                else "⏳ goes out between 10 am and 9 pm" if goes else "🛈 not a flight promo" if not b["flight"] else "waiting for you")
+
+    def acts(k, b):
+        if b["sent"] not in (None, "old") or not b["live"]:
+            return ""
+        goes = b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"]))
+        path, label = ("/mh/skip", "Don't send") if goes else ("/mh/send", "Send to customers")
+        return (f'<form method="post" action="{path}"><input type="hidden" name="key" value="{esc(k)}">'
+                f'<button class="small">{label}</button></form>')
+
+    def table(items, empty):
+        return ('<div class="scroll"><table><tr><th>Promo on malaysiaairlines.com</th><th></th><th>Type</th><th>Ends</th>'
+                "<th>Status</th><th></th></tr>" + ("".join(
+                    f'<tr><td><a href="{esc(b["url"])}" target="_blank" rel="noopener">'
+                    + (f'<img src="{esc(b["img"])}" alt="" style="width:120px;border-radius:8px" loading="lazy">' if b["img"] else "page")
+                    + f'</a></td><td><b>{esc(b["title"])}</b><br><small>{esc(b["sub"])}</small></td>'
+                    f'<td>{esc(", ".join(b["tags"]) or "-")}{" ✅" if b["flight"] else ""}</td><td>{esc(b["ends"] or "-")}</td>'
+                    f"<td>{state(b)}</td><td>{acts(k, b)}</td></tr>" for k, b in items)
+                    or f'<tr><td colspan="6"><small>{empty}</small></td></tr>') + "</table></div>")
+    promos = sorted(st.get("promos", {}).items(), key=lambda kv: (not kv[1]["live"], kv[1]["sent"] == "old", kv[1]["first"]))
+    main = [(k, b) for k, b in promos if b["live"] and (b["flight"] or b.get("approved"))]
+    others = [(k, b) for k, b in promos if (k, b) not in main]
+    out.append(table(main, "No flight promo on right now." if st.get("checked") else 'Nothing yet: press "Check Malaysia Airlines now".'))
+    if others:  # holidays, upgrades, ended ones: folded away, still sendable by hand
+        out.append(f'<details class="folder"><summary>Other promos (holidays, upgrades, ended) <span class="count">{len(others)}'
+                   f"</span></summary>{table(others, '')}</details>")
+    chk = lambda k: " checked" if cfg[k] else ""
+    out.append(f"""<form method="post" action="/mh/check" style="margin:12px 0"><button>Check Malaysia Airlines now</button>
+<small>One quick read of their promotions list. Refresh after a few seconds.</small></form>
+<h3>Watcher settings</h3><form method="post" action="/mhwatch"><div class="fields">
+<div class="f"><label><input type="checkbox" name="on" style="width:auto"{chk('on')}> Watch Malaysia Airlines</label></div>
+<div class="f"><label><input type="checkbox" name="auto_send" style="width:auto"{chk('auto_send')}> Send new flight promos to customers by itself</label>
+<small>Off: they wait here for you to press "Send to customers". Customers are asked once; "stop mas" stops them.</small></div>
+<div class="two"><div class="f"><label for="mhh">Check every (hours)</label><input id="mhh" name="every_hours" type="number" min="3" max="24" value="{cfg['every_hours']}"></div>
+<div class="f"><label for="mht">Promo types that count as flight promos</label><input id="mht" name="tags" value="{esc(cfg['tags'])}">
+<small>Their own labels: Flights, MHholidays, Ancillary, Upgrade, Partner offers, Product offers.</small></div></div>
 </div><button>Save watcher settings</button></form>""")
     return "".join(out)
 
@@ -2764,6 +2960,8 @@ def alert_loop():
                 check_deals(s)
             aa_check(s)
             aa_deliver(s)
+            mh_check(s)
+            mh_deliver(s)
             daily_jobs(s)
         except Exception:
             log_error()
@@ -3730,7 +3928,9 @@ def not_understood(slots):
 
 
 # what customers type (or tap on the menu) instead of /commands: the whole message must be just this
-WORD_COMMANDS = [("/stopaa", r"(stop|cancel|batal|no more) (the )?air ?asia( promos?| promotions?| sales?| alerts?)?"),
+WORD_COMMANDS = [("/stopmh", r"(stop|cancel|batal|no more) (the )?(mas|mh|malaysia airlines?)( promos?| promotions?| sales?| alerts?)?"),
+                 ("/mh", r"(my )?(mas|mh|malaysia airlines?) (promos?|promotions?|sales?|deals?|alerts?)"),
+                 ("/stopaa", r"(stop|cancel|batal|no more) (the )?air ?asia( promos?| promotions?| sales?| alerts?)?"),
                  ("/aa", r"(my )?air ?asia (promos?|promotions?|sales?|deals?|alerts?)|air ?asia promo monitor"), ("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
                  ("/places", r"(my |saved )?places|tempat saya"), ("/stopdeals", r"(stop|cancel|batal|no more) (my )?deals?( alerts?)?"), ("/deals", r"deals? alerts?|weekly deals|send me deals"),
                  ("/stopalerts", r"(stop|cancel|batal|delete) (all )?(my )?(price )?alerts?"),
@@ -3894,6 +4094,12 @@ def handle(token, msg, s):
     if low == "/aa":
         text_, keys = aa_reply(chat_id)
         return send(text_, parse_mode="HTML", reply_markup=keys, disable_web_page_preview=True)
+    if low == "/mh":
+        text_, keys = mh_reply(chat_id)
+        return send(text_, parse_mode="HTML", reply_markup=keys, disable_web_page_preview=True)
+    if low == "/stopmh":
+        update_profile(chat_id, mh_promos=False, mh_asked=date.today().isoformat())
+        return send("🔕 Malaysia Airlines promos stopped. Say \"mas promos\" any time to start again.")
     if low == "/stopaa":
         update_profile(chat_id, aa_promos=False, aa_asked=date.today().isoformat())
         return send("🔕 AirAsia promos stopped. Say \"airasia promos\" any time to start again.")
@@ -4192,7 +4398,7 @@ def handle_button(token, cq, s):
             return tg(token, "sendMessage", chat_id=chat_id, text=text)
         trip_of(chat_id).pop("done", None)  # "show all flights" drops the filters (so it counts as understood)
         return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from"), "button": True}, s)
-    if cq.get("data", "") in ("aa:yes", "aa:no", "aa:stop"):
+    if cq.get("data", "") in ("aa:yes", "aa:no", "aa:stop", "mh:yes", "mh:no", "mh:stop"):
         return aa_button(token, chat_id, cq["data"])
     if cq.get("data", "").startswith(("deals:", "dr:")):
         return deals_button(token, chat_id, cq["data"], cq["message"].get("message_id"), s)
@@ -4470,7 +4676,7 @@ html{{scroll-behavior:smooth}}
 <div class="brand"><img src="/logo.png" alt=""><div><b>TiketMurah AI</b><small>Admin dashboard</small></div></div>
 <a href="#overview" class="on">Overview</a><a href="#health">Health</a><a href="#today">Today</a><a href="#customers">Customers</a>
 <a href="#searches">Searches</a><a href="#test">Test search</a><a href="#gemini">Gemini</a><a href="#brain">Brain</a>
-<a href="#airasia">AirAsia</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
+<a href="#airasia">AirAsia</a><a href="#mas">MAS</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
 <form method="post" action="/logout" class="out"><p>Signed in as <b>{user_name}</b></p><button>Sign out</button></form>
 </nav>
 <div>
@@ -4555,6 +4761,11 @@ One Gemini request per language (3 for all).</small></div>
 plain code, no Gemini. A new flight sale goes to customers as AirAsia's own picture with a link to airasia.com; a big
 price drop goes to customers who said yes and fly from that city. Customers are asked once and can stop any time.</small></p>
 {aa_html}</section>
+<section id="mas" class="full"><h2>Malaysia Airlines watch</h2>
+<p><small>Reads the promo list behind malaysiaairlines.com/my/en/promotions (allowed by its robots.txt), with plain code,
+no Gemini. A new flight promo goes to customers as Malaysia Airlines' own picture with a link to their site. Promos that were
+already there on the first check are not sent. Their route pages show no prices, so there are no price-drop alerts here.</small></p>
+{mh_html}</section>
 <section id="behaviour" class="full"><h2>Customer behaviour (last 7 days)</h2>
 <p><small>From the chats, free: what customers ask, where they want to go, and why their visits end (a visit ends after
 2 quiet hours; your own chat isn't counted). The self-review explains it in words every night.</small></p>
@@ -4859,6 +5070,9 @@ class Dashboard(BaseHTTPRequestHandler):
         aa = read_json(AA_FILE, {})
         health_rows += (f"<tr><td>AirAsia watch</td><td>{'⚪ off' if not aa_settings(s)['on'] else '❌ problem' if aa.get('problem') else '✅ ' + esc(aa.get('checked', 'starting'))}</td>"
                         f"<td>{len(aa_live_sales())} flight sale(s) on now · <a href=\"#airasia\">details</a></td></tr>")
+        mh = read_json(MH_FILE, {})
+        health_rows += (f"<tr><td>Malaysia Airlines watch</td><td>{'⚪ off' if not mh_settings(s)['on'] else '❌ problem' if mh.get('problem') else '✅ ' + esc(mh.get('checked', 'starting'))}</td>"
+                        f"<td>{len(mh_live())} flight promo(s) on now · <a href=\"#mas\">details</a></td></tr>")
         zips = sorted(BACKUP_DIR.glob("backup-*.zip"))
         health_rows += (f"<tr><td>Backups</td><td>{'✅ ' + zips[-1].stem[7:] if zips else '⚪ none yet'}</td>"
                         f"<td>nightly at 3 am, the newest 7 kept on the Pi, and sent quietly to your Telegram "
@@ -4890,7 +5104,7 @@ class Dashboard(BaseHTTPRequestHandler):
         body = PAGE.format(
             kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                          for k, v, sub, tone in kpis),
-            review_html=review_html(), behaviour_html=behaviour_html(s), aa_html=aa_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
+            review_html=review_html(), behaviour_html=behaviour_html(s), aa_html=aa_html(s), mh_html=mh_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
             new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
@@ -5067,19 +5281,31 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/aa/check":
             threading.Thread(target=lambda: (aa_check(s, True), aa_deliver(s)), daemon=True).start()
             return self.go("/#airasia")
-        if self.path in ("/aa/send", "/aa/skip"):
-            with _aa_lock:
-                st = read_json(AA_FILE, {})
-                b = st.get("banners", {}).get(form.get("key", ""))
-                if b and not b["sent"]:
-                    if self.path == "/aa/send":
-                        b["approved"] = True
+        if self.path in ("/aa/send", "/aa/skip", "/mh/send", "/mh/skip"):
+            mh = self.path.startswith("/mh/")
+            lock, file, group = (_mh_lock, MH_FILE, "promos") if mh else (_aa_lock, AA_FILE, "banners")
+            with lock:
+                st = read_json(file, {})
+                b = st.get(group, {}).get(form.get("key", ""))
+                if b and b["sent"] in (None, "old"):
+                    if self.path.endswith("/send"):
+                        b["sent"], b["approved"] = None, True
                     else:
                         b["sent"], b["approved"] = "skipped", False
-                    write_json(AA_FILE, st)
-            if self.path == "/aa/send":  # goes now in the daytime; at night, at 10 am
-                threading.Thread(target=aa_deliver, args=(s,), daemon=True).start()
-            return self.go("/#airasia")
+                    write_json(file, st)
+            if self.path.endswith("/send"):  # goes now in the daytime; at night, at 10 am
+                threading.Thread(target=mh_deliver if mh else aa_deliver, args=(s,), daemon=True).start()
+            return self.go("/#mas" if mh else "/#airasia")
+        if self.path == "/mhwatch":
+            cfg = mh_settings(s)
+            cfg.update({k: form.get(k) == "on" for k in ("on", "auto_send")}, tags=form.get("tags", "")[:300] or "Flights",
+                       every_hours=min(max(int(form["every_hours"]), 3), 24) if form.get("every_hours", "").isdigit() else cfg["every_hours"])
+            s["mh_watch"] = cfg
+            save_settings(s)
+            return self.go("/#mas")
+        if self.path == "/mh/check":
+            threading.Thread(target=lambda: (mh_check(s, True), mh_deliver(s)), daemon=True).start()
+            return self.go("/#mas")
         if self.path == "/settings":
             s = load_settings()
             for k in DEFAULTS:
