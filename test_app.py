@@ -359,6 +359,7 @@ p = u("kl to perth 8 dec one way, direct only, 2 adults 1 child, under rm2k, mor
 assert {k: p.get(k) for k in ("direct", "adults", "children", "max_price", "time")} == \
     {"direct": True, "adults": 2, "children": 1, "max_price": 2000, "time": "morning"}, p
 assert "time" not in u("kl perth 8 dec 3 malam"), "'3 malam' = 3 nights, not night time"
+assert u("kl to bangkok 8 dec, budget 1.2k")["max_price"] == 1200 and u("kl to bangkok 8 dec, around 1k")["max_price"] == 1000, "1.2k is 1,200, not 1"
 assert u("nak flight malam ke perth")["time"] == "evening"
 assert app.understand("2 adults", {}, T), "preferences alone count as understood"
 

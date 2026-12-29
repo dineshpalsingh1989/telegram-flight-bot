@@ -823,10 +823,11 @@ def _prefs(low, slots):
         if count and 0 < count <= 9:
             slots["adults"], got = count, True
     m = (re.search(r"\b(?:under|below|max|maximum|budget|bajet|bawah|kurang dari|tak lebih|less than|not more than)"
-                   r"(?:\s+(?:is|of|around|dalam|sekitar))?\s*:?\s*(?:rm|myr|\$|usd|aud|sgd)?\s*(\d[\d,]*)\s*(k\b)?", low)
-         or re.search(r"\b(?:rm|myr)\s*(\d[\d,]*)\s*(k\b)?\s*(?:je|jer|sahaja|saja|only|max|ke bawah)\b", low))
+                   r"(?:\s+(?:is|of|around|dalam|sekitar))?\s*:?\s*(?:rm|myr|\$|usd|aud|sgd)?\s*(\d[\d,]*(?:\.\d+)?)\s*(k\b)?", low)
+         or re.search(r"\b(?:rm|myr)\s*(\d[\d,]*(?:\.\d+)?)\s*(k\b)?\s*(?:je|jer|sahaja|saja|only|max|ke bawah)\b", low)
+         or re.search(r"\b(?:around|about|sekitar|lebih kurang|within|dalam)\s*(?:rm|myr)?\s*(\d+(?:\.\d+)?)\s*(k)\b", low))  # "around 1k"
     if m:
-        slots["max_price"], got = int(m[1].replace(",", "")) * (1000 if m[2] else 1), True
+        slots["max_price"], got = round(float(m[1].replace(",", "")) * (1000 if m[2] else 1)), True  # "1.2k" = 1,200
     no_lengths = _LENGTH_RE.sub(" ", low)  # so "3 malam" (3 nights) is not "night time"
     for name, pattern in (("morning", r"\b(morning|pagi)\b"), ("afternoon", r"\b(afternoon|tengah ?hari)\b"),
                           ("evening", r"\b(evening|night|tonight|red ?eye|malam|petang)\b")):
