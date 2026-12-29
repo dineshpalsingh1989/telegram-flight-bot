@@ -1688,6 +1688,151 @@ assert "Japan 2" in rows and "Asia 1" in rows, rows
 
 # every bug the test agent found is fixed: if one comes back, the test run fails
 assert not KNOWN_BUGS, "REGRESSIONS:\n- " + "\n- ".join(KNOWN_BUGS)
+
+# ---- fixes from the 3-day report on the Pi ----
+tmp = Path(tempfile.mkdtemp())
+app.REVIEW_FILE, app.DAILY_FILE, app.BACKUP_DIR = tmp / "review.json", tmp / "daily.json", tmp / "backups"
+real_log, app.LOG_FILE = app.LOG_FILE, tmp / "logs" / "events.jsonl"  # its own log: the report test below counts searches
+app.LOG_FILE.parent.mkdir()
+# SerpApi: a dropped connection is tried once more; the same search within 3 h is answered from memory (key never kept)
+class _Resp:
+    def __init__(self, b): self.b = b
+    def read(self): return self.b
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+calls = []
+def flaky(req, timeout=60):
+    calls.append(req.full_url)
+    if len(calls) == 1:
+        raise app.urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+    return _Resp(b'{"ok": 1}')
+app._serp_cache.clear()
+with mock.patch.object(app.urllib.request, "urlopen", side_effect=flaky), mock.patch.object(app.time, "sleep"):
+    assert app.http_json("https://serpapi.com/search.json?engine=google_flights&q=1&api_key=SECRET") == {"ok": 1}
+    assert app.http_json("https://serpapi.com/search.json?engine=google_flights&q=1&api_key=OTHER") == {"ok": 1}
+    assert app.http_json("https://serpapi.com/search.json?engine=google_flights&q=2&api_key=SECRET") == {"ok": 1}
+assert len(calls) == 3, "one retry, then the same search reused, then a new one"
+assert not any("SECRET" in k for k in app._serp_cache), "the key is never part of the memory"
+assert '"serpapi saved"' in app.LOG_FILE.read_text("utf-8")
+def slow(req, timeout=60):
+    calls.append(1)
+    raise app.urllib.error.URLError(TimeoutError("timed out"))
+calls.clear()
+with mock.patch.object(app.urllib.request, "urlopen", side_effect=slow):
+    try:
+        app.http_json("https://serpapi.com/search.json?engine=google&q=3")
+        raise AssertionError("a timeout must surface")
+    except app.urllib.error.URLError:
+        pass
+assert len(calls) == 1, "a timeout isn't tried again (it would double the wait)"
+app._serp_cache.clear()
+
+# a button's text: never "not understood", never sent to Gemini (Gemini reads every message is on)
+ai_client = mock.Mock()
+before = app.LOG_FILE.read_text("utf-8").count('"not understood"')
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), \
+     mock.patch.object(app.genai, "Client", return_value=ai_client):
+    app.handle("t", {"chat": {"id": 2701}, "text": "from KUL to PER 2099-01-15 one way", "button": True}, dict(s_ai, ai_always=True))
+assert "489 MYR" in sent[-1][1]["text"] and not ai_client.models.generate_content.called
+assert app.LOG_FILE.read_text("utf-8").count('"not understood"') == before
+# "show all flights" tapped twice: the second tap says they're all shown, not "Sorry, I didn't get that"
+app.trips[2701] = {"origin": "KUL", "dest": "PER", "out": "2099-01-15", "oneway": True, "done": True}
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "all", "message": {"chat": {"id": 2701}}}, s)
+assert "already every flight" in sent[-1][1]["text"]
+# a deal tapped from a list keeps "2 adults" but not the budget (they saw that fare's price)
+app.trips[2701] = {"adults": 2, "max_price": 100}
+with mock.patch.object(app, "handle") as h, mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "fKULPEN2099-01-072099-01-13", "message": {"chat": {"id": 2701}}}, s)
+assert app.trips[2701] == {"adults": 2} and h.call_args[0][1]["button"] is True
+
+# real chat: "Other place in malaysia below 100" showed Singapore and Phuket; "domestic, from JB or KUL" searched JB → KL
+cheap_my = [{"name": "Penang", "country": "Malaysia", "code": "PEN", "out": "2099-01-07", "ret": "2099-01-13", "price": 255,
+             "stops": 0, "airline": "AirAsia"}]
+areas = []
+def fake_explore(origin, s_, area=None):
+    areas.append((origin, area))
+    return cheap_my
+def deal_say(chat, text):
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "explore", side_effect=fake_explore), \
+         mock.patch.object(app, "web_promos", return_value=[]), mock.patch.object(app, "special_offers", return_value=[]), \
+         mock.patch.object(app, "http_json", return_value=fake):
+        app.handle("t", {"chat": {"id": chat}, "text": text}, s)
+    return sent[-1][1]["text"]
+app.homes["2702"] = "KUL"
+app.trips[2702] = {"origin": "KUL", "dest": "PDG", "out": "2099-01-17", "ret": "2099-01-23", "done": True}
+r = deal_say(2702, "Other place in malaysia below 100")
+assert areas[-1] == ("KUL", "malaysia") and "Nothing under 100 MYR" in r and "Penang" in r, (areas, r)
+app.trips.pop(2703, None); app.homes["2703"] = "KUL"
+r = deal_say(2703, "Price below 100 domestic flight. From JB or KUL any dates")
+assert areas[-1][1] == "malaysia" and "Penang" in r and "Nothing under 100 MYR" in r, (areas, r)
+
+# deals for one place: Travelpayouts' free recent fares (3+ months) instead of 3 SerpApi calendar searches
+recent_fares = [("2099-02-03", None, 150), ("2099-03-10", None, 120), ("2099-04-01", None, 180)]
+with mock.patch.object(app, "tp_prices", return_value=recent_fares), mock.patch.object(app, "calendar") as cal, \
+     mock.patch.object(app, "web_promos", return_value=[]), mock.patch.object(app, "special_offers", return_value=[]):
+    text, _ = app.promo_reply(2704, {"origin": "KUL", "dest": "BKK", "oneway": True}, dict(s, travelpayouts_token="tp"), {})
+assert not cal.called and "recent fares travellers found" in text and "120 MYR" in text, text
+
+# share button: the cheapest fare and the bot's link, ready to forward
+app.status["bot"] = "running as @travelstarr_bot"
+link = app.share_link("KUL → PER · Fri 15 Jan 2099, one way", [{"price": 489, "flights": fake["other_flights"][0]["flights"],
+                      "total_duration": 600, "layovers": []}], "MYR")
+assert link.startswith("https://t.me/share/url?") and "t.me%2Ftravelstarr_bot" in link and "489" in link, link
+
+# the self-review: finds where the bot went wrong, Gemini says what to improve, words it missed are learned
+chat_dir = app.USERS_DIR / "2705"
+chat_dir.mkdir(parents=True, exist_ok=True)
+now_s = app.time.strftime("%Y-%m-%d %H:%M:%S")
+chat_dir.joinpath("chat.jsonl").write_text("\n".join(json.dumps(x) for x in [
+    {"time": now_s, "who": "user", "text": "pekanbaru 22 jan"},
+    {"time": now_s, "who": "bot", "text": "Sorry, I didn't get that 🙏 Where to?"},
+    {"time": now_s, "who": "user", "text": "pekanbaru 22 jan"},
+    {"time": now_s, "who": "bot", "text": "6 flights found, but none match: under 100 MYR."},
+    {"time": now_s, "who": "user", "text": "salah, i asked return"},
+    {"time": "2000-01-01 00:00:00", "who": "bot", "text": "old: Sorry, I didn't get that"}]), "utf-8")
+found = app.find_issues(24)
+kinds_found = {i["kind"] for i in found}
+assert {"didn't understand", "customer repeated themselves", "no flights matched", "customer said it's wrong"} <= kinds_found, found
+assert all(i["chat"] == "2705" and i["time"] == now_s for i in found if i["chat"] == "2705")
+review = app.Review(summary="Pekanbaru wasn't known.", ideas=[app.ReviewIdea(problem="Indonesian cities unknown",
+                    example="pekanbaru 22 jan", fix="add Indonesian cities")],
+                    teach=[app.TeachWord(word="pekanbaru", means="PKU"), app.TeachWord(word="hack", means="rm -rf")])
+with mock.patch.object(app, "generate", return_value=mock.Mock(parsed=review)):
+    r = app.run_review(s_ai)
+assert r["learned"] == ["pekanbaru = PKU"] and app.BRAIN["places"]["pekanbaru"]["code"] == "PKU", "only safe words are learned"
+assert json.loads(app.REVIEW_FILE.read_text("utf-8"))["ideas"][0]["fix"] == "add Indonesian cities"
+assert "Indonesian cities unknown" in app.review_html() and "Open chat" in app.review_html()
+assert "Self-review" in app.report(24) and "add Indonesian cities" in app.report(24)
+assert "🧠 Learned from its own mistakes (self-review)" in app.brain_folders()
+app.forget("pekanbaru")
+with mock.patch.object(app, "generate", side_effect=app.genai_errors.ServerError(503, {"error": {"message": "busy"}})):
+    r = app.run_review(s_ai)
+assert "couldn't review" in r["summary"] and r["issues"], "Gemini busy: the free part is still saved"
+
+# nightly backup (no keys inside) + quiet Telegram copy; Monday's summary; each only once
+zip_path = app.make_backup()
+names = app.zipfile.ZipFile(zip_path).namelist()
+assert any(n.endswith("2705/chat.jsonl") or n.endswith("chat.jsonl") for n in names) and not any("settings" in n for n in names), names
+for i in range(9):
+    (app.BACKUP_DIR / f"backup-2000-01-0{i}.zip").write_bytes(b"x")
+app.make_backup()
+assert len(list(app.BACKUP_DIR.glob("backup-*.zip"))) == 7, "the newest 7 are kept"
+s_owner = dict(s_ai, bot_token="t", owner_chat_id="1267628308")
+night = app.time.strptime("2099-01-06 03:10", "%Y-%m-%d %H:%M")  # a Tuesday
+with mock.patch.object(app, "run_review") as rv, mock.patch.object(app, "tg_file") as tf, mock.patch.object(app, "tg") as tgm:
+    app.daily_jobs(s_owner, night)
+    app.daily_jobs(s_owner, night)
+assert rv.call_count == 1 and tf.call_count == 1 and tf.call_args.kwargs["quiet"] and not tgm.called
+monday = app.time.strptime("2099-01-12 09:05", "%Y-%m-%d %H:%M")
+with mock.patch.object(app, "run_review"), mock.patch.object(app, "tg_file"), mock.patch.object(app, "tg") as tgm:
+    app.daily_jobs(s_owner, monday)
+    app.daily_jobs(s_owner, monday)
+assert tgm.call_count == 1 and tgm.call_args.kwargs["disable_notification"] and "Weekly summary" in tgm.call_args.kwargs["text"]
+assert "💡 Self-review" in app.weekly_summary() or not json.loads(app.REVIEW_FILE.read_text("utf-8"))["ideas"]
+app.LOG_FILE = real_log
+
+
 print("OK")
 
 # the monitor: errors, SerpApi use, AI failures and odd messages land in the log, and the report sums them up

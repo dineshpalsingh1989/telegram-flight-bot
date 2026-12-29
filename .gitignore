@@ -5,6 +5,7 @@ users/
 brain/
 ai_usage.json
 logs/
+backups/
 
 __pycache__/
 *.pyc
