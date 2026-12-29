@@ -260,6 +260,18 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
 - Their route pages show no prices, so there are no price-drop alerts for Malaysia Airlines.
 - Dashboard section "Malaysia Airlines watch": the promos, Send / Don't send, who said yes, and the settings.
 
+## Clicks & interest
+
+A dashboard section like an ads report, from what the bot already sees (no Gemini, no names, the owner's chat not counted):
+
+- **Button taps:** every tap on the bot's buttons and the menu is counted in `logs/taps.jsonl` (time, chat, button);
+  the section shows taps per day (14 days) and which buttons, for 7 and 30 days.
+- **How each promo did:** each AirAsia / Malaysia Airlines promo and price drop that went out: sent to, said yes,
+  no thanks, stopped, tapped search, yes rate (answers until that airline's next promo, 3 days at most).
+- **What people want:** destinations searched (one per customer, place and day), this week vs last week, trending ones,
+  where they fly from, the cheapest price shown, travel months, and the budgets customers typed.
+- Clicks on website links ("Open on AirAsia", "Book") can't be counted: Telegram opens them without telling the bot.
+
 ## Customers
 
 Every chat gets its own folder, `users/<chat id>/`, with `profile.json` (name, @username, language, first and last seen, message count) and `chat.jsonl` (every message both ways, and which flights they tapped) and `trip.json` (the trip being planned, so a restart never makes the bot forget it). When Gemini helps, it reads the last few messages of `chat.jsonl` so it knows what "5 days" or "both ways" is answering. The dashboard's **Customers** table lists them, and **Open chat** shows a whole conversation. Telegram doesn't give bots a user's country, so it shows the airport they fly from and their app language instead.
