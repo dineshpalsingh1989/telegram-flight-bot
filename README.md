@@ -1,15 +1,88 @@
-# ✈️ Telegram Flight Bot
+# ✈️ TiketMurah AI · Telegram Flight Bot
+
+**V2.0 Beta** · Try it: [t.me/travelstarr_bot](https://t.me/travelstarr_bot)
 
 ![A smiling cartoon plane flies from Kuala Lumpur to Perth while the bot answers a chat](assets/cartoon.svg)
 
-Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Chinese or any other language, and get every option it can find: prices, times, stops, layover lengths, the cheapest days and current promos.
+Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Chinese or any other language, and get real prices: times, stops, layovers, the cheapest days and current promos. Behind it a brain watches prices, writes Threads posts, answers comments and learns, and one dashboard controls it all.
 
-<p align="center">
-  <img src="assets/chat.png" width="380" alt="A chat with the bot: it greets Aisyah, asks which city she flies from, finds KL to Perth flights from 404 MYR with medals for the 3 cheapest, suggests cheaper days nearby, and lists deals with date buttons">
-</p>
-<p align="center"><sub>A real conversation with the bot's own code, using demo flight data.</sub></p>
+[How the system works](#how-the-system-works) · [Features](#features) · [The dashboard](#the-dashboard) · [Quick start](#quick-start) · [Using the bot](#using-the-bot)
 
-## What's new
+## How the system works
+
+![Customers on Telegram and people on Threads ask the brain. The brain uses its own free rules first and Gemini for hard messages, and gets real prices from Google Flights, Travelpayouts, AirAsia and Malaysia Airlines. Out come answers, alerts, Threads posts and comment replies. The owner controls it from the dashboard or Telegram, with an emergency stop.](assets/how-it-works.png)
+
+The details of one message, step by step, are in [How a message is answered](#how-a-message-is-answered).
+
+## Features
+
+**For customers, on Telegram**
+
+| | |
+|---|---|
+| ✈️ **Real flight prices** | Google Flights results, cheapest first, with airline, times, stops and a link to book |
+| 📅 **Cheapest day or month** | "cheapest day to Bangkok in March", and a tip when a day nearby is cheaper |
+| 🌏 **Whole countries** | "cheapest flight to China" or "to Europe" shows the cheapest cities |
+| 🏨 **Hotels** | Rated 3.5★ and up, and the price on each booking site side by side |
+| 🗺️ **Trip planner (beta)** | "plan 4 days in Tokyo": a plan for every day, as PDF or Word too |
+| 🔔 **Price alerts** | "alert me below 800" and it writes when the price drops |
+| 🏷️ **Promos and codes** | AirAsia and Malaysia Airlines sales and promo codes, with their conditions |
+| 🗣️ **Any language, or your voice** | English, Malay, Manglish, Chinese, Tamil, and voice notes |
+| 🔒 **Free and safe** | Never asks for payment or card details: you book on Google Flights or the airline's site |
+
+**For the owner**
+
+| | |
+|---|---|
+| 🧠 **A brain that learns** | New words, kinds of messages and usual prices, so it needs Gemini less over time |
+| 👀 **Price watch** | Looks up every trip people want a few times a day, free. A real drop gets a live check |
+| 🧵 **Posts to Threads by itself** | Only real deals the AI filter passes, with a fitting picture, at most 3 a day |
+| 💬 **Answers comments** | Short answers to people who ask, tricky ones wait for you, with a full reply history |
+| 🤖 **Bots you ask for** | "make a bot that watches KL to Bali in June below 200" |
+| 🛑 **Emergency stop** | One red button, or "stop everything" in Telegram, stops all sending, posting and searching |
+| 📊 **Insights** | What people search for, which buttons and posts work, clicks and followers |
+| 🌙 **Looks after itself** | Checks its own mistakes every night, makes a backup and reports problems |
+
+## The dashboard
+
+<img src="assets/dash-overview.png" width="100%" alt="Overview: the bot is online, 3 of 3 services work, customers and searches today, and a list of the latest things the brain did">
+
+**Bots:** every bot in the system, what it does step by step, and if it's working.
+
+<img src="assets/dash-bots.png" width="100%" alt="Bots page: a box to ask for a new bot, a Bali price bot, and cards with the steps of each bot">
+
+**What people want:** the trips customers search for, watched day and night.
+
+<img src="assets/dash-wanted.png" width="100%" alt="What people want: three trips with the watched price, the cheapest day, the live price and what happens next">
+
+<details><summary><b>More pictures: Threads posts, comments and a chat</b></summary>
+
+**Posts:** the AI scores each deal; the best one goes out by itself.
+
+<img src="assets/dash-posts.png" width="100%" alt="Posts: a fare from KL to Padang scored 9 out of 10, with its picture, text and topic">
+
+**Comments:** where it reads, what waits for you and every answer it gave. Topics and tags need Meta's approval first.
+
+<img src="assets/dash-comments.png" width="100%" alt="Comments: one complaint waiting for the owner, the places it reads, and the reply history">
+
+**A chat with the bot:**
+
+<img src="assets/chat.png" width="380" alt="A chat with the bot: it greets Aisyah, asks which city she flies from, finds KL to Perth flights from 404 MYR with medals for the 3 cheapest, suggests cheaper days nearby, and lists deals with date buttons">
+
+</details>
+
+<p align="center"><sub>Real pages made by the bot's own code, with made-up data: no real customers.</sub></p>
+
+## What's new in V2.0 Beta
+
+1. **Bots page and emergency stop.** See every bot and its steps, ask for your own, and stop everything at once.
+2. **The brain works more alone.** It reads the kinds of messages it has proved it understands, without Gemini.
+3. **Comments on Threads.** It reads them every hour and answers the ones that ask. You choose where it reads.
+4. **Price watch.** Every trip people want is looked up for free, and a fall of 10% or more gets a live check.
+5. **Control from Telegram.** Say `brain` in your own chat to see and switch everything.
+6. **Checked from top to bottom.** A full review before this release: nobody is answered twice, and an emergency stop never loses or repeats a message to customers.
+
+<details><summary><b>Earlier versions</b></summary>
 
 1. **Whole countries and regions.** "cheapest flight to China", "murah ke jepun" or "cheapest to Europe" shows that country's (or Europe's) cheapest cities. "cheap", "murah" and typos like "chepest" work too.
 2. **Hotels.** "hotel in Tokyo 20 to 23 Jan" shows the cheapest hotels rated 3.5★+ with real reviews. Return-flight results get a "🏨 Hotels, same dates" button.
@@ -24,14 +97,14 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 11. **Dashboard.** A username and password, a side menu, KPI cards (bot, services, customers, searches, alerts, Gemini), a Health panel (is each key working, searches left), a 🔔 for new customers, every Gemini model's live status, and each customer's login, places and alerts.
 12. **Understands more.** Malay states and names (pahang, kelantan, jepang), "perth australia", "from malaysia", "friday next week", "3d2n", and the brain learns country words (中国 → China).
 
-### Earlier
-
 ![Comic strip: 1. a robot picks Flash-Lite for easy chat and Gemini 4 for hard questions and switches when one is busy. 2. "How about China?" gets China's cheapest cities. 3. A bar chart shows March as the cheapest month, with a Batik Air sale tag. 4. A postman robot collects errors, searches and AI notes into a report.](assets/whats-new.svg)
 
 1. **Gemini picks itself.** The **Auto** model tries Flash-Lite first (about 1 s), then the Flash models, Gemma, and the smart models last, because the free smart models were busy most evenings. When a model is busy or slow it's benched until the model checker sees it answer again; when it's out of free quota the next one answers, so customers don't see "AI limit" while another model still has quota. Replies sound like a friendly local travel agent, in the customer's own language and style. A new switch, **Gemini reads every message**, lets Gemini read all chats instead of only the hard ones.
 2. **Countries, not just airports.** "How about China?", "around Japan" or "jepun" shows that country's cheapest cities (Guilin, Shanghai, Guangzhou...), each with a button to see its flights. With a date ("KL to China 20 Jan") it still searches the main airport.
 3. **Cheapest month and airline sales.** "Promo to Perth" now looks 6 months ahead, shows the cheapest fare in each month with a ⭐ on the cheapest, and names the airline having each sale.
 4. **The postman agent.** The bot logs every error, SerpApi search, Gemini failure and message it didn't understand. `python app.py report` sums it up, or just ask Claude to "check the agent". The dashboard also shows which Gemini model answered and how many tokens it used.
+
+</details>
 
 ## What it does
 
@@ -49,7 +122,7 @@ Ask a Telegram bot for flights the way you'd ask a friend, in English, Malay, Ch
 - **Local dashboard.** A Health panel (each key checked with free calls; swap a bad key in Settings, no restart), a 🔔 bell with new customers, settings, every Gemini model with its tokens and live status, a test search, recent searches, every customer with their chat, login, saved places and price alerts, the brain, and the messages it didn't understand.
 - **A monitor built in.** Errors, searches and AI failures are logged, and `python app.py report` sums them up (see [The postman agent](#the-postman-agent)).
 
-## How it works
+## How a message is answered
 
 ```mermaid
 flowchart TD
@@ -88,19 +161,21 @@ Searches that don't depend on each other (the flights and the nearby days, or th
 ```mermaid
 flowchart LR
     M[Message for Gemini] --> H{Hard?<br/>long, about results,<br/>or the brain got stuck}
-    H -->|no| L1[Flash-Lite 3.5 → 3.1 → 2.5] -->|busy or limit| GM[Gemma 4 31B → 26B] -->|busy or limit| SM[Helium, Flash 3.8, 3.6]
-    H -->|yes| G4[Gemini 4 Hydrogen] -->|busy or limit| L1
-    L1 & GM & SM & G4 -->|answered| OK([Reply])
+    H -->|no| L1[Flash-Lite 3.5 → 3.1 → 2.5] -->|busy or limit| FL[Flash 2.5, 3] -->|busy or limit| GM
+    H -->|yes| L2[Flash-Lite 3.5] -->|busy or limit| F2[Flash 2.5, 3, then the other Flash-Lites] -->|busy or limit| GM
+    GM[Gemma 4 31B → 26B] -->|busy or limit| SM[Hydrogen, Helium, Flash 3.8, 3.6]
+    L1 & FL & L2 & F2 & GM & SM -->|answered| OK([Reply])
 ```
 
 | Model | Free a day | Used for |
 |---|---|---|
 | Flash-Lite 3.5, 3.1 | 500 each | Most messages, voice notes, trip plans, picking web sales |
 | Flash-Lite 2.5 | 20 | Backup |
+| Flash 2.5, Flash 3 | 20 or not listed | Hard messages, right after Flash-Lite |
 | Gemma 4 31B, Gemma 4 26B | 14,400 each | The big safety net when Flash-Lite is busy or used up (text only, ~30 s) |
-| Gemini 4 Hydrogen, Helium, Flash 3.8, Flash 3.6 | 20 each | Hard messages, studying a language, last backups |
+| Gemini 4 Hydrogen, Helium, Flash 3.8, Flash 3.6 | 20 each | The last backups |
 
-That is every free text model on the key (AI Studio's rate-limit page, Dec 2026); the rest have no free quota. A model that says it's out of free quota rests for 10 minutes, a busy one for 5, and one that no longer exists for a day. A slow one hands over after 15 seconds (Gemma gets 35). Gemma gets the instructions inside the message because it may not accept them separately, and voice notes skip it. The dashboard's Gemini table shows each model as ✅ ready, 😴 resting or ⛔ used up. **Model checker:** every 30 minutes the bot looks at each free model; one that is due gets a tiny "say OK" request (every 3 hours, or every 12 for the models with only 20 a day; skipped if it already answered customers today). A broken or busy model rests, so Auto skips it before a customer waits on it, and comes back as soon as a test passes. The Gemini table's **Model checker** column shows each result, the Gemini card shows how many models are OK, and **Check all models now** tests every one at once (1 request each). You can still pick one fixed model on the dashboard.
+That is every free text model on the key (AI Studio's rate-limit page, Dec 2026); the rest have no free quota. A model that says it's out of free quota rests for 10 minutes, a busy one until the model checker sees it answer again (3 hours at most), and one that no longer exists for a day. A slow one hands over after 15 seconds (Gemma gets 35). Gemma gets the instructions inside the message because it may not accept them separately, and voice notes skip it. The dashboard's Gemini table shows each model as ✅ ready, 😴 resting or ⛔ used up. **Model checker:** every 30 minutes the bot looks at each free model; one that is due gets a tiny "say OK" request (every 3 hours, or every 12 for the models with only 20 a day; skipped if it already answered customers today). A broken or busy model rests, so Auto skips it before a customer waits on it, and comes back as soon as a test passes. The Gemini table's **Model checker** column shows each result, the Gemini card shows how many models are OK, and **Check all models now** tests every one at once (1 request each). You can still pick one fixed model on the dashboard.
 
 ## Quick start
 
@@ -118,9 +193,6 @@ python app.py
 ```
 
 Open **http://127.0.0.1:8000**, paste your keys, save, and message your bot.
-
-![The dashboard: settings, test search, recent searches, customers, the brain's learned words with Teach, Study with Gemini and Forget, and messages the bot didn't understand](assets/dashboard.png)
-<p align="center"><sub>The dashboard, with demo data.</sub></p>
 
 ## Using the bot
 
@@ -224,7 +296,7 @@ The free brain reads messages with rules. On top of that it keeps a list of lear
 
 **Bots page.** The dashboard shows every bot in the system, its steps, when it last ran and whether something went wrong. You can ask for your own: "make a bot that watches KL to Bali in June below 200", or one that sends cheap flights, a report or a reminder (there or in Telegram; `my bots` lists them). They are saved tasks in `brain/helpers.json`, not program code, and they only message you.
 
-**Emergency stop.** The red button at the top of the dashboard, or `stop everything` in your Telegram chat, stops all sending, posting, commenting, paid searches and Gemini calls at once, also in jobs already running. Customers are told once that the bot is on a break. It holds through a restart (`logs/STOPPED.json`) until you press **Start everything** or say `start everything`.
+**Emergency stop.** The red button at the top of the dashboard, or `stop everything` (also just `stop` or `stop the bot`) in your Telegram chat, stops all sending, posting, commenting, paid searches and Gemini calls at once, also in jobs already running and ahead of your own waiting messages. A promo cut short goes on after the start with the customers who didn't get it yet. Customers are told once that the bot is on a break. It holds through a restart (`logs/STOPPED.json`) until you press **Start everything** or say `start everything`.
 
 **It reads and answers comments on your Threads posts.** Every hour it reads new comments under your posts of the last 2 weeks. People who ask about flights, dates or the bot get a short answer in their language, with a recent price from Travelpayouts (never one Gemini made up), signed as the bot. At most 10 a day and 2 to one person, 8 am to 11 pm. Praise, tags and jokes are left alone; complaints and unclear ones wait for you on the dashboard (Promos & Threads → Comments) and in Telegram. Everything is remembered in `brain/talk.json`, trips people ask about join "What people want", and the nightly self-review learns from them. It needs the `threads_read_replies` and `threads_manage_replies` permissions on the Threads key. 
 
@@ -405,7 +477,7 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 
 `tests/limits/` holds the load and limit probes described above; they measure rather than pass or fail.
 
-`python tools/make_screenshots.py` rebuilds the chat and dashboard pictures above from the real code with demo data (needs Microsoft Edge).
+`python tools/make_screenshots.py` rebuilds the chat picture and `python tools/make_dashboard.py` the dashboard pictures and the system picture, from the real code with made-up data (both need Microsoft Edge).
 
 ## Files
 
@@ -417,7 +489,7 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `photos.json` | Photos of places and planes for Threads posts, with their credits |
 | `make_airports.py` | Rebuilds `airports.json` from OurAirports |
 | `tests/limits/` | Load and limit probes |
-| `tools/make_screenshots.py` | Rebuilds the README pictures |
+| `tools/make_screenshots.py`, `tools/make_dashboard.py` | Rebuild the README pictures |
 | `logs/events.jsonl` | The postman agent's log (created when the bot runs) |
 | `ai_usage.json` | Gemini requests and tokens per model, per day |
 | `users/<id>/login.json` | A logged-in customer's email, Firebase id and login token (never the password) |

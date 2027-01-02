@@ -1,0 +1,48 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>How TiketMurah AI works</title><style>
+*{box-sizing:border-box;margin:0}
+body{width:1400px;height:1040px;font-family:"Segoe UI",system-ui,sans-serif;color:#0b2a5b;background:#eef4ff;padding:44px 52px;display:flex;flex-direction:column}
+h1{font-size:44px;letter-spacing:-1px}
+.sub{font-size:23px;color:#3b4f74;margin:4px 0 26px}
+.row{display:grid;gap:18px}
+.r2{grid-template-columns:1fr 1fr}.r4{grid-template-columns:repeat(4,1fr)}
+.c{background:#fff;border:2px solid #cfdef8;border-radius:20px;padding:18px 22px}
+.c b{display:block;font-size:24px;margin-bottom:4px}
+.c p{font-size:19px;line-height:1.35;color:#3b4f74}
+.a{text-align:center;font-size:20px;font-weight:600;color:#0b5cd5;padding:9px 0}
+.brain{background:linear-gradient(135deg,#0b5cd5,#0b2a5b);border-radius:26px;padding:22px 26px;color:#fff}
+.brain h2{font-size:30px;margin-bottom:12px}
+.brain .c{background:#ffffff1c;border-color:#ffffff40;color:#fff}.brain .c p{color:#dbe7ff}
+.out .c{border-color:#9fdcb6}
+.own{margin-top:22px;background:#fff6e0;border:2px solid #ffcf70;border-radius:20px;padding:18px 24px;display:flex;align-items:center;gap:26px}
+.own b{font-size:25px;white-space:nowrap}.own p{font-size:20px;line-height:1.35;color:#5b4413;flex:1}
+.stop{background:#d92626;color:#fff;font-weight:700;font-size:21px;border-radius:12px;padding:14px 22px;white-space:nowrap}
+</style></head><body>
+<h1>How TiketMurah AI works</h1>
+<p class="sub">One program on a Raspberry Pi, working day and night</p>
+<div class="row r2">
+  <div class="c"><b>💬 Customers on Telegram</b><p>Type or talk in any language: "KL to Bali in June"</p></div>
+  <div class="c"><b>🧵 People on Threads</b><p>Read the posts and ask questions in the comments</p></div>
+</div>
+<div class="a">▼ what people ask and want</div>
+<div class="brain"><h2>🧠 The brain</h2><div class="row r4">
+  <div class="c"><b>Free brain first</b><p>Cities, dates and slang it has learned. Costs nothing</p></div>
+  <div class="c"><b>Gemini when hard</b><p>Voice notes, odd messages, trip plans, checking posts</p></div>
+  <div class="c"><b>It remembers</b><p>New words, usual prices, which trips people want</p></div>
+  <div class="c"><b>It never guesses</b><p>Prices come from the sources below, never from the AI</p></div>
+</div></div>
+<div class="a">▲ real prices and promos</div>
+<div class="row r4">
+  <div class="c"><b>Google Flights</b><p>Live flights and hotels, through SerpApi</p></div>
+  <div class="c"><b>Travelpayouts</b><p>Free recent prices, to watch every wanted trip</p></div>
+  <div class="c"><b>AirAsia</b><p>Sales, route prices and promo codes</p></div>
+  <div class="c"><b>Malaysia Airlines</b><p>New promos and codes</p></div>
+</div>
+<div class="a">▼ what comes out</div>
+<div class="row r4 out">
+  <div class="c"><b>Answers</b><p>Flights, cheapest days, hotels, day-by-day plans</p></div>
+  <div class="c"><b>Alerts</b><p>Price drops and sales, to customers who said yes</p></div>
+  <div class="c"><b>Threads posts</b><p>Only good deals, checked by the AI filter</p></div>
+  <div class="c"><b>Comment replies</b><p>To people who ask. Tricky ones wait for the owner</p></div>
+</div>
+<div class="own"><b>👤 The owner</b><p>Sees and controls everything on the dashboard or in Telegram, and can ask for new bots</p><span class="stop">Emergency stop</span></div>
+</body></html>

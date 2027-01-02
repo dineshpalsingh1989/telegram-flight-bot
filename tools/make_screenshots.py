@@ -1,7 +1,7 @@
-"""Make the README pictures (assets/chat.png, assets/dashboard.png) from the real app code with demo data.
+"""Make the README's chat picture (assets/chat.png) from the real app code with demo data.
 No real keys, users or network: everything runs in a temp folder with fake flights. Needs Microsoft Edge.
 Run:  python tools/make_screenshots.py"""
-import html, json, re, subprocess, sys, tempfile, threading, time
+import html, json, re, subprocess, sys, tempfile, time
 from pathlib import Path
 from unittest import mock
 
@@ -105,12 +105,8 @@ a{color:#2b7bd6;text-decoration:none}
 <div class=wrap>""" + "".join(bubble(k, kw) for k, kw in chat) + "</div></body></html>"
 (tmp / "chat.html").write_text(page, "utf-8")
 
-server = app.ThreadingHTTPServer(("127.0.0.1", app.PORT), app.Dashboard)
-threading.Thread(target=server.serve_forever, daemon=True).start()
 edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-for name, url, size in (("chat.png", (tmp / "chat.html").as_uri(), "520,2490"),
-                        ("dashboard.png", f"http://127.0.0.1:{app.PORT}/", "1280,2250")):
+for name, url, size in (("chat.png", (tmp / "chat.html").as_uri(), "520,2490"),):
     subprocess.run([edge, "--headless=new", "--disable-gpu", "--hide-scrollbars", f"--window-size={size}",
                     f"--screenshot={OUT / name}", url], check=True, timeout=60, capture_output=True)
     print("wrote", OUT / name)
-server.shutdown()
