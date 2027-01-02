@@ -3646,7 +3646,7 @@ def th_results(st):
     out, yesterday = [], (date.today() - timedelta(days=1)).isoformat()
     for k, d in st.get("drafts", {}).items():
         n = d.get("stats")
-        if d.get("status") != "posted" or not n or d["posted"][:10] > yesterday:
+        if d.get("status") != "posted" or not n or d["posted"][:10] > yesterday or d["src"].startswith("news:"):  # news: our own announcements teach nothing about deals
             continue
         clicks_ = sum(v for u, v in st.get("stats", {}).get("clicks", {}).items() if u.endswith("start=" + th_tag(k)))
         points = n.get("views", 0) + 3 * sum(n.get(f, 0) for f in ("likes", "replies", "reposts", "quotes", "shares")) + 10 * clicks_ + 30 * len(st.get("opens", {}).get(th_tag(k), []))
