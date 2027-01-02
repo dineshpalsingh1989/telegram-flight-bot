@@ -2056,6 +2056,84 @@ assert w["every_hours"] == 24 and w["tags"] == "Flights, MHholidays" and w["auto
 post("/mh/skip", {"key": "https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"}, cookie)
 assert app.read_json(app.MH_FILE, {})["promos"]["https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"]["sent"] == "skipped"
 
+# ---- Threads: drafts wait for you, invented prices are refused, one post per draft, the key never shows ----
+app.TH_FILE = tmp / "threads.json"
+s_th = dict(s_login, gemini_key="g", threads={"token": "THKEY", "user": "tiket", "renewed": app.date.today().isoformat()})
+real_bot, app.status["bot"] = app.status["bot"], "running as @testbot"
+fare = "🔥 KL → Bangkok from RM120 one way\n✈️ AirAsia · Sat 7 Mar 2099"
+with mock.patch.object(app, "generate", return_value=mock.Mock(text="Bangkok from RM99!")):
+    text = app.th_write(s_th, "Bangkok", fare)
+assert text.startswith(fare) and "RM99" not in text and text.endswith("https://t.me/testbot"), "Gemini can't put a price in"
+assert [bool(app._TH_PRICED_RE.search(x)) for x in ("Enjoy MYR 200 OFF to China", "fares from MYR 1,999, all-in", "Time for Chengdu. Exclusive fares",
+        "Get MYR 500 flight vouchers")] == [True, True, False, False], "adverts without a fare aren't posts"
+offer = {"dest": "BKK", "out": "2099-03-07", "price": 100, "airline": "X"}
+fares = [(f"2099-03-{i:02d}", None, 200) for i in range(1, 8)]
+live = lambda price: [{"price": price, "total_duration": 130, "flights": [{"airline": "AirAsia", "flight_number": "AK 1",
+    "departure_airport": {"id": "KUL", "time": "2099-03-07 08:00"}, "arrival_airport": {"id": "BKK", "time": "2099-03-07 09:10"}}]}]
+s_tp = dict(s_th, travelpayouts_token="tp", serpapi_key="k")
+def hunt(price, usual=fares, left=500, used=()):
+    with mock.patch.object(app, "special_offers", side_effect=lambda o, *_: [offer] if o == "KUL" else []), \
+         mock.patch.object(app, "tp_prices", return_value=usual), mock.patch.object(app, "serpapi_left", return_value=left), \
+         mock.patch.object(app, "search", return_value=(live(price), "")) as looked:
+        return list(app.th_fares(s_tp, set(used))), looked.call_count
+got, n = hunt(110)
+assert n == 1 and got[0][0] == "fare:KUL-BKK" and all(x in got[0][2] for x in ("RM110", "AirAsia", "7 Mar 2099", "Usually about RM200")), got
+assert hunt(190) == ([], 1), "gone up since: no post"
+assert hunt(110, usual=[(o, r, 110) for o, r, _ in fares]) == ([], 0), "a normal price isn't a deal"
+assert hunt(110, usual=fares[:3]) == ([], 0) and hunt(110, left=10) == ([], 0) and hunt(110, used=["fare:KUL-BKK"]) == ([], 0)
+with mock.patch.object(app, "generate", return_value=mock.Mock(text="Mango sticky rice is calling 🥭")), \
+     mock.patch.object(app, "th_sources", return_value=[("fare:KUL-BKK", "Bangkok", fare)]), \
+     mock.patch.object(app, "th_post") as posted:
+    assert app.th_draft(s_th, hour=3) is None and app.th_draft(s, hour=12) is None, "not at night, not before connecting"
+    did = app.th_draft(s_th, hour=12)
+    assert app.read_json(app.TH_FILE, {})["drafts"][did]["text"].startswith("Mango sticky rice")
+    assert app.th_draft(s_th, hour=12) is None and app.th_draft(s_th, force=True) is None, "one a day, the same route not again for 2 weeks"
+    with mock.patch.object(app, "th_draft", return_value=did):
+        app.th_tick(dict(s_th, threads=dict(s_th["threads"], auto_post=False)))
+        assert not posted.called, "auto-post off: it waits"
+        app.th_tick(s_th)
+        assert posted.call_count == 1, "auto-post on"
+assert app.th_len("RM120 ✈️") > 8 and app.th_len("珀斯 abc") == 6
+calls, broken = [], [True]
+def fake_threads(path, token, post=False, **kw):
+    calls.append((path, kw))
+    if path.endswith("threads_publish") and broken.pop():
+        raise OSError("connection lost")
+    return {"id": "box1", "status": "FINISHED", "permalink": "https://www.threads.com/@tiket/post/1"}
+with mock.patch.object(app, "_th_call", side_effect=fake_threads), mock.patch.object(app.time, "sleep"):
+    app.th_post(s_th, did)
+    d1 = app.read_json(app.TH_FILE, {})["drafts"][did]
+    assert d1["status"] == "draft" and "connection lost" in d1["error"] and d1["container"] == "box1", d1
+    broken.append(False)
+    app.th_post(s_th, did)
+    app.th_post(s_th, did)
+assert sum(p == "v1.0/me/threads" for p, _ in calls) == 1, "a retry reuses what Threads prepared: no double post"
+assert sum(p.endswith("threads_publish") for p, _ in calls) == 2, "posted once: a third tap does nothing"
+assert next(kw for p, kw in calls if p == "v1.0/me/threads")["image_url"].startswith(app.TH_PICS)
+with mock.patch.object(app, "th_sources", return_value=[]):
+    assert app.th_draft(s_th, force=True) is None and "nothing cheap enough" in app.read_json(app.TH_FILE, {})["looked"]
+with mock.patch.object(app, "th_sources", return_value=[("aa:x", "China", "🔥 AirAsia: MYR 200 off")]), \
+     mock.patch.object(app, "generate", side_effect=OSError("busy")):
+    did2 = app.th_draft(s_th, force=True)
+post("/threads/act", {"id": did2, "do": "save", "text": "x" * 501, "img": "../evil.png"}, cookie)
+app.th_post(s_th, did2)
+d2 = app.read_json(app.TH_FILE, {})["drafts"][did2]
+assert "Too long" in d2["error"] and d2["img"] in app.TH_POSTERS, d2
+page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
+assert 'id="threads"' in page and "@tiket" in page and "Too long" in page and "THKEY" not in page, "the key never shows"
+post("/threads/act", {"id": did2, "do": "skip", "text": "x"}, cookie)
+assert app.read_json(app.TH_FILE, {})["drafts"][did2]["status"] == "skipped"
+d, saved = post("/threads/settings", {"auto_post": "on"}, cookie, settings=s_th)
+assert saved.call_args[0][0]["threads"]["auto_post"] and saved.call_args[0][0]["threads"]["token"] == "THKEY", "empty box keeps the key"
+d, saved = post("/threads/settings", {"auto_post": "on"})
+assert not saved.called, "signed in only"
+old = dict(s_th, threads=dict(s_th["threads"], renewed="2020-01-01"))
+with mock.patch.object(app, "_th_call", return_value={"access_token": "NEW"}), mock.patch.object(app, "load_settings", return_value=dict(old)), \
+     mock.patch.object(app, "save_settings") as saved:
+    app.th_renew(old)
+assert saved.call_args[0][0]["threads"]["token"] == "NEW", "renewed weekly"
+app.status["bot"] = real_bot
+
 # ---- Clicks & interest: button taps, promo response, what people search for ----
 assert app.tap_kind("d3:1") == "✈️ Opened a flight's details" and app.tap_kind("fKULBKK2027-01-05") == "📅 Tapped a cheaper day / deal fare"
 assert app.tap_kind("menu:Deal alerts") == "☰ Menu: Deal alerts" and app.tap_kind("zzz") == "other button"

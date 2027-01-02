@@ -575,9 +575,13 @@ AIRLINE_SITES = {"AirAsia": "www.airasia.com", "AirAsia X": "www.airasia.com", "
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://dineshpalsingh1989.github.io/telegram-flight-bot/app/")
 
 
+def bot_name():
+    return status.get("bot", "").partition("@")[2].split()[0] if "@" in status.get("bot", "") else ""
+
+
 def share_link(trip, options, currency):
     """Telegram's share screen with the cheapest fare and the bot's link, or None before the bot knows its name."""
-    name = status.get("bot", "").partition("@")[2].split()[0] if "@" in status.get("bot", "") else ""
+    name = bot_name()
     if not name or not options:
         return None
     price = option_parts(options[0], currency)["price"]
@@ -2750,6 +2754,289 @@ def mh_html(s):
     return "".join(out)
 
 
+# ---------- Threads: at most one post a day, only for a fare that's really cheap (checked price, airline named) ----------
+TH_FILE = LOG_FILE.with_name("threads.json")  # drafts and what was posted (never the access key: that's in settings.json)
+TH_API = "https://graph.threads.com"
+TH_PICS = "https://raw.githubusercontent.com/dineshpalsingh1989/telegram-flight-bot/main/assets/brand/"  # Threads only takes public links
+TH_POSTERS = {"can-do.png": "What I can do", "new-features.png": "New features", "whats-new.png": "What's new",
+              "update-dec.png": "December update", "threads-post.png": "First poster", "": "No picture"}
+TH_LIMIT = 500
+TH_CHEAP = 0.8  # a fare is worth a post at 20% or more below usual
+TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
+TH_ORIGINS = ("KUL", "PEN")
+_th_lock, _th_writing = threading.Lock(), threading.Lock()
+_TH_PRICED_RE = re.compile(r"\b(?:from|as low as|for only)\s+(?:only\s+)?(?:MYR|RM)\s?\d|\b(?:MYR|RM)\s?[\d,]+\s+off\b", re.I)
+TH_PROMPT = """You write the opening line of a Threads post by TiketMurah AI, a free bot that finds cheap flights for Malaysians.
+The fare itself is printed below your line, so write only ONE short, natural sentence (under 120 characters) that makes people
+want this trip: something true and specific about the place (food, sights, weather). Simple Malaysian English, at most 1 emoji.
+No numbers, prices, dates, discounts, links, hashtags, airline names or promises. Reply with the sentence only."""
+
+
+def th_settings(s):
+    return {"token": "", "user": "", "renewed": "", "auto_post": True, **(s.get("threads") or {})}
+
+
+def th_len(text):
+    """Threads counts an emoji as its UTF-8 bytes, other letters as 1."""
+    return sum(len(c.encode()) if unicodedata.category(c) in ("So", "Sk", "Mn", "Cf") else 1 for c in text)
+
+
+def _th_call(path, token, post=False, **params):
+    """One Threads API call. Errors carry Meta's own words, never the key."""
+    data = urllib.parse.urlencode({**params, "access_token": token})
+    req = urllib.request.Request(f"{TH_API}/{path}" + ("" if post else "?" + data), data=data.encode() if post else None)
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            why = json.loads(e.read())["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            why = f"error {e.code}"
+        raise RuntimeError(str(why).replace(token, "***")[:300]) from None
+
+
+def th_connect(token):
+    """Check a pasted access key and keep it. Returns the problem, or ""."""
+    try:
+        user = _th_call("v1.0/me", token, fields="id,username")["username"]
+    except Exception as e:
+        return f"Threads didn't accept that key: {e}"
+    s = load_settings()
+    s["threads"] = {**th_settings(s), "token": token, "user": user, "renewed": date.today().isoformat()}
+    save_settings(s)
+    record("threads", f"connected @{user}")
+    return ""
+
+
+def th_renew(s):
+    """The key dies after 60 days: swap it for a fresh one every week."""
+    cfg = th_settings(s)
+    if not cfg["token"] or cfg["renewed"] > (date.today() - timedelta(days=7)).isoformat():
+        return
+    problem = ""
+    try:
+        token = _th_call("refresh_access_token", cfg["token"], grant_type="th_refresh_token")["access_token"]
+        fresh = load_settings()
+        if th_settings(fresh)["token"] == cfg["token"]:  # not if you pasted a new key meanwhile
+            fresh["threads"] = {**th_settings(fresh), "token": token, "renewed": date.today().isoformat()}
+            save_settings(fresh)
+            s["threads"] = fresh["threads"]
+    except Exception as e:
+        problem = f"Couldn't renew the Threads key: {e}. If it keeps failing, paste a new key below."
+    with _th_lock:
+        st = read_json(TH_FILE, {})
+        st["problem"] = problem
+        write_json(TH_FILE, st)
+
+
+def th_usual(origin, offer, s):
+    """What a one-way ticket usually costs that month: the middle of each day's cheapest recent fare (5 days at least), or None."""
+    days, month = {}, offer["out"][:7]
+    for out, _, price in tp_prices(origin, offer["dest"], month + "-01", month + "-31", "MYR", None, s["travelpayouts_token"]):
+        days[out] = min(price, days.get(out, price))
+    return sorted(days.values())[len(days) // 2] if len(days) >= 5 else None
+
+
+def th_fares(s, used):
+    """Promo fares from KL and Penang that are far below usual AND still that cheap on Google Flights now: (key, place, fare lines)."""
+    if not s.get("travelpayouts_token") or not s.get("serpapi_key") or (serpapi_left(s) or 0) <= ALERT_RESERVE:
+        return  # can't confirm a price: post nothing rather than a wrong one
+    myr, checks = dict(s, currency="MYR"), 0
+    for origin in TH_ORIGINS:
+        for o in special_offers(origin, s, "MYR")[:10]:
+            key = f"fare:{origin}-{o['dest']}"
+            if key in used:
+                continue
+            try:
+                usual = th_usual(origin, o, s)
+                if not usual or o["price"] > usual * TH_CHEAP:
+                    continue
+                if checks == TH_LIVE_CHECKS:
+                    return
+                checks += 1
+                options, _ = search(origin, o["dest"], o["out"], None, myr)
+            except Exception:
+                log_error()
+                continue
+            price = options[0].get("price") if options else None
+            level = (_insights.get((origin, o["dest"], o["out"], None, "MYR")) or {}).get("price_level")
+            if price and price <= usual * TH_CHEAP and level != "high":
+                yield key, city_name(o["dest"]), (
+                    f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way\n"
+                    f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}")
+
+
+def th_sources(s, used, scan):
+    """What's worth a post, best first: (key, place, fare lines). No price = not worth a post."""
+    for route, r in read_json(AA_FILE, {}).get("routes", {}).items():
+        if r.get("usual") and r.get("checked", "")[:10] == date.today().isoformat() and not r.get("note") \
+                and r["price"] <= r["usual"] * TH_CHEAP:
+            a, b = route.split("-")
+            cur = r["cur"].replace("MYR", "RM")
+            yield f"fare:{route}", city_name(b), (f"🔥 {city_name(a)} → {city_name(b)} from {cur}{r['price']:,.0f}\n"
+                                                  f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}")
+    for who, live in (("aa", aa_live_sales()), ("mh", mh_live())):
+        for b in reversed(live):
+            if _TH_PRICED_RE.search(f"{b['title']}. {b['sub']}"):  # most airline "promos" are adverts without a price
+                yield f"{who}:{b['url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:200]}"
+                                                                + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else ""))
+    if scan:
+        yield from th_fares(s, used)
+
+
+def th_write(s, place_name, fare):
+    """Gemini writes only the opening line; the airline, price and date are printed by this code, so they can't be made up."""
+    hook = ""
+    if s.get("gemini_key"):
+        try:
+            hook = (generate(s, contents=f"Trip: {place_name}", config=genai_types.GenerateContentConfig(
+                system_instruction=TH_PROMPT, safety_settings=SAFETY)).text or "").strip().strip('"')
+        except Exception:
+            log_error()
+        if len(hook) > 160 or re.search(r"\d|http|#|%|\n|\b(free|guarantee|cheapest|half|percuma)", hook, re.I):
+            hook = ""  # broke the rules: the fare alone is a fine post
+    link = f"\n👉 Find yours: https://t.me/{bot_name()}" if bot_name() else ""
+    return (hook + "\n\n" if hook else "") + fare + f"\n\nSeen {date.today().day} {date.today():%b}. Prices change fast, check before you book." + link
+
+
+def th_draft(s, force=False, hour=None):
+    """At most one new draft a day, in the daytime (or now, from the button). Returns its id, or None: nothing good enough."""
+    today = date.today().isoformat()
+    if not force and (not th_settings(s)["token"] or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21):
+        return None
+    if not _th_writing.acquire(blocking=False):
+        return None  # already looking
+    try:
+        st = read_json(TH_FILE, {})
+        if not force and st.get("drafted") == today:
+            return None
+        scan = force or st.get("scanned") != today  # the fare hunt costs searches: once a day
+        recent = (date.today() - timedelta(days=14)).isoformat()  # the same route again after 2 weeks; a promo only once
+        used = {d["src"] for d in st.get("drafts", {}).values() if not d["src"].startswith("fare:") or d["made"] >= recent}
+        pick = next((x for x in th_sources(s, used, scan) if x[0] not in used), None)
+        text = th_write(s, *pick[1:]) if pick else ""
+        with _th_lock:
+            st = read_json(TH_FILE, {})
+            drafts, did = st.setdefault("drafts", {}), f"{time.time_ns()}" if pick else None
+            if scan:
+                st["scanned"] = today
+            st["looked"] = time.strftime("%Y-%m-%d %H:%M") + (": found one" if pick else ": nothing cheap enough, so no post")
+            if pick:
+                pics = ("can-do.png", "new-features.png", "whats-new.png")
+                drafts[did] = {"src": pick[0], "text": text, "img": pics[len(drafts) % 3], "made": time.strftime("%Y-%m-%d %H:%M"),
+                               "status": "draft"}
+                if not force:
+                    st["drafted"] = today
+            for k in [k for k, d in drafts.items() if d["made"] < (date.today() - timedelta(days=60)).isoformat()]:
+                del drafts[k]
+            TH_FILE.parent.mkdir(exist_ok=True)
+            write_json(TH_FILE, st)
+        return did
+    finally:
+        _th_writing.release()
+
+
+def _th_update(did, **fields):
+    with _th_lock:
+        st = read_json(TH_FILE, {})
+        st["drafts"][did].update(fields)
+        write_json(TH_FILE, st)
+
+
+def th_post(s, did):
+    """Publish one draft: Threads prepares it (fetches the picture), then it goes live. Never raises."""
+    token = th_settings(s)["token"]
+    with _th_lock:  # claim it, so two taps can't post twice
+        st = read_json(TH_FILE, {})
+        d = st.get("drafts", {}).get(did)
+        if not d or d["status"] != "draft" or time.time() - d.get("posting", 0) < 600:
+            return
+        d["error"] = ("Connect Threads first (below)." if not token else "The post is empty." if not d["text"] else
+                      "This price is from another day. Press \"Look for a cheap fare now\"." if d["made"][:10] != date.today().isoformat() else
+                      f"Too long: {th_len(d['text'])} of {TH_LIMIT} characters." if th_len(d["text"]) > TH_LIMIT else "")
+        if not d["error"]:
+            d["posting"] = time.time()
+        write_json(TH_FILE, st)
+        if d["error"]:
+            return
+    try:
+        box = d.get("container")  # a retry reuses it: Threads never publishes the same one twice
+        state = _th_call(f"v1.0/{box}", token, fields="status,error_message") if box else {}
+        if state.get("status") not in ("IN_PROGRESS", "FINISHED", "PUBLISHED"):
+            pic = dict(media_type="IMAGE", image_url=TH_PICS + d["img"]) if d["img"] else dict(media_type="TEXT")
+            box, state = _th_call("v1.0/me/threads", token, post=True, text=d["text"], **pic)["id"], {}
+            _th_update(did, container=box)
+        for wait in (5, 10, 15, 30, 60, 60):
+            if state.get("status") in ("FINISHED", "PUBLISHED"):
+                break
+            time.sleep(wait)
+            state = _th_call(f"v1.0/{box}", token, fields="status,error_message")
+            if state.get("status") in ("ERROR", "EXPIRED"):
+                raise RuntimeError(f"Threads couldn't prepare it: {state.get('error_message') or state['status']}")
+        else:
+            if state.get("status") not in ("FINISHED", "PUBLISHED"):
+                raise RuntimeError("Threads is still preparing it. Press Post again in a few minutes.")
+        post_id = _th_call("v1.0/me/threads_publish", token, post=True, creation_id=box)["id"]
+    except Exception as e:
+        record("threads", f"post failed: {e}")
+        return _th_update(did, posting=0, error=str(e)[:300])
+    _th_update(did, status="posted", posting=0, posted=time.strftime("%Y-%m-%d %H:%M"))
+    record("threads", "posted: " + d["text"][:80])
+    try:  # the link is a nice extra: it's posted either way
+        _th_update(did, link=_th_call(f"v1.0/{post_id}", token, fields="permalink").get("permalink", ""))
+    except Exception:
+        log_error()
+
+
+def th_tick(s):
+    """Hourly: keep the key alive, look for a fare worth a post, and post it by itself unless you switched that off."""
+    th_renew(s)
+    did = th_draft(s)
+    if did and th_settings(s)["auto_post"]:
+        th_post(s, did)
+
+
+def threads_html(s):
+    """The dashboard's Threads section."""
+    cfg, st = th_settings(s), read_json(TH_FILE, {})
+    esc = lambda v: html.escape(str(v), quote=True)
+    out = [f"<p>{'✅ Connected as <b>@' + esc(cfg['user']) + '</b>' if cfg['token'] else '⚪ Not connected yet: paste your access key below'}"
+           f" · auto-post is <b>{'on' if cfg['auto_post'] else 'off'}</b>"
+           f" · last look: {esc(st.get('looked', 'not yet'))}</p>"]
+    if st.get("problem"):
+        out.append(f'<div class="err" role="alert">{esc(st["problem"])}</div>')
+    out.append("""<form method="post" action="/threads/draft" style="margin:12px 0"><button>Look for a cheap fare now</button>
+<small>Makes a draft if it finds one; it isn't posted until you press Post. Up to 2 SerpApi searches. Refresh after a minute.</small></form>""")
+    items = sorted(st.get("drafts", {}).items(), reverse=True)
+    for k, d in [x for x in items if x[1]["status"] == "draft"]:
+        busy = time.time() - d.get("posting", 0) < 600
+        pics = "".join(f'<option value="{esc(f)}"{" selected" if f == d["img"] else ""}>{esc(n)}</option>' for f, n in TH_POSTERS.items())
+        out.append(
+            '<form method="post" action="/threads/act" style="border-top:1px solid #b8c4d6;padding:12px 0">'
+            f'<input type="hidden" name="id" value="{k}">'
+            + (f'<div class="err" role="alert">Not posted: {esc(d["error"])}</div>' if d.get("error") else "")
+            + f'<div class="f"><label for="tt{k}">Draft from {esc(d["made"])} · {th_len(d["text"])} of {TH_LIMIT} characters</label>'
+            f'<textarea id="tt{k}" name="text" rows="6">{esc(d["text"])}</textarea></div>'
+            f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select></div>'
+            + ("<p>⏳ Posting now, refresh in a minute.</p>" if busy else
+               '<button name="do" value="post">Post to Threads</button> <button class="small" name="do" value="save">Save</button> '
+               '<button class="small" name="do" value="skip">Skip</button>') + "</form>")
+    done = [d for _, d in items if d["status"] == "posted"][:10]
+    if done:
+        out.append('<h3>Posted</h3><div class="scroll"><table><tr><th>When</th><th>Post</th></tr>' + "".join(
+            f'<tr><td>{esc(d["posted"])}</td><td>{esc(d["text"][:120])}'
+            + (f' <a href="{esc(d["link"])}" target="_blank" rel="noopener">open</a>' if d.get("link", "").startswith("https://") else "")
+            + "</td></tr>" for d in done) + "</table></div>")
+    out.append(f"""<h3>Threads settings</h3><form method="post" action="/threads/settings"><div class="fields">
+<div class="f"><label for="thk">Access key</label><input id="thk" name="token" type="password" autocomplete="off" placeholder="{'saved: leave empty to keep it' if cfg['token'] else 'paste it here'}">
+<small>developers.facebook.com → your app → Use cases → Customize → Settings → User Token Generator. Renewed every week by itself.</small></div>
+<div class="f"><label><input type="checkbox" name="auto_post" style="width:auto"{' checked' if cfg['auto_post'] else ''}> Auto-post cheap fares</label>
+<small>On: at most one a day, between 10 am and 9 pm, without asking you. No cheap fare that day = no post. Off: drafts wait here for you.</small></div>
+</div><button>Save Threads settings</button></form>""")
+    return "".join(out)
+
+
 REVIEW_FILE = LOG_FILE.with_name("review.json")  # the self-review: what went wrong lately and what to improve
 BACKUP_DIR = Path(__file__).with_name("backups")  # nightly copies of customers' data (private: gitignored)
 DAILY_FILE = LOG_FILE.with_name("daily.json")  # which daily/weekly jobs already ran
@@ -3189,6 +3476,7 @@ def alert_loop():
             mh_check(s)
             mh_deliver(s)
             daily_jobs(s)
+            th_tick(s)
         except Exception:
             log_error()
         time.sleep(3600)  # hourly; each alert is searched once a day
@@ -4916,7 +5204,7 @@ html{{scroll-behavior:smooth}}
 <div class="brand"><img src="/logo.png" alt=""><div><b>TiketMurah AI</b><small>Admin dashboard</small></div></div>
 <a href="#overview" class="on">Overview</a><a href="#health">Health</a><a href="#today">Today</a><a href="#customers">Customers</a>
 <a href="#searches">Searches</a><a href="#test">Test search</a><a href="#gemini">Gemini</a><a href="#brain">Brain</a>
-<a href="#airasia">AirAsia</a><a href="#mas">MAS</a><a href="#clicks">Clicks</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
+<a href="#airasia">AirAsia</a><a href="#mas">MAS</a><a href="#threads">Threads</a><a href="#clicks">Clicks</a><a href="#behaviour">Behaviour</a><a href="#review">Self-review</a><a href="#unknown">Not understood</a><a href="#settings">Settings</a>
 <form method="post" action="/logout" class="out"><p>Signed in as <b>{user_name}</b></p><button>Sign out</button></form>
 </nav>
 <div>
@@ -5006,6 +5294,11 @@ price drop goes to customers who said yes and fly from that city. Customers are 
 no Gemini. A new flight promo goes to customers as Malaysia Airlines' own picture with a link to their site. Promos that were
 already there on the first check are not sent. Their route pages show no prices, so there are no price-drop alerts here.</small></p>
 {mh_html}</section>
+<section id="threads" class="full"><h2>Threads posts</h2>
+<p><small>At most one post a day, and only for a real deal: a fare 20% or more below its usual price, checked again on Google
+Flights (or AirAsia's own page), or an airline promo with a price in it. The airline, price and date come straight from the data;
+Gemini only writes the opening line. Your bot's link and one of your own posters are added.</small></p>
+{threads_html}</section>
 <section id="clicks" class="full"><h2>Clicks &amp; interest</h2>
 <p><small>Like an ads report, from what the bot already sees (free, no Gemini, no names, your own chat isn't counted): which
 buttons customers tap, how each promo did, and what they search for.</small></p>
@@ -5380,6 +5673,9 @@ class Dashboard(BaseHTTPRequestHandler):
         mh = read_json(MH_FILE, {})
         health_rows += (f"<tr><td>Malaysia Airlines watch</td><td>{'⚪ off' if not mh_settings(s)['on'] else '❌ problem' if mh.get('problem') else '✅ ' + esc(mh.get('checked', 'starting'))}</td>"
                         f"<td>{len(mh_live())} flight promo(s) on now · <a href=\"#mas\">details</a></td></tr>")
+        th, th_problem = th_settings(s), read_json(TH_FILE, {}).get("problem")
+        health_rows += (f"<tr><td>Threads</td><td>{'⚪ off' if not th['token'] else '❌ problem' if th_problem else '✅ connected'}</td>"
+                        f"<td>{esc(th_problem or ('@' + th['user'] if th['token'] else 'not connected'))} · <a href=\"#threads\">details</a></td></tr>")
         zips = sorted(BACKUP_DIR.glob("backup-*.zip"))
         health_rows += (f"<tr><td>Backups</td><td>{'✅ ' + zips[-1].stem[7:] if zips else '⚪ none yet'}</td>"
                         f"<td>nightly at 3 am, the newest 7 kept on the Pi, and sent quietly to your Telegram "
@@ -5411,7 +5707,7 @@ class Dashboard(BaseHTTPRequestHandler):
         body = PAGE.format(
             kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                          for k, v, sub, tone in kpis),
-            review_html=review_html(), behaviour_html=behaviour_html(s), clicks_html=clicks_html(s), aa_html=aa_html(s), mh_html=mh_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
+            review_html=review_html(), behaviour_html=behaviour_html(s), clicks_html=clicks_html(s), aa_html=aa_html(s), mh_html=mh_html(s), threads_html=threads_html(s), user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
             new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
                 f'<option value="{esc(m)}"{" selected" if m == s["gemini_model"] else ""}>{esc(label)}</option>'
@@ -5615,6 +5911,37 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/mh/check":
             threading.Thread(target=lambda: (mh_check(s, True), mh_deliver(s)), daemon=True).start()
             return self.go("/#mas")
+        if self.path == "/threads/draft":
+            threading.Thread(target=th_draft, args=(s, True), daemon=True).start()
+            return self.go("/#threads")
+        if self.path == "/threads/act":
+            did, do = form.get("id", ""), form.get("do")
+            with _th_lock:
+                st = read_json(TH_FILE, {})
+                d = st.get("drafts", {}).get(did)
+                if d and d["status"] == "draft" and time.time() - d.get("posting", 0) >= 600:
+                    text, img = form.get("text", "").replace("\r\n", "\n")[:2000], form.get("img", "")
+                    img = img if img in TH_POSTERS else d["img"]
+                    if (text, img) != (d["text"], d["img"]):  # changed: Threads must prepare it again
+                        d.update(text=text, img=img, container=None)
+                    d["error"] = ""
+                    if do == "skip":
+                        d["status"] = "skipped"
+                    write_json(TH_FILE, st)
+            if do == "post":
+                threading.Thread(target=th_post, args=(s, did), daemon=True).start()
+            return self.go("/#threads")
+        if self.path == "/threads/settings":
+            s["threads"] = {**th_settings(s), "auto_post": form.get("auto_post") == "on"}
+            save_settings(s)
+            if form.get("token"):
+                problem = th_connect(form["token"])
+                with _th_lock:
+                    st = read_json(TH_FILE, {})
+                    st["problem"] = problem
+                    TH_FILE.parent.mkdir(exist_ok=True)
+                    write_json(TH_FILE, st)
+            return self.go("/#threads")
         if self.path == "/settings":
             s = load_settings()
             for k in DEFAULTS:

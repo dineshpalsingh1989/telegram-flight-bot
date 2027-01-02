@@ -260,6 +260,20 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
 - Their route pages show no prices, so there are no price-drop alerts for Malaysia Airlines.
 - Dashboard section "Malaysia Airlines watch": the promos, Send / Don't send, who said yes, and the settings.
 
+## Threads posts
+
+Dashboard section "Threads posts": at most one post a day (10 am to 9 pm), and only for a real deal. No deal, no post.
+
+- **What counts:** an AirAsia route 20% or more below its usual price; a promo fare from KL or Penang 20% or more below that
+  month's usual fare (Travelpayouts) that is still that cheap on Google Flights (at most 2 SerpApi searches a day by itself,
+  none when searches run low); or an airline promo with a price in it. The same route isn't posted again for 2 weeks.
+- The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
+- "Auto-post cheap fares" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
+- Pictures are the posters in `assets/brand/`: Threads only takes pictures with a public link.
+- To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
+  `threads_content_publish`, make a key in User Token Generator and paste it in the section. The app secret isn't needed.
+- The key is kept in `settings.json` and renewed weekly; drafts and posts are in `logs/threads.json`.
+
 ## Clicks & interest
 
 A dashboard section like an ads report, from what the bot already sees (no Gemini, no names, the owner's chat not counted):
