@@ -2760,6 +2760,7 @@ TH_API = "https://graph.threads.com"
 TH_PICS = "https://raw.githubusercontent.com/dineshpalsingh1989/telegram-flight-bot/main/assets/brand/"  # Threads only takes public links
 TH_POSTERS = {"can-do.png": "What I can do", "new-features.png": "New features", "whats-new.png": "What's new",
               "update-dec.png": "December update", "threads-post.png": "First poster", "": "No picture"}
+TH_ROTATE = ("can-do.png", "new-features.png", "whats-new.png")  # for fares, which have no picture of their own
 TH_LIMIT = 500
 TH_CHEAP = 0.8  # a fare is worth a post at 20% or more below usual
 TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
@@ -2768,7 +2769,7 @@ _th_lock, _th_writing = threading.Lock(), threading.Lock()
 _TH_PRICED_RE = re.compile(r"\b(?:from|as low as|for only)\s+(?:only\s+)?(?:MYR|RM)\s?\d|\b(?:MYR|RM)\s?[\d,]+\s+off\b", re.I)
 TH_PROMPT = """You write the opening line of a Threads post by TiketMurah AI, a free bot that finds cheap flights for Malaysians.
 The fare itself is printed below your line, so write only ONE short, natural sentence (under 120 characters) that makes people
-want this trip: something true and specific about the place (food, sights, weather). Simple Malaysian English, at most 1 emoji.
+want this trip: something true all year about the place (a food or a sight). Never mention weather, seasons or festivals. Simple Malaysian English, at most 1 emoji.
 No numbers, prices, dates, discounts, links, hashtags, airline names or promises. Reply with the sentence only."""
 
 
@@ -2839,7 +2840,7 @@ def th_usual(origin, offer, s):
 
 
 def th_fares(s, used):
-    """Promo fares from KL and Penang that are far below usual AND still that cheap on Google Flights now: (key, place, fare lines)."""
+    """Promo fares from KL and Penang that are far below usual AND still that cheap on Google Flights now: (key, place, fare lines, no picture)."""
     if not s.get("travelpayouts_token") or not s.get("serpapi_key") or (serpapi_left(s) or 0) <= ALERT_RESERVE:
         return  # can't confirm a price: post nothing rather than a wrong one
     myr, checks = dict(s, currency="MYR"), 0
@@ -2864,23 +2865,24 @@ def th_fares(s, used):
             if price and price <= usual * TH_CHEAP and level != "high":
                 yield key, city_name(o["dest"]), (
                     f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way\n"
-                    f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}")
+                    f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}"), ""
 
 
 def th_sources(s, used, scan):
-    """What's worth a post, best first: (key, place, fare lines). No price = not worth a post."""
+    """What's worth a post, best first: (key, place, fare lines, the sale's own picture). No price = not worth a post."""
     for route, r in read_json(AA_FILE, {}).get("routes", {}).items():
         if r.get("usual") and r.get("checked", "")[:10] == date.today().isoformat() and not r.get("note") \
                 and r["price"] <= r["usual"] * TH_CHEAP:
             a, b = route.split("-")
             cur = r["cur"].replace("MYR", "RM")
             yield f"fare:{route}", city_name(b), (f"🔥 {city_name(a)} → {city_name(b)} from {cur}{r['price']:,.0f}\n"
-                                                  f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}")
+                                                  f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}"), ""
     for who, live in (("aa", aa_live_sales()), ("mh", mh_live())):
         for b in reversed(live):
             if _TH_PRICED_RE.search(f"{b['title']}. {b['sub']}"):  # most airline "promos" are adverts without a price
                 yield f"{who}:{b['url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:200]}"
-                                                                + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else ""))
+                                                                + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
+                                                                + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated."), b["img"]
     if scan:
         yield from th_fares(s, used)
 
@@ -2894,14 +2896,14 @@ def th_write(s, place_name, fare):
                 system_instruction=TH_PROMPT, safety_settings=SAFETY)).text or "").strip().strip('"')
         except Exception:
             log_error()
-        if len(hook) > 160 or re.search(r"\d|http|#|%|\n|\b(free|guarantee|cheapest|half|percuma)", hook, re.I):
+        if len(hook) > 160 or re.search(r"\d|http|#|%|\n|\b(free|guarantee|cheapest|half|percuma|spring|summer|autumn|winter|snow\w*|weather|season\w*)\b", hook, re.I):
             hook = ""  # broke the rules: the fare alone is a fine post
     link = f"\n👉 Find yours: https://t.me/{bot_name()}" if bot_name() else ""
     return (hook + "\n\n" if hook else "") + fare + f"\n\nSeen {date.today().day} {date.today():%b}. Prices change fast, check before you book." + link
 
 
 def th_draft(s, force=False, hour=None):
-    """At most one new draft a day, in the daytime (or now, from the button). Returns its id, or None: nothing good enough."""
+    """At most one new draft a day, in the daytime (or up to 3 now, from the button). Returns the best one's id, or None: nothing good enough."""
     today = date.today().isoformat()
     if not force and (not th_settings(s)["token"] or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21):
         return None
@@ -2909,25 +2911,26 @@ def th_draft(s, force=False, hour=None):
         return None  # already looking
     try:
         st = read_json(TH_FILE, {})
-        if not force and st.get("drafted") == today:
+        if not force and (st.get("drafted") == today or any(d.get("posted", "")[:10] == today for d in st.get("drafts", {}).values())):
             return None
         scan = force or st.get("scanned") != today  # the fare hunt costs searches: once a day
         recent = (date.today() - timedelta(days=14)).isoformat()  # the same route again after 2 weeks; a promo only once
         used = {d["src"] for d in st.get("drafts", {}).values() if not d["src"].startswith("fare:") or d["made"] >= recent}
-        pick = next((x for x in th_sources(s, used, scan) if x[0] not in used), None)
-        text = th_write(s, *pick[1:]) if pick else ""
+        picks = itertools.islice((x for x in th_sources(s, used, scan) if x[0] not in used), 3 if force else 1)
+        picks = [(src, th_write(s, place_name, fare), img) for src, place_name, fare, img in picks]
         with _th_lock:
             st = read_json(TH_FILE, {})
-            drafts, did = st.setdefault("drafts", {}), f"{time.time_ns()}" if pick else None
+            drafts, did = st.setdefault("drafts", {}), None
             if scan:
                 st["scanned"] = today
-            st["looked"] = time.strftime("%Y-%m-%d %H:%M") + (": found one" if pick else ": nothing cheap enough, so no post")
-            if pick:
-                pics = ("can-do.png", "new-features.png", "whats-new.png")
-                drafts[did] = {"src": pick[0], "text": text, "img": pics[len(drafts) % 3], "made": time.strftime("%Y-%m-%d %H:%M"),
-                               "status": "draft"}
-                if not force:
-                    st["drafted"] = today
+            st["looked"] = time.strftime("%Y-%m-%d %H:%M") + (f": found {len(picks)}" if picks else ": nothing cheap enough, so no post")
+            for i, (src, text, img) in reversed(list(enumerate(picks))):  # the best one last: newest shows first
+                did = f"{time.time_ns() - i}"
+                banner = img if img.startswith("https://") else ""
+                drafts[did] = {"src": src, "text": text, "banner": banner, "img": banner or TH_ROTATE[len(drafts) % len(TH_ROTATE)],
+                               "made": time.strftime("%Y-%m-%d %H:%M"), "status": "draft"}
+            if picks and not force:
+                st["drafted"] = today
             for k in [k for k, d in drafts.items() if d["made"] < (date.today() - timedelta(days=60)).isoformat()]:
                 del drafts[k]
             TH_FILE.parent.mkdir(exist_ok=True)
@@ -2935,6 +2938,11 @@ def th_draft(s, force=False, hour=None):
         return did
     finally:
         _th_writing.release()
+
+
+def th_pic(img):
+    """The public link of a draft's picture: the airline's own sale picture, or one of our posters."""
+    return img if img.startswith("https://") else TH_PICS + img
 
 
 def _th_update(did, **fields):
@@ -2953,7 +2961,7 @@ def th_post(s, did):
         if not d or d["status"] != "draft" or time.time() - d.get("posting", 0) < 600:
             return
         d["error"] = ("Connect Threads first (below)." if not token else "The post is empty." if not d["text"] else
-                      "This price is from another day. Press \"Look for a cheap fare now\"." if d["made"][:10] != date.today().isoformat() else
+                      "This price is from another day. Press \"Suggest posts now\"." if d["made"][:10] != date.today().isoformat() else
                       f"Too long: {th_len(d['text'])} of {TH_LIMIT} characters." if th_len(d["text"]) > TH_LIMIT else "")
         if not d["error"]:
             d["posting"] = time.time()
@@ -2964,7 +2972,7 @@ def th_post(s, did):
         box = d.get("container")  # a retry reuses it: Threads never publishes the same one twice
         state = _th_call(f"v1.0/{box}", token, fields="status,error_message") if box else {}
         if state.get("status") not in ("IN_PROGRESS", "FINISHED", "PUBLISHED"):
-            pic = dict(media_type="IMAGE", image_url=TH_PICS + d["img"]) if d["img"] else dict(media_type="TEXT")
+            pic = dict(media_type="IMAGE", image_url=th_pic(d["img"])) if d["img"] else dict(media_type="TEXT")
             box, state = _th_call("v1.0/me/threads", token, post=True, text=d["text"], **pic)["id"], {}
             _th_update(did, container=box)
         for wait in (5, 10, 15, 30, 60, 60):
@@ -3006,12 +3014,13 @@ def threads_html(s):
            f" · last look: {esc(st.get('looked', 'not yet'))}</p>"]
     if st.get("problem"):
         out.append(f'<div class="err" role="alert">{esc(st["problem"])}</div>')
-    out.append("""<form method="post" action="/threads/draft" style="margin:12px 0"><button>Look for a cheap fare now</button>
-<small>Makes a draft if it finds one; it isn't posted until you press Post. Up to 2 SerpApi searches. Refresh after a minute.</small></form>""")
+    out.append("""<form method="post" action="/threads/draft" style="margin:12px 0"><button>Suggest posts now</button>
+<small>Up to 3 suggestions: sales first, then cheap fares. Nothing is posted until you press Post. Up to 2 SerpApi searches. Refresh after a minute.</small></form>""")
     items = sorted(st.get("drafts", {}).items(), reverse=True)
     for k, d in [x for x in items if x[1]["status"] == "draft"]:
         busy = time.time() - d.get("posting", 0) < 600
-        pics = "".join(f'<option value="{esc(f)}"{" selected" if f == d["img"] else ""}>{esc(n)}</option>' for f, n in TH_POSTERS.items())
+        pics = "".join(f'<option value="{esc(f)}"{" selected" if f == d["img"] else ""}>{esc(n)}</option>' for f, n in
+                       ([(d["banner"], "The sale's own picture (from the airline)")] if d.get("banner") else []) + list(TH_POSTERS.items()))
         out.append(
             '<form method="post" action="/threads/act" style="border-top:1px solid #b8c4d6;padding:12px 0">'
             f'<input type="hidden" name="id" value="{k}">'
@@ -3019,6 +3028,7 @@ def threads_html(s):
             + f'<div class="f"><label for="tt{k}">Draft from {esc(d["made"])} · {th_len(d["text"])} of {TH_LIMIT} characters</label>'
             f'<textarea id="tt{k}" name="text" rows="6">{esc(d["text"])}</textarea></div>'
             f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select></div>'
+            + (f'<p><img src="{esc(th_pic(d["img"]))}" alt="Picture for this post" style="max-width:260px;border-radius:8px" loading="lazy"></p>' if d["img"] else "")
             + ("<p>⏳ Posting now, refresh in a minute.</p>" if busy else
                '<button name="do" value="post">Post to Threads</button> <button class="small" name="do" value="save">Save</button> '
                '<button class="small" name="do" value="skip">Skip</button>') + "</form>")
@@ -5297,7 +5307,8 @@ already there on the first check are not sent. Their route pages show no prices,
 <section id="threads" class="full"><h2>Threads posts</h2>
 <p><small>At most one post a day, and only for a real deal: a fare 20% or more below its usual price, checked again on Google
 Flights (or AirAsia's own page), or an airline promo with a price in it. The airline, price and date come straight from the data;
-Gemini only writes the opening line. Your bot's link and one of your own posters are added.</small></p>
+Gemini only writes the opening line. A sale gets the airline's own
+sale picture, a fare gets one of your posters. Your bot's link is added.</small></p>
 {threads_html}</section>
 <section id="clicks" class="full"><h2>Clicks &amp; interest</h2>
 <p><small>Like an ads report, from what the bot already sees (free, no Gemini, no names, your own chat isn't counted): which
@@ -5921,7 +5932,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 d = st.get("drafts", {}).get(did)
                 if d and d["status"] == "draft" and time.time() - d.get("posting", 0) >= 600:
                     text, img = form.get("text", "").replace("\r\n", "\n")[:2000], form.get("img", "")
-                    img = img if img in TH_POSTERS else d["img"]
+                    img = img if img in TH_POSTERS or img == d.get("banner") else d["img"]
                     if (text, img) != (d["text"], d["img"]):  # changed: Threads must prepare it again
                         d.update(text=text, img=img, container=None)
                     d["error"] = ""

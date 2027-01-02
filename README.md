@@ -269,7 +269,8 @@ Dashboard section "Threads posts": at most one post a day (10 am to 9 pm), and o
   none when searches run low); or an airline promo with a price in it. The same route isn't posted again for 2 weeks.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
 - "Auto-post cheap fares" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
-- Pictures are the posters in `assets/brand/`: Threads only takes pictures with a public link.
+- Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a poster from `assets/brand/`.
+- **Suggest posts now** makes up to 3 drafts. If you post one yourself, auto-post doesn't add another that day.
 - To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
   `threads_content_publish`, make a key in User Token Generator and paste it in the section. The app secret isn't needed.
 - The key is kept in `settings.json` and renewed weekly; drafts and posts are in `logs/threads.json`.

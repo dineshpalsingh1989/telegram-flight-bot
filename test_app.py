@@ -2082,7 +2082,7 @@ assert hunt(190) == ([], 1), "gone up since: no post"
 assert hunt(110, usual=[(o, r, 110) for o, r, _ in fares]) == ([], 0), "a normal price isn't a deal"
 assert hunt(110, usual=fares[:3]) == ([], 0) and hunt(110, left=10) == ([], 0) and hunt(110, used=["fare:KUL-BKK"]) == ([], 0)
 with mock.patch.object(app, "generate", return_value=mock.Mock(text="Mango sticky rice is calling 🥭")), \
-     mock.patch.object(app, "th_sources", return_value=[("fare:KUL-BKK", "Bangkok", fare)]), \
+     mock.patch.object(app, "th_sources", return_value=[("fare:KUL-BKK", "Bangkok", fare, "")]), \
      mock.patch.object(app, "th_post") as posted:
     assert app.th_draft(s_th, hour=3) is None and app.th_draft(s, hour=12) is None, "not at night, not before connecting"
     did = app.th_draft(s_th, hour=12)
@@ -2112,13 +2112,22 @@ assert sum(p.endswith("threads_publish") for p, _ in calls) == 2, "posted once: 
 assert next(kw for p, kw in calls if p == "v1.0/me/threads")["image_url"].startswith(app.TH_PICS)
 with mock.patch.object(app, "th_sources", return_value=[]):
     assert app.th_draft(s_th, force=True) is None and "nothing cheap enough" in app.read_json(app.TH_FILE, {})["looked"]
-with mock.patch.object(app, "th_sources", return_value=[("aa:x", "China", "🔥 AirAsia: MYR 200 off")]), \
+with mock.patch.object(app, "th_sources", return_value=[(f"aa:{i}", "China", f"🔥 AirAsia: MYR 20{i} off", "https://static.airasia.com/sale.jpg") for i in range(5)]), \
      mock.patch.object(app, "generate", side_effect=OSError("busy")):
     did2 = app.th_draft(s_th, force=True)
-post("/threads/act", {"id": did2, "do": "save", "text": "x" * 501, "img": "../evil.png"}, cookie)
+waiting = [d for d in app.read_json(app.TH_FILE, {})["drafts"].values() if d["status"] == "draft"]
+assert len(waiting) == 3 and "MYR 200" in app.read_json(app.TH_FILE, {})["drafts"][did2]["text"], "3 suggestions, the best first"
+assert all(app.th_pic(d["img"]) == "https://static.airasia.com/sale.jpg" for d in waiting), "a sale shows its own picture"
+with mock.patch.object(app, "th_sources", return_value=[("aa:new", "X", "RM1", "")]):
+    app._th_update(did, posted=app.date.today().isoformat() + " 11:00")
+    st = app.read_json(app.TH_FILE, {}); st["drafted"] = ""; app.write_json(app.TH_FILE, st)
+    assert app.th_draft(s_th, hour=12) is None, "you posted one today: no second one by itself"
+with mock.patch.object(app, "generate", return_value=mock.Mock(text="Peking duck in Beijing's autumn breeze.")):
+    assert app.th_write(s_th, "China", fare).startswith(fare), "no seasons: it can't know the travel date"
+post("/threads/act", {"id": did2, "do": "save", "text": "x" * 501, "img": "https://evil.example/x.png"}, cookie)
 app.th_post(s_th, did2)
 d2 = app.read_json(app.TH_FILE, {})["drafts"][did2]
-assert "Too long" in d2["error"] and d2["img"] in app.TH_POSTERS, d2
+assert "Too long" in d2["error"] and d2["img"] == "https://static.airasia.com/sale.jpg", d2
 page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
 assert 'id="threads"' in page and "@tiket" in page and "Too long" in page and "THKEY" not in page, "the key never shows"
 post("/threads/act", {"id": did2, "do": "skip", "text": "x"}, cookie)
