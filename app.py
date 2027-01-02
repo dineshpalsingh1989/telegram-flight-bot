@@ -2175,13 +2175,18 @@ def check_alerts(s, left=None):
                 changed = True
                 if days and days[0][2] < a["target"]:
                     out, ret, price = days[0]
-                    tg(s["bot_token"], "sendMessage", chat_id=chat_id,
-                       text=f"🔔 Price drop{'' if live else ' spotted'}! {a['origin']} → {a['dest']} on {nice_date(out)}"
-                            + (f" (back {nice_date(ret)})" if ret else "") + f": {'' if live else 'about '}{price:,} "
-                            f"{a.get('currency', s['currency'])} (you asked for below {a['target']:,})."
-                            + ("" if live else " That's from travellers' recent searches: tap to see today's price.")
-                            + "\nTap a date to see the flights 👇",
-                       reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
+                    try:
+                        tg(s["bot_token"], "sendMessage", chat_id=chat_id,
+                           text=f"🔔 Price drop{'' if live else ' spotted'}! {a['origin']} → {a['dest']} on {nice_date(out)}"
+                                + (f" (back {nice_date(ret)})" if ret else "") + f": {'' if live else 'about '}{price:,} "
+                                f"{a.get('currency', s['currency'])} (you asked for below {a['target']:,})."
+                                + ("" if live else " That's from travellers' recent searches: tap to see today's price.")
+                                + "\nTap a date to see the flights 👇",
+                           reply_markup=calendar_buttons(a["origin"], a["dest"], days[:4], a.get("days")))
+                    except urllib.error.HTTPError:  # this customer blocked the bot: the others still get theirs
+                        log_error()
+                        keep.append(a)
+                        continue
                     record("alert", f"sent {a['origin']}->{a['dest']} {price}", chat=chat_id)
                     a["target"] = price  # the next message only if it drops again
             keep.append(a)
@@ -2243,6 +2248,8 @@ def send_deals(token, chat_id, regions, s, promos=False):
                 tg(token, "sendMessage", chat_id=chat_id, text=text, parse_mode="HTML", reply_markup=keys,
                    disable_web_page_preview=True)
                 sent_any = True
+        except Stopped:
+            raise
         except Exception:  # SerpApi out of searches, or they blocked the bot: try again next week
             log_error()
     offers = special_offers(origin, s, currency)[:4] if promos else []
@@ -2253,6 +2260,8 @@ def send_deals(token, chat_id, regions, s, promos=False):
                     "(real fares, they sell out fast)\n" + "\n".join(offer_line(o, origin, currency) for o in offers)
                     + "\n\nTap one to check it 👇",
                reply_markup={"inline_keyboard": offer_keys(offers, origin)})
+        except Stopped:
+            raise
         except Exception:
             log_error()
     return sent_any
@@ -2282,6 +2291,8 @@ def check_deals(s, hour=None):
                         "Free, and you can stop any time.",
                    reply_markup={"inline_keyboard": [[{"text": "✅ Yes please", "callback_data": "deals:yes"},
                                                       {"text": "No thanks", "callback_data": "deals:no"}]]})
+            except Stopped:
+                raise
             except Exception:  # they blocked the bot: don't ask again
                 log_error()
             update_profile(chat_id, deals_asked=today.isoformat())
@@ -2524,23 +2535,27 @@ def _aa_send(token, cid, method, **kw):
             update_profile(cid, aa_promos=False, mh_promos=False)
         else:
             log_error()
+    except Stopped:
+        raise
     except Exception:
         log_error()
     return False
 
 
 def aa_send_sale(s, b):
-    """The banner picture to everyone who said yes; to customers never asked, with the question (asked once)."""
-    n = 0
+    """The banner picture to everyone who said yes; to customers never asked, with the question (asked once).
+    b["got"]: who has it already, so one cut short by the emergency stop goes on where it was."""
+    got = b.setdefault("got", [])
     for cid, p in aa_customers():
         want = p.get("aa_promos")
-        if want is False or (want is None and p.get("aa_asked")):
+        if cid in got or want is False or (want is None and p.get("aa_asked")):
             continue
-        n += _aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=aa_caption(b), reply_markup=aa_keys(b["url"], want))
+        if _aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=aa_caption(b), reply_markup=aa_keys(b["url"], want)):
+            got.append(cid)
         if want is None:
             update_profile(cid, aa_asked=date.today().isoformat())
-    record("airasia", f"sale sent to {n}: {b['title']}")
-    return n
+    record("airasia", f"sale sent to {len(got)}: {b['title']}")
+    return len(b.pop("got"))
 
 
 def aa_send_drop(s, key, r):
@@ -2551,30 +2566,34 @@ def aa_send_drop(s, key, r):
             f"Now from <b>{x['cur']} {x['price']:,.0f}</b> (usually about {x['usual']:,.0f}).\n\n"
             "<i>AirAsia's own lowest fare on airasia.com. Prices change fast.</i>")
     search = {"text": f"🔎 Check {city_name(d)[:20]} flights", "callback_data": f"p:{d}"}
-    n = sum(_aa_send(s["bot_token"], cid, "sendMessage", text=text, disable_web_page_preview=True,
-                     reply_markup=aa_keys(r["url"], True, search))
-            for cid, p in aa_customers() if p.get("aa_promos") is True and homes.get(str(cid)) == o)
-    record("airasia", f"drop {key} sent to {n}")
-    return n
+    got = x.setdefault("got", [])
+    for cid, p in aa_customers():
+        if cid not in got and p.get("aa_promos") is True and homes.get(str(cid)) == o and _aa_send(
+                s["bot_token"], cid, "sendMessage", text=text, disable_web_page_preview=True, reply_markup=aa_keys(r["url"], True, search)):
+            got.append(cid)
+    record("airasia", f"drop {key} sent to {len(got)}")
+    return len(x.pop("got"))
 
 
 def aa_deliver(s, hour=None):
     """In the daytime only (never wake anyone up): new flight sales (automatic, or the ones you approved) and drops."""
-    if not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+    if stopped() or not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
         return
     cfg = aa_settings(s)
     with _aa_lock:
         st = read_json(AA_FILE, {})
-        now, changed = time.strftime("%Y-%m-%d %H:%M"), False
-        for b in st.get("banners", {}).values():
-            if b["live"] and b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"])):
-                b["sent_to"], b["sent"], changed = aa_send_sale(s, b), now, True
-        for key, r in st.get("routes", {}).items():
-            if r.get("drop") and r["drop"]["sent"] is None:
+        now = time.strftime("%Y-%m-%d %H:%M")
+        sales = [b for b in st.get("banners", {}).values() if b["live"] and b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"]))]
+        drops = [(key, r) for key, r in st.get("routes", {}).items() if r.get("drop") and r["drop"]["sent"] is None]
+        try:
+            for b in sales:
+                b["sent_to"], b["sent"] = aa_send_sale(s, b), now
+            for key, r in drops:
                 r["drop"]["sent_to"], r["drop"]["sent"] = aa_send_drop(s, key, r), now
-                r["alerted"], r["alerted_on"], changed = r["drop"]["price"], date.today().isoformat(), True
-        if changed:
-            write_json(AA_FILE, st)
+                r["alerted"], r["alerted_on"] = r["drop"]["price"], date.today().isoformat()
+        finally:  # also when the emergency stop cuts it short: who has it already
+            if sales or drops:
+                write_json(AA_FILE, st)
 
 
 def aa_live_sales():
@@ -2777,34 +2796,37 @@ def mh_check(s, force=False):
 def mh_send(s, b):
     """The promo picture to everyone who said yes; customers never asked get it once with the question.
     Customers who said no to AirAsia promos (or blocked the bot) aren't asked."""
-    n = 0
+    got = b.setdefault("got", [])
     for cid, p in aa_customers():
         want = p.get("mh_promos")
-        if want is False or (want is None and (p.get("mh_asked") or p.get("aa_promos") is False)):
+        if cid in got or want is False or (want is None and (p.get("mh_asked") or p.get("aa_promos") is False)):
             continue
         kw = dict(reply_markup=aa_keys(b["url"], want, who="mh"))
         caption = aa_caption(b, "✈️ <b>New Malaysia Airlines promo</b>", "mh")
-        n += (_aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=caption, **kw) if b["img"] else
-              _aa_send(s["bot_token"], cid, "sendMessage", text=caption, **kw))
+        if (_aa_send(s["bot_token"], cid, "sendPhoto", photo=b["img"], caption=caption, **kw) if b["img"] else
+                _aa_send(s["bot_token"], cid, "sendMessage", text=caption, **kw)):
+            got.append(cid)
         if want is None:
             update_profile(cid, mh_asked=date.today().isoformat())
-    record("mas promo", f"promo sent to {n}: {b['title']}")
-    return n
+    record("mas promo", f"promo sent to {len(got)}: {b['title']}")
+    return len(b.pop("got"))
 
 
 def mh_deliver(s, hour=None):
     """In the daytime only: new flight promos (automatic, or the ones you approved)."""
-    if not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+    if stopped() or not s.get("bot_token") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
         return
     cfg = mh_settings(s)
     with _mh_lock:
         st = read_json(MH_FILE, {})
         todo = [b for b in st.get("promos", {}).values()
                 if b["live"] and b["sent"] is None and (b.get("approved") or (b["flight"] and cfg["auto_send"]))]
-        for b in todo:
-            b["sent_to"], b["sent"] = mh_send(s, b), time.strftime("%Y-%m-%d %H:%M")
-        if todo:
-            write_json(MH_FILE, st)
+        try:
+            for b in todo:
+                b["sent_to"], b["sent"] = mh_send(s, b), time.strftime("%Y-%m-%d %H:%M")
+        finally:
+            if todo:
+                write_json(MH_FILE, st)
 
 
 def mh_live():
@@ -3070,7 +3092,7 @@ def th_wants(s):
     for h in helpers().values():
         if h["on"] and h["kind"] == "price":
             trips_.setdefault((h["origin"], h["dest"], h["month"]), 1)
-    return sorted(((*k, n) for k, n in trips_.items() if k[2] >= now), key=lambda x: (-x[3], x[2]))
+    return sorted(((*k, n) for k, n in trips_.items() if k[2] >= now and k[0] != k[1]), key=lambda x: (-x[3], x[2]))
 
 
 TH_DROP = 0.9  # the free price fell to this share of what it was: worth paying for a live check
@@ -3090,8 +3112,11 @@ def th_watch(s):
         if e["at"] <= time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - 6 * 3600)):
             try:
                 fares = tp_prices(origin, dest, max(first, today + timedelta(days=1)).isoformat(), ym + "-31", "MYR", None, s["travelpayouts_token"])
-            except Exception:
+            except Exception as err:
                 log_error()
+                if isinstance(err, urllib.error.HTTPError) and err.code < 500 and err.code not in (401, 403, 429):
+                    e["at"] = now  # only this trip is refused: the others go on
+                    continue
                 break  # their site is down: next hour
             e["at"] = now
             if not fares:
@@ -3111,6 +3136,9 @@ def th_watch(s):
             break  # its old price is kept: it gets its check tomorrow
         r = th_cheapest(s, *trip)
         spent[1] += 1
+        if r.get("note", "").startswith("couldn't check"):
+            record("price watch", f"{key}: the live check failed, tries again")
+            continue
         record("price watch", f"{city_name(trip[0])} → {city_name(trip[1])}, {date.fromisoformat(trip[2] + '-01'):%B}: fell from about RM{e['ref']:,} to RM{e['price']:,}. "
                + (f"Live price RM{r['price']:,}, a real deal" if r["ok"] else f"Live price {'RM' + format(r['price'], ',') if r.get('price') else 'not found'}, not special"))
         e["ref"] = e["price"]
@@ -3126,7 +3154,7 @@ def th_watch(s):
 TH_REPLIES = 10  # answers a day, at most
 TH_REPLY_TAG = "threply"  # the bot link in an answer, counted in Insights
 TH_ASKS = ("price", "when", "where", "booking", "bot")  # topics whose answer gets the bot's link
-_talk_lock = threading.Lock()
+_talk_lock, _reading = threading.Lock(), threading.Lock()
 TALK_PROMPT = """You look after the comments under the Threads posts of TiketMurah AI, a free Telegram bot for Malaysians that finds cheap
 flights and hotels, plans trips day by day and sends price alerts. Read one comment and decide:
 - answer: they ask something about flights, prices, dates, where to go, this post, or the bot, and a short true answer helps them
@@ -3158,14 +3186,15 @@ def talk_save(cid, **fields):
         known.setdefault(cid, {}).update(fields)
         BRAIN_DIR.mkdir(exist_ok=True)
         known, kept = sorted(known.items(), key=lambda x: x[1]["at"]), {}
-        for mine in (True, False):  # the answers have their own room, so a busy topic can't push out the history
-            kept.update([x for x in known if (x[1]["status"] == "answered") == mine][-1000:])
+        for st in ("answered", "left"):  # each has its own room, so a busy topic can't push out the history
+            kept.update([x for x in known if x[1]["status"] == st][-1000:])
+        kept.update(x for x in known if x[1]["status"] not in ("answered", "left"))  # what waits for you is never dropped
         write_json(BRAIN_DIR / "talk.json", kept, indent=1)
 
 
 def talk_needs_you():
     old, days3 = time.time() - 600, (date.today() - timedelta(days=3)).isoformat()
-    return [(k, c) for k, c in sorted(talk().items(), key=lambda x: x[1]["at"], reverse=True)
+    return [(k, dict(c, error="It may be out already: look on Threads first.") if c["status"] == "sending" and c.get("maybe") else c) for k, c in sorted(talk().items(), key=lambda x: x[1]["at"], reverse=True)
             if not (c.get("where", "").startswith("topic ") and c["at"] < days3)  # a stranger's old question: too late to help
             and c["status"] == "owner" or (c["status"] == "sending" and c.get("sent", 0) < old)]
 
@@ -3179,6 +3208,8 @@ def talk_trip(text):
         return None
     if not t.get("dest"):
         return None
+    if (t.get("origin") or "KUL") == t["dest"]:  # "any cheap flights to KL?"
+        return None
     next_month = (date.today().replace(day=1) + timedelta(days=32)).isoformat()
     return [t.get("origin") or "KUL", t["dest"], str(t.get("out") or t.get("flex_from") or next_month)[:7]]
 
@@ -3191,15 +3222,20 @@ def talk_read(s, text, post, where="your post"):
             system_instruction=TALK_PROMPT, response_mime_type="application/json", response_schema=CommentRead, safety_settings=SAFETY))
         if blocked(resp):
             return "leave", "other", ""
-        r = resp.parsed if isinstance(resp.parsed, CommentRead) else CommentRead.model_validate_json(re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip()))
     except Exception:
         log_error()
         return None
+    try:
+        r = resp.parsed if isinstance(resp.parsed, CommentRead) else CommentRead.model_validate_json(re.sub(r"^```(?:json)?\s*|\s*```$", "", (resp.text or "").strip()))
+    except Exception:  # an answer we can't read: yours, and the next comments go on
+        log_error()
+        return "owner", "other", ""
     reply = re.sub(r"\b100 ?% ", "", r.reply.strip())  # "100% free" is fine as "free"
     nums = lambda x: set(re.findall(r"\d+", x))
     money = nums(" ".join(re.findall(r"(?:rm|myr|ringgit)\s*\d[\d,.]*|\d[\d,.]*\s*(?:rm|myr|ringgit|sen|%)", reply, re.I)))
-    made_up = nums(reply) - nums(post) - nums(text) or money - nums(post)  # "bulan 6" may come from the comment, a price never
-    if r.action == "answer" and (not reply or len(reply) > 280 or made_up or re.search(r"https?:|t\.me|www\.|@|guarantee", reply, re.I)):
+    made_up = nums(reply) - nums(post) - (set() if r.topic == "price" else nums(text)) or money - nums(post)  # "bulan 6" may come from the comment, a price never
+    made_up = made_up or not nums(reply) and re.search(r"\b(rm|myr|ringgit)\b", reply, re.I)  # "two hundred ringgit"
+    if r.action == "answer" and (not reply or len(reply) > 280 or made_up or re.search(r"https?:|\b[\w-]+\.[a-z]{2,}\b|@|guarantee", reply, re.I)):
         return "owner", r.topic, "" if made_up else reply
     return r.action, r.topic, reply
 
@@ -3220,13 +3256,13 @@ def talk_reply(s, words, topic, trip):
 
 def th_reply(s, cid, text, by="you"):
     """Publish one answer under a comment. Returns True when it's out. Never raises."""
-    token = th_settings(s)["token"]
+    token, maybe = th_settings(s)["token"], False
     with _talk_lock:  # claimed first: nobody is ever answered twice
         known = talk()
         c = known.get(cid)
         if not c or c["status"] == "answered" or (c["status"] == "sending" and time.time() - c.get("sent", 0) < 600):
             return False
-        c.update(status="sending", sent=time.time(), reply=text, error="")
+        c.update(status="sending", sent=time.time(), reply=text if text.strip() else c.get("reply", ""), error="", maybe=False)
         write_json(BRAIN_DIR / "talk.json", known, indent=1)
     try:
         if not token:
@@ -3243,12 +3279,15 @@ def th_reply(s, cid, text, by="you"):
                 raise RuntimeError(f"Threads couldn't prepare it: {state.get('error_message') or state['status']}")
         else:
             raise RuntimeError("Threads was too slow. Try again.")
+        stop_check()
+        talk_save(cid, maybe=True)  # from here on it may be public, even if we never hear back
+        maybe = True
         out = _th_call("v1.0/me/threads_publish", token, post=True, creation_id=box)["id"]
     except Exception as e:
-        talk_save(cid, status="owner", error=f"{e} (look on Threads first: it may be out)" if "time" in type(e).__name__.lower() else str(e)[:300])
+        talk_save(cid, status="owner", maybe=maybe, error=f"It may be out already: look on Threads first. ({e})"[:300] if maybe else str(e)[:300])
         record("comment", f"answer failed: {e}"[:200])
         return False
-    talk_save(cid, status="answered", by=by, answered=time.strftime("%Y-%m-%d %H:%M"))
+    talk_save(cid, status="answered", maybe=False, by=by, answered=time.strftime("%Y-%m-%d %H:%M"))
     record("comment", f"answered @{c['who']}: {c['text'][:80]}")
     try:
         talk_save(cid, link=_th_call(f"v1.0/{out}", token, fields="permalink").get("permalink", ""))
@@ -3267,6 +3306,15 @@ def th_topics_clean(text):
 
 
 def th_comments(s, hour=None):
+    """One read at a time: two at once would answer the same person twice."""
+    if _reading.acquire(blocking=False):
+        try:
+            _read_comments(s, hour)
+        finally:
+            _reading.release()
+
+
+def _read_comments(s, hour):
     """Hourly: read new comments under our posts, posts that tag us, and the topics you chose (the last two only once Meta allows it).
     Answers only those that ask something (at most TH_REPLIES a day, 2 a day to one person, 8 am to 11 pm), leaves the rest alone,
     and keeps the tricky ones, and every stranger's question from a topic, for you."""
@@ -3299,11 +3347,12 @@ def th_comments(s, hour=None):
         if topic_post:
             if not _ASKS_RE.search(text):
                 return True  # not a question: not kept
-            if sum(x.get("where", "").startswith("topic ") and x["at"][:10] == today and x["status"] != "left" for x in known.values()) >= TH_HELP:
+            if sum(x.get("where", "").startswith("topic ") and x["at"][:10] == today and (x["status"] != "left" or x.get("why") == "you ignored it") for x in known.values()) >= TH_HELP:
                 return False
         elif not awake or len(out) >= TH_REPLIES:
             return False
-        same = None if topic_post else next((x for x in known.values() if x["status"] == "answered" and x["topic"] == "bot" and x.get("words") and shape_of(x["text"], {}) == shape_of(text, {}) != ""), None)
+        same = None if topic_post else next((x for x in known.values() if x["status"] == "answered" and x["topic"] == "bot" and x.get("by") == "bot" and x.get("words")
+                                                     and shape_of(x["text"], {}) == shape_of(text, {}) != "" and not re.search(r"[{#]", shape_of(text, {}))), None)
         got = ("answer", "bot", same["words"]) if same else talk_read(s, text, post, where)  # "is it free?" again: from memory
         read += not same
         if not got:
@@ -3335,13 +3384,20 @@ def th_comments(s, hour=None):
         sources[name] = {"at": time.strftime("%Y-%m-%d %H:%M"), "n": n, "state": state}
 
     def own():
-        n = 0
+        n, problem = 0, None
         for m in _th_call("v1.0/me/threads", cfg["token"], fields="id,text,timestamp,permalink,has_replies", limit=50).get("data", []):
             if m.get("has_replies") and m.get("timestamp", "") >= utc(cfg["read_days"]):
-                for c in _th_call(f"v1.0/{m['id']}/conversation", cfg["token"], fields="id,text,username,timestamp,is_reply_owned_by_me", limit=100).get("data", []):
-                    n += c.get("username") != cfg["user"]
-                    if not take(c, "your post", m.get("text") or "", m.get("permalink", "")):
-                        return n, "ok"
+                try:
+                    for c in _th_call(f"v1.0/{m['id']}/conversation", cfg["token"], fields="id,text,username,timestamp,is_reply_owned_by_me", limit=100).get("data", []):
+                        n += c.get("username") != cfg["user"]
+                        if not take(c, "your post", m.get("text") or "", m.get("permalink", "")):
+                            return n, "ok"
+                except Stopped:
+                    raise
+                except Exception as e:  # one post that can't be read never hides the others
+                    problem = problem or e
+        if problem:
+            raise problem
         return n, "ok"
 
     def others(where, path, **q):
@@ -3404,7 +3460,7 @@ def talk_html(s):
         out.append("<h3>Needs you</h3>" + "".join(
             f'<form method="post" action="/threads/comment" class="post one"><div><input type="hidden" name="id" value="{esc(k)}"><p class="verdict"><span class="chip">{esc(c["topic"])}</span> <b>@{esc(c["who"])}</b> · {esc(c.get("where", "your post"))} · {esc(c["at"])}'
             + (f' · <a href="{esc(c["post"])}" target="_blank" rel="noopener">see the post</a>' if c.get("post", "").startswith("https://") else "") + f'</p><p>{esc(c["text"])}</p>'
-            + (f'<div class="err" role="alert">Not sent: {esc(c["error"])}</div>' if c.get("error") else "")
+            + (f'<div class="err" role="alert">{"" if c.get("maybe") else "Not sent: "}{esc(c["error"])}</div>' if c.get("error") else "")
             + f'<div class="f"><label for="cr{esc(k)}">Your answer</label><textarea id="cr{esc(k)}" name="text" rows="5" maxlength="{TH_LIMIT}">{esc(c["reply"])}</textarea></div>'
             '<div class="acts"><button name="do" value="send">Send answer</button><button class="ghost" name="do" value="ignore">Ignore</button></div></div></form>' for k, c in mine[:10]))
     out.append(reading_html(s))
@@ -3824,16 +3880,26 @@ def th_tell(s, hour=None):
             d["told"] = 0
         if todo:
             write_json(TH_FILE, st)
-    for d in todo:
+    for i, d in enumerate(todo):
         o, dest = re.match(r"(?:fare|want):([A-Z]{3})-([A-Z]{3})", d["src"]).groups()
         day = re.search(r"\b\d{1,2} [A-Z][a-z]{2} 20\d\d\b", d["fare"])
         tap = f"f{o}{dest}{datetime.strptime(day[0], '%d %b %Y').date()}" if day else f"p:{dest}"
         name, sent = city_name(dest), 0
-        for cid in th_fans(d):
-            sent += _aa_send(s["bot_token"], cid, "sendMessage", text=f"👋 You looked at <b>{html.escape(name)}</b> lately. It's cheap right now:\n\n{html.escape(d['fare'])}\n\n"
-                             "<i>Prices change fast, tap to check it.</i>", disable_web_page_preview=True,
-                             reply_markup={"inline_keyboard": [[{"text": f"🔎 See {name[:20]} flights", "callback_data": tap}], [{"text": "🔕 Stop these messages", "callback_data": "fan:stop"}]]})
-            update_profile(cid, fare_news_on=date.today().isoformat())
+        try:
+            for cid in th_fans(d):
+                sent += _aa_send(s["bot_token"], cid, "sendMessage", text=f"👋 You looked at <b>{html.escape(name)}</b> lately. It's cheap right now:\n\n{html.escape(d['fare'])}\n\n"
+                                 "<i>Prices change fast, tap to check it.</i>", disable_web_page_preview=True,
+                                 reply_markup={"inline_keyboard": [[{"text": f"🔎 See {name[:20]} flights", "callback_data": tap}], [{"text": "🔕 Stop these messages", "callback_data": "fan:stop"}]]})
+                update_profile(cid, fare_news_on=date.today().isoformat())
+        except Stopped:  # the rest goes out after Start; who has it already is in their profile
+            with _th_lock:
+                st = read_json(TH_FILE, {})
+                left = {(y["src"], y["made"]) for y in todo[i:]}
+                for y in st["drafts"].values():
+                    if (y["src"], y["made"]) in left:
+                        y.pop("told", None)
+                write_json(TH_FILE, st)
+            raise
         record("fare news", f"{d['src']} sent to {sent}")
         with _th_lock:
             st = read_json(TH_FILE, {})
@@ -4459,10 +4525,13 @@ def run_job(key, job):
         if not isinstance(e, Stopped):
             log_error()
         problem = f"{type(e).__name__}: {e}"[:200]
-    runs = read_json(RUNS_FILE, {})
-    runs[key] = {"at": time.strftime("%Y-%m-%d %H:%M"), "secs": round(time.time() - start), "problem": problem}
-    RUNS_FILE.parent.mkdir(exist_ok=True)
-    write_json(RUNS_FILE, runs)
+    try:
+        runs = read_json(RUNS_FILE, {})
+        runs[key] = {"at": time.strftime("%Y-%m-%d %H:%M"), "secs": round(time.time() - start), "problem": problem}
+        RUNS_FILE.parent.mkdir(exist_ok=True)
+        write_json(RUNS_FILE, runs)
+    except Exception:  # a full SD card must not end the loop
+        log_error()
 
 
 def _alerts_job(s):
@@ -4644,7 +4713,6 @@ def count_ai(model, resp=None, error=None, check=False):
 def generate(s, hard=False, **kw):
     """One Gemini answer. Auto: Flash-Lite first (hard messages then the Flash models), and a model
     that is out of free quota, busy or gone hands over to the next. One chosen model: tries again after 2 s when busy."""
-    stop_check()
     pick = s["gemini_model"] or DEFAULTS["gemini_model"]
     now = time.time()
     if pick == "auto":
@@ -4657,6 +4725,7 @@ def generate(s, hard=False, **kw):
     else:
         chain = [pick, pick]
     for i, model in enumerate(chain):
+        stop_check()
         call = dict(kw)
         if model.startswith("gemma") and not isinstance(kw.get("contents"), str):
             continue  # voice notes: Gemma reads text only
@@ -4699,10 +4768,12 @@ def check_models(s, force=False):
     """The model checker: one tiny "say OK" request to each free model that hasn't answered a customer lately,
     so a broken or busy one is found (and rested, so Auto skips it) before a customer meets it.
     force: test every model now (the dashboard's Check all button), except ones used up today."""
-    if not s.get("gemini_key") or stopped():
+    if not s.get("gemini_key"):
         return model_checks
     now, today = time.time(), ai_usage.get(date.today().isoformat(), {})
     for m in ALL_MODELS:
+        if stopped():
+            return model_checks
         u, last = today.get(m, {}), model_checks.get(m, {})
         small = FREE_PER_DAY.get(m, 0) <= 20  # 20 a day, or not known: test sparingly
         if u.get("calls", 0) >= FREE_PER_DAY.get(m, 10 ** 9):
@@ -4915,11 +4986,11 @@ def _pace():
 
 
 def tg(token, method, **params):
-    if method not in ("getUpdates", "getMe", "answerCallbackQuery") and stopped() and str(params.get("chat_id")) != read_json(STOP_FILE, {}).get("owner"):
-        raise Stopped("The emergency stop is on.")  # only you can still be answered
     if method in ("sendMessage", "sendPhoto"):
         _pace()
     for attempt in (1, 2, 3):
+        if method not in ("getUpdates", "getMe", "answerCallbackQuery") and stopped() and str(params.get("chat_id")) != read_json(STOP_FILE, {}).get("owner"):
+            raise Stopped("The emergency stop is on.")  # only you can still be answered
         try:
             r = http_json(f"https://api.telegram.org/bot{token}/{method}", params, timeout=40)
             return r["result"]
@@ -5578,10 +5649,10 @@ def helper_save(hid, **fields):
     """Change one bot; no fields = delete it."""
     with _helpers_lock:
         known = helpers()
-        if fields:
-            known.setdefault(hid, {}).update(fields)
-        else:
+        if not fields:
             known.pop(hid, None)
+        elif hid in known or "kind" in fields:  # one deleted while it was working stays deleted
+            known.setdefault(hid, {}).update(fields)
         BRAIN_DIR.mkdir(exist_ok=True)
         write_json(BRAIN_DIR / "helpers.json", known, indent=1)
 
@@ -5611,7 +5682,7 @@ def helper_make(s, text):
     except ValueError:
         t = {}
     start = str(t.get("out") or t.get("flex_from") or "")
-    if t.get("dest") and start and re.search(r"\b(watch|track|monitor|price|below|under|bawah|harga|pantau)\b", text, re.I) and not re.search(r"\b(every|daily|weekly|remind|post)\b", text, re.I):
+    if t.get("dest") and start and re.search(r"\b(watch|track|monitor|price|below|under|bawah|harga|pantau)\b", text, re.I) and not re.search(r"\b(every|daily|weekly|remind\w*|post\w*|hotels?|customers?|book\w*)\b", text, re.I):
         plan = HelperPlan(kind="price", origin=t.get("origin") or "KUL", dest=t["dest"], month=start[:7], max_price=int(t.get("max_price") or 0))
     else:
         try:
@@ -5624,10 +5695,10 @@ def helper_make(s, text):
             log_error()
             return "I couldn't work that out just now (Gemini is busy). Try again in a minute."
     h = plan.model_dump()
-    h.update(origin=h["origin"].strip().upper(), dest=h["dest"].strip().upper(), hour=min(max(h["hour"], 0), 23), weekday=min(max(h["weekday"], 0), 6), max_price=max(h["max_price"], 0), text=h["text"][:300])
+    h.update(origin=h["origin"].strip().upper(), dest=h["dest"].strip().upper(), hour=min(max(h["hour"], 0), 22), weekday=min(max(h["weekday"], 0), 6), max_price=max(h["max_price"], 0), text=h["text"][:300])
     if h["kind"] == "cannot":
         return "I can't make that bot" + (f": {h['why'][:200]}" if h["why"] else ".") + "\nI can make ones that watch a price, send cheap flights, send a report, or remind you."
-    if h["kind"] == "price" and (h["origin"] not in CODES or h["dest"] not in CODES or not re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", h["month"]) or h["month"] < date.today().strftime("%Y-%m")):
+    if h["kind"] == "price" and (h["origin"] not in CODES or h["dest"] not in CODES or h["origin"] == h["dest"] or not re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", h["month"]) or h["month"] < date.today().strftime("%Y-%m")):
         return "Which trip and month? e.g. \"make a bot that watches KL to Bali in June below 200\"."
     if h["kind"] == "deals" and h["origin"] not in CODES:
         h["origin"] = "KUL"
@@ -5662,6 +5733,8 @@ def helpers_run(s, now=None):
                 if fares:
                     out, _, price = fares[0]
                     told, line = h.get("told") or 0, f"RM{price:,} one way on {nice_date(out)}"
+                    if told and price > told * 1.1:  # it went up again: the next fall is news
+                        told = new["told"] = 0
                     ref = max(h.get("ref") or price, price)
                     hit = price <= h["max_price"] if h["max_price"] else price <= ref * TH_DROP
                     new.update(did=f"Lowest now: {line}", ref=ref)
@@ -5671,7 +5744,7 @@ def helpers_run(s, now=None):
                     elif hit and 0 < told:
                         new["ref"] = h.get("ref") or price
             else:
-                if h["last"][:10] == today or now.tm_hour < h["hour"] or (h["every"] == "week" and now.tm_wday != h["weekday"]):
+                if h["last"][:10] == today or now.tm_hour < min(h["hour"], 22) or (h["every"] == "week" and now.tm_wday != h["weekday"]):
                     continue
                 if h["kind"] == "remind":
                     say = "⏰ " + h["text"]
@@ -5683,7 +5756,14 @@ def helpers_run(s, now=None):
                 new = {"last": stamp, "did": "Sent to you" if say else "Nothing to send"}
             helper_save(hid, **new)  # noted first: a crash can't send it twice
             if say:
-                tg(s["bot_token"], "sendMessage", chat_id=int(owner), text=fit(f"🤖 {h['name']}\n\n{say}"), disable_web_page_preview=True)
+                try:
+                    tg(s["bot_token"], "sendMessage", chat_id=int(owner), text=fit(f"🤖 {h['name']}\n\n{say}"), disable_web_page_preview=True)
+                except Exception as e:
+                    helper_save(hid, last=h["last"], told=h.get("told", 0), ref=h.get("ref"), did="Could not send, tries again next hour")
+                    if isinstance(e, Stopped):
+                        raise
+                    log_error()
+                    continue
                 record("helper", f"{h['name']}: {say.splitlines()[0][:100]}")
         except Stopped:
             raise
@@ -5739,7 +5819,8 @@ def bots_html(s):
 
 
 # ---------- "brain": the owner's control panel in Telegram ----------
-OWNER_WORDS = [("/halt", r"(emergency )?stop (everything|all|the bot)|emergency( stop)?"), ("/go", r"(start|resume) (everything|all|the bot)|start again"),
+OWNER_WORDS = [("/halt", r"(please )?(emergency )?stop( (everything|all|it|(the |all )?(the )?bots?))?( now)?|emergency( stop)?"),
+               ("/go", r"(please )?(start|resume) (everything|all|(the |all )?(the )?bots?)( again)?|start again"),
                ("/bots", r"(show |open |list )?(my |the |all )?bots"), ("/brain", r"(show |open |my |the )*(power ?)?brain"), ("/posts off", r"(stop|pause|off) (auto ?)?post(s|ing)?"),
                ("/posts on", r"(start|resume|on) (auto ?)?post(s|ing)?")]
 BRAIN_SWITCH = {"auto_post": "Auto posts", "want_auto": "Posts about what people want", "tell_fans": "Good fares to customers", "reply": "Answer comments"}
@@ -5813,10 +5894,11 @@ def brain_button(chat_id, data, s, say):
                 log_error()
                 say(f"That didn't work 😕 ({type(e).__name__}). Details are in the log.")
         threading.Thread(target=run, daemon=True).start()
-    if do in ("halt", "go"):
-        stop_all(s, "Telegram") if do == "halt" else start_all("Telegram")
-        return say(STOP_SAYS if do == "halt" else "▶️ Everything is working again. Customers get answers now, the other bots start within the hour.",
-                   reply_markup={"inline_keyboard": [[{"text": "▶️ Start everything again", "callback_data": "bz:go"}]] if do == "halt" else []})
+    if do in ("halt", "halted", "go"):
+        if do != "halted":  # halted: halt_now did it already, and you may have started again since
+            stop_all(s, "Telegram") if do == "halt" else start_all("Telegram")
+        return say(STOP_SAYS if stopped() else "▶️ Everything is working again. Customers get answers now, the other bots start within the hour.",
+                   reply_markup={"inline_keyboard": [[{"text": "▶️ Start everything again", "callback_data": "bz:go"}]] if stopped() else []})
     if do in ("hon", "hoff", "hdel") and arg in helpers():
         helper_save(arg, **({} if do == "hdel" else {"on": do == "hon"}))
     if do in ("bots", "hon", "hoff", "hdel"):
@@ -5838,7 +5920,7 @@ def brain_button(chat_id, data, s, say):
             return say("That comment is already taken care of.")
         if do == "com":
             keys = [[{"text": "✅ Send this answer", "callback_data": f"bz:send:{arg}"}]] if c["reply"] else []
-            return say(f"💬 @{c['who']}: {c['text']}\n\n" + (f"My suggestion:\n{c['reply']}" if c["reply"] else "I don't have a safe answer. Write one on the dashboard, in Comments."),
+            return say(f"💬 @{c['who']}: {c['text']}\n\n" + (f"⚠️ {c['error']}\n\n" if c.get("error") else "") + (f"My suggestion:\n{c['reply']}" if c["reply"] else "I don't have a safe answer. Write one on the dashboard, in Comments."),
                        reply_markup={"inline_keyboard": keys + [[{"text": "⏭ Ignore", "callback_data": f"bz:ignore:{arg}"}]]})
         if do == "ignore":
             talk_save(arg, status="left", why="you ignored it")
@@ -5900,8 +5982,11 @@ def handle(token, msg, s):
         text = msg["caption"].strip()
     if any(text == b["text"] for row in MENU["keyboard"] for b in row):
         log_tap(chat_id, "menu:" + text.split(" ", 1)[-1])
-    if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
-        text = (is_owner(chat_id, s) and owner_word(text)) or word_command(text) or text
+    mine = is_owner(chat_id, s) and owner_word(text)
+    if mine in ("/halt", "/go"):  # also halfway through a login
+        text = mine
+    elif login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
+        text = mine or word_command(text) or text
     if came := re.fullmatch(r"/start (\S{1,64})", text):  # opened from a link with a tag: count it, then a normal start
         text = "/start"
         if came[1].startswith("th"):
@@ -5959,7 +6044,7 @@ def handle(token, msg, s):
     if low == "/help":
         return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
     if low in ("/halt", "/go") and is_owner(chat_id, s):
-        return brain_button(chat_id, "bz:" + low[1:], s, send)
+        return brain_button(chat_id, "bz:halted" if msg.get("halted") else "bz:" + low[1:], s, send)
     if low == "/bots" and is_owner(chat_id, s):
         text_, keys = helpers_panel()
         return send(text_, reply_markup=keys)
@@ -6260,7 +6345,10 @@ def handle(token, msg, s):
 
 
 def handle_button(token, cq, s):
-    tg(token, "answerCallbackQuery", callback_query_id=cq["id"])
+    try:
+        tg(token, "answerCallbackQuery", callback_query_id=cq["id"])
+    except Exception:  # it only stops the button's spinner: a late tap must still work
+        pass
     chat_id = cq["message"]["chat"]["id"]
     allowed = {x.strip() for x in s["allowed_chat_ids"].split(",") if x.strip()}
     if allowed and str(chat_id) not in allowed:
@@ -6382,6 +6470,15 @@ def stop_allows(token, u, s):
     return False
 
 
+def halt_now(u, s):
+    """Your stop never waits behind your earlier messages: it's done here, the answer comes in turn."""
+    m, cq = u.get("message") or {}, u.get("callback_query") or {}
+    chat = ((m or cq.get("message") or {}).get("chat") or {}).get("id")
+    if chat is not None and is_owner(chat, s) and (cq.get("data") == "bz:halt" or owner_word(m.get("text") or "") == "/halt" or m.get("text") == "/halt"):
+        stop_all(s, "Telegram")
+        m.update(halted=True) if m else cq.update(data="bz:halted")
+
+
 def bot_loop():
     offset, last_token = 0, None
     while True:
@@ -6399,6 +6496,7 @@ def bot_loop():
             status["bot"] = f"running as @{name}"
             for u in updates:
                 offset = u["update_id"] + 1
+                halt_now(u, s)
                 if stopped() and not stop_allows(token, u, s):
                     continue
                 if "message" in u and "id" in u["message"].get("chat", {}):  # odd updates: skip, not the batch

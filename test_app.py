@@ -2821,7 +2821,73 @@ with mock.patch.object(app, "generate", side_effect=mind), mock.patch.object(app
 app.write_json(app.BRAIN_DIR / "talk.json", {"a": {"at": "2026-01-01", "status": "answered"}, **{f"l{i}": {"at": f"2027-{i:05d}", "status": "left"} for i in range(1000)}})
 app.talk_save("new", at="2028", status="left")
 assert len(app.talk()) == 1001 and "a" in app.talk() and "l0" not in app.talk(), "a busy topic never pushes out the history"
+assert "w" not in app.talk() and not app.talk_save("w", at="2020", status="owner") and "w" in app.talk(), "what waits for you is never dropped"
 (app.BRAIN_DIR / "talk.json").unlink()
+
+# what may be said by itself: no links, no prices from the comment, no prices in words; an answer we can't read goes to the owner
+def read_(reply, topic="bot", text="is RM99 true? bulan 6", **kw):
+    with mock.patch.object(app, "generate", return_value=mock.Mock(**{"parsed": app.CommentRead(action="answer", topic=topic, reply=reply), "prompt_feedback": None, "candidates": [], **kw})):
+        return app.talk_read(s_cm, text, "Bali from RM200")
+assert [read_(*x)[0] for x in (("Just type your trip.",), ("Go to cheapfares.com",), ("Around two hundred ringgit", "other"), ("Yes, 99 only", "price"), ("In bulan 6, sure", "when"), ("It's 200 in the post", "price"))] \
+    == ["answer", "owner", "owner", "owner", "answer", "answer"]
+with mock.patch.object(app, "generate", return_value=mock.Mock(parsed=None, text="not json", prompt_feedback=None, candidates=[])):
+    assert app.talk_read(s_cm, "hi?", "post") == ("owner", "other", ""), "one odd answer never blocks the next comments"
+assert app.talk_trip("any cheap flights to KL?") is None and app.talk_trip("KL to Bali in June")[:2] == ["KUL", "DPS"]
+say_ = lambda k, text, who="ann": {"id": k, "username": who, "text": text, "timestamp": utc_(0)}
+def th_two(path, token, post=False, **kw):
+    if path == "v1.0/me/threads" and not post:
+        return {"data": [{"id": x, "text": "Bali", "timestamp": utc_(0), "has_replies": True} for x in ("BAD", "OK")]}
+    if path == "v1.0/BAD/conversation":
+        raise RuntimeError("gone")
+    if path == "v1.0/OK/conversation":
+        return {"data": [say_("c1", "is this bot free?")]}
+    if post and path == "v1.0/me/threads":
+        posted_.append(kw)
+    return {"data": []} if path in ("v1.0/me/mentions", "v1.0/keyword_search") else {"id": "B", "status": "FINISHED"}
+minds["is this bot"] = ("answer", "bot", "Yes, it is free.")
+posted_.clear()
+with mock.patch.object(app, "_th_call", side_effect=th_two), mock.patch.object(app.time, "sleep"), mock.patch.object(app, "load_settings", side_effect=lambda: dict(s_cm)):
+    with mock.patch.object(app, "generate", side_effect=lambda *a, **k: (app.threading.Event().wait(0.2), mind(*a, **k))[1]):
+        def one():
+            try:
+                app.th_comments(s_cm, hour=12)
+            except RuntimeError as e_:
+                return str(e_)
+        with app.ThreadPoolExecutor(2) as ex_:
+            both = [f.result() for f in [ex_.submit(one), ex_.submit(one)]]
+    assert len(posted_) == 1 and app.talk()["c1"]["status"] == "answered", "two reads at once answer once, and a broken post doesn't hide the others"
+    assert sum("gone" in (x or "") for x in both) == 1, both
+    # "from memory": only what the brain itself was allowed to say
+    with mock.patch.object(app, "generate", side_effect=mind) as gen_, mock.patch.object(app, "_th_call", side_effect=lambda path, *a, **k: {"data": [say_("c2", "is this bot free?", "ben")]} if path == "v1.0/OK/conversation" else th_two(path, *a, **k)):
+        one()
+        assert not gen_.called and app.talk()["c2"]["status"] == "answered", "asked again: from memory"
+        app.talk_save("c1", by="you"), app.talk_save("c2", by="you")
+        with mock.patch.object(app, "_th_call", side_effect=lambda path, *a, **k: {"data": [say_("c3", "is this bot free?", "cat")]} if path == "v1.0/OK/conversation" else th_two(path, *a, **k)):
+            one()
+        assert gen_.called, "words you changed or sent yourself are never reused by itself"
+    # an answer that may be out already says so; a plain refusal doesn't; an empty one keeps the suggestion
+    app.talk_save("c4", who="dan", text="how?", at="2099-01-01 10:00", topic="bot", status="owner", reply="My idea")
+    assert not app.th_reply(s_cm, "c4", "") and app.talk()["c4"]["reply"] == "My idea" and "may be out" not in app.talk()["c4"]["error"]
+    with mock.patch.object(app, "_th_call", side_effect=lambda path, *a, **k: (_ for _ in ()).throw(TimeoutError("slow")) if path.endswith("threads_publish") else th_two(path, *a, **k)):
+        assert not app.th_reply(s_cm, "c4", "My idea") and "may be out" in app.talk()["c4"]["error"] and "Not sent: It may" not in app.talk_html(s_cm)
+    app.talk_save("c4", status="sending", sent=0, error="")
+    assert "may be out" in dict(app.talk_needs_you())["c4"]["error"], "a restart in the middle of sending"
+(app.BRAIN_DIR / "talk.json").unlink()
+
+# the price watch: one refused trip doesn't block the rest, a failed live check isn't called a deal
+app.write_json(app.TH_FILE, {})
+two = [("KUL", "AAA", "2099-06", 5), ("KUL", "DPS", "2099-06", 1)]
+def tp_(o, d, *a):
+    if d == "AAA":
+        raise app.urllib.error.HTTPError("u", 400, "bad", {}, None)
+    return [("2099-06-08", None, 100)]
+with mock.patch.object(app, "tp_prices", side_effect=tp_), mock.patch.object(app, "th_wants", return_value=two), mock.patch.object(app, "serpapi_left", return_value=100), \
+     mock.patch.object(app, "th_cheapest", return_value={"ok": True, "price": 150, "note": "couldn't check (OSError)"}):
+    app.th_watch(s_cm)
+    st_ = app.read_json(app.TH_FILE, {}); assert st_["watch"]["KUL-DPS:2099-06"]["price"] == 100
+    st_["watch"]["KUL-DPS:2099-06"]["ref"] = 200; app.write_json(app.TH_FILE, st_)
+    app.th_watch(s_cm)
+assert app.read_json(app.TH_FILE, {})["watch"]["KUL-DPS:2099-06"]["ref"] == 200 and "live check failed" in app.LOG_FILE.read_text("utf-8").splitlines()[-1]
 app.TH_FILE, app.LOG_FILE = real_th, real_log
 
 
@@ -2854,6 +2920,54 @@ with mock.patch.object(app.urllib.request, "urlopen", side_effect=lambda r, time
     assert "Everything is stopped" in get("/", cookie).wfile.write.call_args[0][0].decode()
     app.handle("t", {"chat": {"id": 6001}, "text": "start everything"}, own)
     assert not app.stopped() and tries(lambda: app.tg("t", "sendMessage", chat_id=6002, text="x")) is None
+assert [app.owner_word(x) for x in ("stop", "Stop bot!", "stop all bots", "stop everything now", "please stop", "emergency stop")] == ["/halt"] * 6
+assert [app.owner_word(x) for x in ("start everything again", "start the bots", "stop airasia", "stop posts", "start")] == ["/go", "/go", None, "/posts off", None]
+# a tap too old for Telegram, a stop behind a slow message, halfway through a login: it still stops
+def too_old(token, method, **kw):
+    if method == "answerCallbackQuery":
+        raise app.urllib.error.HTTPError("u", 400, "query is too old", {}, None)
+    return {"message_id": 1}
+tap_ = lambda data: {"id": "q", "data": data, "message": {"chat": {"id": 6001}, "message_id": 1}}
+with mock.patch.object(app, "tg", side_effect=too_old):
+    app.handle_button("t", tap_("bz:halt"), own); assert app.stopped()
+    app.handle_button("t", tap_("bz:go"), own); assert not app.stopped()
+    for u_ in ({"callback_query": tap_("bz:halt")}, upd(6001, "stop everything")):
+        app.halt_now(u_, own); assert app.stopped(), "done before the queue"
+        app.start_all("dashboard")
+        app.handle_button("t", u_["callback_query"], own) if "callback_query" in u_ else app.handle("t", u_["message"], own)
+        assert not app.stopped(), "the late answer doesn't stop it again"
+    app.halt_now(upd(6002, "stop everything"), own); assert not app.stopped(), "not a customer"
+    app.login_steps[6001] = {"step": "password"}
+    app.handle("t", {"chat": {"id": 6001}, "text": "stop everything"}, own); assert app.stopped() and 6001 not in app.login_steps
+    app.start_all("test")
+# Gemini: stopped between two models
+busy_ = mock.Mock(); busy_.models.generate_content.side_effect = lambda **k: (app.stop_all(own, "test"), (_ for _ in ()).throw(TimeoutError("x")))[1]
+with mock.patch.object(app, "gemini", return_value=busy_), mock.patch.object(app, "count_ai"):
+    assert tries(lambda: app.generate(dict(own, gemini_model="auto"), contents="x")) == "stopped" and busy_.models.generate_content.call_count == 1
+    app.start_all("test"); app.check_models(dict(own), force=True)
+    assert busy_.models.generate_content.call_count == 2
+app.start_all("test"); app._benched.clear(); app._resting.clear()
+# a sale cut short by the stop goes on after Start: nobody twice, nobody left out
+for cid in (3201, 3202, 3203):
+    (app.USERS_DIR / str(cid)).mkdir(parents=True, exist_ok=True)
+    app.write_json(app.USERS_DIR / str(cid) / "profile.json", {"id": cid, "aa_promos": True, "mh_promos": True})
+for file_, box, job_ in ((app.AA_FILE, "banners", app.aa_deliver), (app.MH_FILE, "promos", app.mh_deliver)):
+    app.write_json(file_, {box: {"x": {"live": True, "sent": None, "flight": True, "approved": True, "title": "T", "sub": "S", "url": "https://x", "img": "https://i"}}})
+    got_ = []
+    def cut(token, method, chat_id=0, **kw):
+        if len(got_) == 1 and not resumed:
+            app.stop_all(own, "test"); raise app.Stopped("stop")
+        got_.append(chat_id)
+    resumed = False
+    with mock.patch.object(app, "tg", side_effect=cut):
+        assert tries(lambda: job_(own, hour=12)) == "stopped" and app.read_json(file_, {})[box]["x"]["sent"] is None
+        job_(own, hour=12); assert len(got_) == 1, "still stopped"
+        app.start_all("test"); resumed = True
+        job_(own, hour=12)
+    done_ = app.read_json(file_, {})[box]["x"]
+    assert {3201, 3202, 3203} <= set(got_) and len(got_) == len(set(got_)) == done_["sent_to"] and done_["sent"] and "got" not in done_, got_
+with mock.patch.object(app, "write_json", side_effect=OSError(28, "No space left")):
+    app.run_job("watch", lambda s_: None)  # a full SD card doesn't end the loop
 app.run_job("watch", lambda s_: ran.append(1)); app.run_job("aa", lambda s_: 1 / 0)
 assert ran == [1] and app.read_json(app.RUNS_FILE, {})["aa"]["problem"].startswith("ZeroDivisionError") and "Problem" in app.bots_html(own)
 
@@ -2883,6 +2997,19 @@ assert len(told[0]) == 2 and told[1] == {6001} and "RM190" in "".join(told[0]) a
 assert go(190, 4, 16) == ([], set()) and go(188, 5, 10) == ([], set()) and len(go(170, 5, 16)[0]) == 1, "said once, again only when clearly lower"
 app.helper_save(hid, on=False)
 assert go(100, 6, 10) == ([], set()), "paused"
+app.helper_save(hid, on=True)
+assert go(300, 7, 10) == ([], set()) and len(go(190, 8, 10)[0]) == 1, "it went up, then fell again: news again"
+with mock.patch.object(app, "tg", side_effect=OSError("down")), mock.patch.object(app, "tp_prices", return_value=[(h["month"] + "-08", None, 150)]):
+    app.helpers_run(own, at(9, 10))
+assert "Could not send" in app.helpers()[hid]["did"] and len(go(150, 9, 11)[0]) == 1, "a message that didn't go out is sent the next hour"
+for x in ("make a bot that reminds me to check the price of KL to Bali in June", "a bot that watches hotel price in Bali in June", "watch KL price in June below 200"):
+    with mock.patch.object(app, "generate", return_value=plan(kind="cannot")) as gen_:
+        assert "working" not in app.helper_make(own, x), x
+def deleted(*a):
+    app.helper_save(hid); return [(h["month"] + "-08", None, 100)]
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "tp_prices", side_effect=deleted):
+    app.helpers_run(own, at(10, 10))
+assert hid not in app.helpers() and app.bots_html(own), "deleted while it was working: it stays deleted"
 page_ = app.bots_html(own)
 assert "&lt;b&gt;Tea" in page_ and "<b>Tea" not in page_ and "Customer bot" in page_
 for hid in list(app.helpers()):
