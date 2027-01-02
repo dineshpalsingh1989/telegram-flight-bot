@@ -2730,6 +2730,8 @@ posted_, asked_ = [], []
 def th_api(path, token, post=False, **kw):
     if path == "v1.0/me/threads" and not post:
         return {"data": [{"id": "P", "text": "Bali from RM200", "timestamp": utc_(1), "permalink": "https://t/p", "has_replies": True}, {"id": "Q", "timestamp": utc_(40), "has_replies": True}]}
+    if path in ("v1.0/me/mentions", "v1.0/keyword_search"):
+        raise RuntimeError("Application does not have permission for this action")
     if path.endswith("/conversation"):
         assert path == "v1.0/P/conversation", "old posts aren't read"
         return {"data": [{"id": k, "username": u, "text": x, "timestamp": utc_(5 if u == "old" else 0)} for k, (u, x) in says.items()]}
@@ -2787,6 +2789,38 @@ app._clients.clear()
 with mock.patch.object(app.genai, "Client", side_effect=lambda **kw: (app.time.sleep(0.05), mock.Mock())[1]), app.ThreadPoolExecutor(4) as ex_:
     assert len({id(c) for c in ex_.map(lambda _: real_gemini(s_cm), range(4))}) == 1, "customers at the same moment share one Gemini client"
 app._clients.clear()
+# where else it reads: topics and tags, once Meta allows it; a stranger's post waits for the owner's Send; the history keeps every answer
+(app.BRAIN_DIR / "talk.json").unlink()
+assert app.th_topics_clean("#travelthreads, cuti cuti, travelthreads,, a,b,c,d") == ["travelthreads", "cuti cuti", "a", "b", "c"]
+def th_open(path, token, post=False, **kw):
+    if path == "v1.0/keyword_search":
+        assert (kw["q"], kw["search_mode"]) == ("travelthreads", "TAG")
+        return {"data": [{"id": "t1", "username": "zul", "text": "Where to go in june, how much to Bali?", "timestamp": utc_(0), "permalink": "https://t/z"}, {"id": "t2", "username": "amy", "text": "Sunset in Langkawi", "timestamp": utc_(0)},
+                         {"id": "t3", "username": "tiket", "text": "ours?", "timestamp": utc_(0)}]}
+    if path == "v1.0/me/mentions":
+        return {"data": [{"id": "m1", "username": "lin", "text": "@tiket how to use this?", "timestamp": utc_(0), "permalink": "https://t/l"}]}
+    return {"data": []} if path == "v1.0/me/threads" and not post else {"id": "B", "status": "FINISHED", "permalink": "https://t/answer"}
+minds.update({"Where to go": ("answer", "where", "Bali is lovely."), "how to use": ("answer", "bot", "Just type your trip.")})
+with mock.patch.object(app, "generate", side_effect=mind), mock.patch.object(app.time, "sleep"), mock.patch.object(app, "load_settings", side_effect=lambda: dict(s_cm)), \
+     mock.patch.object(app, "tp_prices", return_value=[]):
+    with mock.patch.object(app, "_th_call", side_effect=lambda path, *a, **k: {"data": []} if path == "v1.0/me/threads" else th_api(path, *a, **k)):
+        app.th_comments(s_cm, hour=12)
+    assert "Locked by Meta" in app.talk_html(s_cm) and "threads_keyword_search" in app.talk_html(s_cm) and app.talk() == {}
+    with mock.patch.object(app, "_th_call", side_effect=th_open):
+        app.th_comments(s_cm, hour=12)
+        known_ = app.talk()
+        assert {k: c["status"] for k, c in known_.items()} == {"m1": "answered", "t1": "owner"} and known_["m1"]["by"] == "bot", known_
+        page_ = app.talk_html(s_cm)
+        assert "Just type your trip." in page_ and "https://t/answer" in page_ and "By itself" in page_ and "topic travelthreads" in page_ and "Locked" not in page_
+        assert app.th_reply(s_cm, "t1", "Hi Zul") and app.talk()["t1"]["by"] == "you"
+    with mock.patch.object(app, "_th_call", side_effect=RuntimeError("down")):
+        try:
+            app.th_comments(s_cm, hour=12); assert False, "a broken key must show on the Bots page"
+        except RuntimeError as e_:
+            assert "down" in str(e_)
+app.write_json(app.BRAIN_DIR / "talk.json", {"a": {"at": "2026-01-01", "status": "answered"}, **{f"l{i}": {"at": f"2027-{i:05d}", "status": "left"} for i in range(1000)}})
+app.talk_save("new", at="2028", status="left")
+assert len(app.talk()) == 1001 and "a" in app.talk() and "l0" not in app.talk(), "a busy topic never pushes out the history"
 (app.BRAIN_DIR / "talk.json").unlink()
 app.TH_FILE, app.LOG_FILE = real_th, real_log
 

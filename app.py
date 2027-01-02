@@ -2911,7 +2911,7 @@ class PostCheck(BaseModel):
 
 
 def th_settings(s):
-    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, "max_day": 3, "tell_fans": True, "reply": True, **(s.get("threads") or {})}
+    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, "max_day": 3, "tell_fans": True, "reply": True, "read_days": 14, "read_mentions": True, "read_topics": ["travelthreads"], **(s.get("threads") or {})}
 
 
 def th_topic(text):
@@ -3157,12 +3157,17 @@ def talk_save(cid, **fields):
         known = talk()
         known.setdefault(cid, {}).update(fields)
         BRAIN_DIR.mkdir(exist_ok=True)
-        write_json(BRAIN_DIR / "talk.json", dict(sorted(known.items(), key=lambda x: x[1]["at"])[-1000:]), indent=1)
+        known, kept = sorted(known.items(), key=lambda x: x[1]["at"]), {}
+        for mine in (True, False):  # the answers have their own room, so a busy topic can't push out the history
+            kept.update([x for x in known if (x[1]["status"] == "answered") == mine][-1000:])
+        write_json(BRAIN_DIR / "talk.json", kept, indent=1)
 
 
 def talk_needs_you():
-    old = time.time() - 600
-    return [(k, c) for k, c in sorted(talk().items(), key=lambda x: x[1]["at"], reverse=True) if c["status"] == "owner" or (c["status"] == "sending" and c.get("sent", 0) < old)]
+    old, days3 = time.time() - 600, (date.today() - timedelta(days=3)).isoformat()
+    return [(k, c) for k, c in sorted(talk().items(), key=lambda x: x[1]["at"], reverse=True)
+            if not (c.get("where", "").startswith("topic ") and c["at"] < days3)  # a stranger's old question: too late to help
+            and c["status"] == "owner" or (c["status"] == "sending" and c.get("sent", 0) < old)]
 
 
 def talk_trip(text):
@@ -3178,10 +3183,11 @@ def talk_trip(text):
     return [t.get("origin") or "KUL", t["dest"], str(t.get("out") or t.get("flex_from") or next_month)[:7]]
 
 
-def talk_read(s, text, post):
+def talk_read(s, text, post, where="your post"):
     """Gemini reads one comment: (action, topic, reply). None: Gemini is away, try again later."""
     try:
-        resp = generate(s, hard=True, contents=f"Our post:\n{post[:600]}\n\nThe comment:\n{text[:500]}", config=genai_types.GenerateContentConfig(
+        resp = generate(s, hard=True, contents=(f"Our post:\n{post[:600]}\n\nThe comment:\n{text[:500]}" if where == "your post" else
+            f"This is NOT under our post: a stranger wrote it {'and tagged us' if where == 'mention' else 'in a public travel topic'}. Answer only if they clearly ask for help we can give, else leave.\n\nTheir post:\n{text[:500]}"), config=genai_types.GenerateContentConfig(
             system_instruction=TALK_PROMPT, response_mime_type="application/json", response_schema=CommentRead, safety_settings=SAFETY))
         if blocked(resp):
             return "leave", "other", ""
@@ -3212,7 +3218,7 @@ def talk_reply(s, words, topic, trip):
     return f"{words}{fact}\n\n🤖 TiketMurah AI bot{link}"
 
 
-def th_reply(s, cid, text):
+def th_reply(s, cid, text, by="you"):
     """Publish one answer under a comment. Returns True when it's out. Never raises."""
     token = th_settings(s)["token"]
     with _talk_lock:  # claimed first: nobody is ever answered twice
@@ -3242,7 +3248,7 @@ def th_reply(s, cid, text):
         talk_save(cid, status="owner", error=f"{e} (look on Threads first: it may be out)" if "time" in type(e).__name__.lower() else str(e)[:300])
         record("comment", f"answer failed: {e}"[:200])
         return False
-    talk_save(cid, status="answered", answered=time.strftime("%Y-%m-%d %H:%M"))
+    talk_save(cid, status="answered", by=by, answered=time.strftime("%Y-%m-%d %H:%M"))
     record("comment", f"answered @{c['who']}: {c['text'][:80]}")
     try:
         talk_save(cid, link=_th_call(f"v1.0/{out}", token, fields="permalink").get("permalink", ""))
@@ -3251,49 +3257,139 @@ def th_reply(s, cid, text):
     return True
 
 
+TH_HELP = 5  # questions a day from topics, at most: a stranger's post is never answered by itself, you press Send
+_ASKS_RE = re.compile(r"\?|\b(how|where|when|which|what|any(?:one|body)|recommend\w*|suggest\w*|berapa|mana|bila|macam ?mana|camne|ada tak|nak tanya|boleh|cadang\w*)\b", re.I)
+
+
+def th_topics_clean(text):
+    """"travelthreads, #cuti cuti" -> ["travelthreads", "cuti cuti"], 5 at most."""
+    return list(dict.fromkeys(x for x in (th_topic(x).lstrip("@") for x in re.split(r"[,\n]", text)) if x))[:5]
+
+
 def th_comments(s, hour=None):
-    """Hourly: read new comments under our posts of the last 2 weeks. Answers only those that ask something (at most TH_REPLIES a day,
-    2 a day to one person, 8 am to 11 pm), leaves the rest alone, and keeps the tricky ones for you."""
+    """Hourly: read new comments under our posts, posts that tag us, and the topics you chose (the last two only once Meta allows it).
+    Answers only those that ask something (at most TH_REPLIES a day, 2 a day to one person, 8 am to 11 pm), leaves the rest alone,
+    and keeps the tricky ones, and every stranger's question from a topic, for you."""
     cfg = th_settings(s)
     if not cfg["token"]:
         return
     utc = lambda days: time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() - days * 86400))
-    posts = [m for m in _th_call("v1.0/me/threads", cfg["token"], fields="id,text,timestamp,permalink,has_replies", limit=50).get("data", [])
-             if m.get("has_replies") and m.get("timestamp", "") >= utc(14)]
-    known, read, awake = talk(), 0, 8 <= (time.localtime().tm_hour if hour is None else hour) < 23
-    for m in posts:
-        for c in _th_call(f"v1.0/{m['id']}/conversation", cfg["token"], fields="id,text,username,timestamp,is_reply_owned_by_me", limit=100).get("data", []):
-            text = (c.get("text") or "").strip()
-            if c["id"] in known or c.get("is_reply_owned_by_me") or c.get("username") == cfg["user"] or not text:
-                continue
-            e = {"who": str(c.get("username", ""))[:40], "text": text[:500], "post": m.get("permalink", ""), "at": time.strftime("%Y-%m-%d %H:%M"), "topic": "other", "status": "left", "reply": ""}
-            if c.get("timestamp", "") < utc(3):  # too late to answer: only remembered
+    read, awake, sources = 0, 8 <= (time.localtime().tm_hour if hour is None else hour) < 23, {}
+
+    def take(c, where, post, link):
+        """One comment or post. False: stop here, the next hours go on."""
+        nonlocal read
+        text, topic_post = (c.get("text") or "").strip(), where.startswith("topic ")
+        known = talk()
+        if c["id"] in known or c.get("is_reply_owned_by_me") or c.get("username") == cfg["user"] or not text:
+            return True
+        e = {"who": str(c.get("username", ""))[:40], "text": text[:500], "post": link, "where": where, "at": time.strftime("%Y-%m-%d %H:%M"), "topic": "other", "status": "left", "reply": ""}
+        if c.get("timestamp", "") < utc(3):  # too late to answer: only remembered
+            if not topic_post:
                 talk_save(c["id"], **e, why="older than 3 days")
-                continue
-            plain = re.sub(r"@[\w.]+|[^\w\s]", "", text.lower()).strip()
-            if not plain or THANKS.fullmatch(plain):  # thanks, emoji, only a friend's tag: no Gemini needed
-                talk_save(c["id"], **dict(e, topic="thanks"))
-                continue
-            now, today = talk(), date.today().isoformat()
-            out = [x for x in now.values() if x.get("answered", "")[:10] == today]
-            if not awake or read >= 15 or len(out) >= TH_REPLIES:
-                return  # the next hours go on from here
-            same = next((x for x in now.values() if x["status"] == "answered" and x["topic"] == "bot" and x.get("words") and shape_of(x["text"], {}) == shape_of(text, {}) != ""), None)
-            got = ("answer", "bot", same["words"]) if same else talk_read(s, text, m.get("text") or "")  # "is it free?" again: from memory
-            read += not same
-            if not got:
-                return
-            action, topic, words = got
-            trip = talk_trip(text) if topic in ("price", "when", "where", "booking") else None
-            e.update(topic=topic, words=words, **({"trip": trip} if trip else {}))
-            if action == "leave" or sum(x["who"] == e["who"] for x in out) >= 2:
-                talk_save(c["id"], **e)
-                continue
-            talk_save(c["id"], **dict(e, status="owner", reply=talk_reply(s, words, topic, trip) if words else ""))
-            if action == "answer" and th_settings(load_settings())["reply"]:
-                th_reply(s, c["id"], talk()[c["id"]]["reply"])
-            else:
-                record("comment", f"@{e['who']} needs you: {text[:80]}")
+            return True
+        plain = re.sub(r"@[\w.]+|[^\w\s]", "", text.lower()).strip()
+        if not plain or THANKS.fullmatch(plain):  # thanks, emoji, only a friend's tag: no Gemini needed
+            talk_save(c["id"], **dict(e, topic="thanks"))
+            return True
+        today = date.today().isoformat()
+        out = [x for x in known.values() if x.get("answered", "")[:10] == today]
+        if read >= 15:
+            return False
+        if topic_post:
+            if not _ASKS_RE.search(text):
+                return True  # not a question: not kept
+            if sum(x.get("where", "").startswith("topic ") and x["at"][:10] == today and x["status"] != "left" for x in known.values()) >= TH_HELP:
+                return False
+        elif not awake or len(out) >= TH_REPLIES:
+            return False
+        same = None if topic_post else next((x for x in known.values() if x["status"] == "answered" and x["topic"] == "bot" and x.get("words") and shape_of(x["text"], {}) == shape_of(text, {}) != ""), None)
+        got = ("answer", "bot", same["words"]) if same else talk_read(s, text, post, where)  # "is it free?" again: from memory
+        read += not same
+        if not got:
+            return False
+        action, topic, words = got
+        trip = talk_trip(text) if topic in ("price", "when", "where", "booking") else None
+        e.update(topic=topic, words=words, **({"trip": trip} if trip else {}))
+        if action == "leave" or (topic_post and action != "answer") or sum(x["who"] == e["who"] for x in out) >= 2:
+            talk_save(c["id"], **e)
+            return True
+        talk_save(c["id"], **dict(e, status="owner", reply=talk_reply(s, words, topic, trip) if words else ""))
+        if action == "answer" and not topic_post and th_settings(load_settings())["reply"]:
+            th_reply(s, c["id"], talk()[c["id"]]["reply"], by="bot")
+        else:
+            record("comment", f"@{e['who']} ({where}) needs you: {text[:80]}")
+        return True
+
+    def source(name, fetch):
+        """Read one place; what happened is kept for the dashboard. Meta's "no" in one place never stops the others."""
+        try:
+            n, state = fetch()
+        except Stopped:
+            raise
+        except Exception as e:
+            locked = re.search(r"permission", str(e), re.I)
+            n, state = 0, "locked" if locked else f"problem: {str(e)[:150]}"
+            if not locked:
+                log_error()
+        sources[name] = {"at": time.strftime("%Y-%m-%d %H:%M"), "n": n, "state": state}
+
+    def own():
+        n = 0
+        for m in _th_call("v1.0/me/threads", cfg["token"], fields="id,text,timestamp,permalink,has_replies", limit=50).get("data", []):
+            if m.get("has_replies") and m.get("timestamp", "") >= utc(cfg["read_days"]):
+                for c in _th_call(f"v1.0/{m['id']}/conversation", cfg["token"], fields="id,text,username,timestamp,is_reply_owned_by_me", limit=100).get("data", []):
+                    n += c.get("username") != cfg["user"]
+                    if not take(c, "your post", m.get("text") or "", m.get("permalink", "")):
+                        return n, "ok"
+        return n, "ok"
+
+    def others(where, path, **q):
+        data = _th_call(path, cfg["token"], fields="id,text,username,timestamp,permalink", limit=25, **q).get("data", [])
+        theirs = [c for c in data if c.get("username") != cfg["user"]]
+        for c in theirs:
+            if not take(c, where, "", c.get("permalink", "")):
+                break
+        return len(theirs), "ok" if theirs else "only yours" if data else "empty"
+    source("your posts", own)
+    if cfg["read_mentions"]:
+        source("mention", lambda: others("mention", "v1.0/me/mentions"))
+    for topic in cfg["read_topics"]:
+        source("topic " + topic, lambda: others("topic " + topic, "v1.0/keyword_search", q=topic, search_mode="TAG", search_type="RECENT"))
+    with _th_lock:
+        st = read_json(TH_FILE, {})
+        st["reading"] = sources
+        TH_FILE.parent.mkdir(exist_ok=True)
+        write_json(TH_FILE, st)
+    if sources["your posts"]["state"].startswith(("problem", "locked")):  # the Bots page shows it
+        raise RuntimeError("Threads: " + sources["your posts"]["state"])
+
+
+def reading_html(s):
+    """Comments tab: where the brain reads, what is open, and the setting."""
+    esc, cfg, seen = lambda v: html.escape(str(v), quote=True), th_settings(s), read_json(TH_FILE, {}).get("reading", {})
+    link = lambda topic: "https://www.threads.com/search?" + urllib.parse.urlencode({"q": topic, "serp_type": "tags"})
+    places = [("your posts", f"Comments under your posts, last {cfg['read_days']} days", "Answers by itself" if cfg["reply"] else "Waits for you", f"https://www.threads.com/@{cfg['user']}" if cfg["user"] else "")]
+    places += [("mention", "Posts where someone tags you", "Answers by itself" if cfg["reply"] else "Waits for you", "")] if cfg["read_mentions"] else []
+    places += [("topic " + x, f"Topic: {x}", "You press Send", link(x)) for x in cfg["read_topics"]]
+    rows, locked = "", False
+    for key, name, does, url in places:
+        r = seen.get(key) or {}
+        state = r.get("state", "")
+        locked |= state in ("locked", "only yours")
+        tone, words = (("", "Not read yet") if not state else ("good", "Reading") if state in ("ok", "empty") else ("bad", "Locked by Meta") if state == "locked" else
+                       ("", "Waiting for Meta's approval") if state == "only yours" else ("bad", "Problem"))
+        rows += (f'<tr><td><b>{esc(name)}</b>' + (f'<br><a href="{esc(url)}" target="_blank" rel="noopener">Open on Threads</a>' if url else "") + f'</td><td><span class="chip {tone}">{words}</span>'
+                 + (f'<br><small>{esc(state)}</small>' if state.startswith("problem") else "") + f'</td><td>{does}</td><td class="n">{r.get("n", "-")}</td><td class="nb"><small>{esc(r.get("at", "-"))}</small></td></tr>')
+    help_ = ('<details class="folder"><summary>How to unlock topics and tags</summary><ol><li>On developers.facebook.com open your app, then the Threads use case and its permissions.</li>'
+             '<li>Add <code>threads_keyword_search</code> (topics) and <code>threads_manage_mentions</code> (tags).</li><li>Make a new access key and paste it in the Settings tab here.</li>'
+             '<li>Send both for App Review. Until Meta approves, a topic search only finds your own posts.</li></ol><p><small>Nothing to change here afterwards: the next hourly read picks it up.</small></p></details>' if locked else "")
+    return ('<h3>Where it reads</h3><div class="scroll"><table><tr><th>Place</th><th>Status</th><th>Answers</th><th class="n">Found</th><th>Last read</th></tr>' + rows + "</table></div>" + help_
+            + f'<details class="folder"><summary>Change where it reads</summary><form method="post" action="/threads/reading" style="margin-top:14px"><div class="fields">'
+            f'<div class="f"><label for="rtopics">Topics to read</label><input id="rtopics" name="topics" maxlength="250" value="{esc(", ".join(cfg["read_topics"]))}" placeholder="travelthreads, cuti cuti Malaysia"><small>Up to 5, with a comma between. Empty = none.</small></div>'
+            f'<div class="f"><label for="rdays">Your posts: how many days back</label><input id="rdays" name="days" type="number" min="1" max="30" value="{cfg["read_days"]}"></div>'
+            f'<div class="f"><label class="check"><input type="checkbox" name="mentions"{" checked" if cfg["read_mentions"] else ""}> Read posts where someone tags you</label></div></div>'
+            f'<button>Save</button><p class="hint">In topics it only picks questions it can help with, {TH_HELP} a day at most, and writes a suggestion. It never answers strangers by itself: that looks like spam and can get your account blocked. You press Send.</p></form></details>')
 
 
 def talk_html(s):
@@ -3306,11 +3402,18 @@ def talk_html(s):
            '<div class="bar"><span></span><form method="post" action="/threads/comments"><button>Check comments now</button></form></div>']
     if mine:
         out.append("<h3>Needs you</h3>" + "".join(
-            f'<form method="post" action="/threads/comment" class="post one"><div><input type="hidden" name="id" value="{esc(k)}"><p class="verdict"><span class="chip">{esc(c["topic"])}</span> <b>@{esc(c["who"])}</b> · {esc(c["at"])}'
+            f'<form method="post" action="/threads/comment" class="post one"><div><input type="hidden" name="id" value="{esc(k)}"><p class="verdict"><span class="chip">{esc(c["topic"])}</span> <b>@{esc(c["who"])}</b> · {esc(c.get("where", "your post"))} · {esc(c["at"])}'
             + (f' · <a href="{esc(c["post"])}" target="_blank" rel="noopener">see the post</a>' if c.get("post", "").startswith("https://") else "") + f'</p><p>{esc(c["text"])}</p>'
             + (f'<div class="err" role="alert">Not sent: {esc(c["error"])}</div>' if c.get("error") else "")
             + f'<div class="f"><label for="cr{esc(k)}">Your answer</label><textarea id="cr{esc(k)}" name="text" rows="5" maxlength="{TH_LIMIT}">{esc(c["reply"])}</textarea></div>'
             '<div class="acts"><button name="do" value="send">Send answer</button><button class="ghost" name="do" value="ignore">Ignore</button></div></div></form>' for k, c in mine[:10]))
+    out.append(reading_html(s))
+    said = sorted((c for c in known.values() if c["status"] == "answered"), key=lambda c: c.get("answered", ""), reverse=True)
+    out.append(f'<h3 id="replies">Reply history <span class="count">{len(said)}</span></h3>' + ('<div class="scroll tall"><table><tr><th>When</th><th>They wrote</th><th>The answer</th><th>Sent by</th></tr>' + "".join(
+        f'<tr><td class="nb">{esc(c.get("answered", c["at"]))}<br><small>{esc(c.get("where", "your post"))}</small></td><td><b>@{esc(c["who"])}</b><br>{esc(c["text"])}'
+        + (f'<br><a href="{esc(c["post"])}" target="_blank" rel="noopener">See the post</a>' if c.get("post", "").startswith("https://") else "") + f'</td><td class="pre">{esc(c["reply"])}'
+        + (f'\n<a href="{esc(c["link"])}" target="_blank" rel="noopener">Open the answer</a>' if c.get("link", "").startswith("https://") else "") + f'</td><td class="nb">{"You" if c.get("by") == "you" else "By itself"}</td></tr>' for c in said[:200])
+        + "</table></div>" if said else '<p class="empty">No answers sent yet. Every answer will be kept here: what they wrote, what was answered, when, and a link.</p>'))
     topics = {}
     for c in known.values():
         topics[c["topic"]] = topics.get(c["topic"], 0) + 1
@@ -3318,12 +3421,10 @@ def talk_html(s):
     out.append("<h3>What people talk about</h3>" + ('<div class="scroll"><table><tr><th>About</th><th class="n">Comments</th><th style="width:50%"><span class="sr">Share</span></th></tr>' + "".join(
         f'<tr><td>{esc(k)}</td><td class="n">{v}</td><td><div class="meter" style="width:{round(100 * v / most)}%"></div></td></tr>' for k, v in sorted(topics.items(), key=lambda x: -x[1])) + "</table></div>"
         if topics else '<p class="empty">No comments yet. The brain reads them every hour, and remembers every one.</p>'))
-    done = [(k, c) for k, c in sorted(known.items(), key=lambda x: x[1]["at"], reverse=True) if c["status"] in ("answered", "left")][:30]
-    if done:
-        out.append('<h3>Latest</h3><div class="scroll"><table><tr><th>When</th><th>Comment</th><th>What the brain did</th></tr>' + "".join(
-            f'<tr><td class="nb">{esc(c["at"])}</td><td><b>@{esc(c["who"])}</b><br>{esc(c["text"][:200])}</td><td>'
-            + (f'<span class="chip good">Answered</span> {esc(c["reply"][:200])}' + (f' <a href="{esc(c["link"])}" target="_blank" rel="noopener">Open</a>' if c.get("link", "").startswith("https://") else "")
-               if c["status"] == "answered" else f'<small>Left alone{": " + esc(c["why"]) if c.get("why") else ""}</small>') + "</td></tr>" for k, c in done) + "</table></div>")
+    left = sorted((c for c in known.values() if c["status"] == "left"), key=lambda c: c["at"], reverse=True)[:50]
+    if left:
+        out.append(f'<details class="folder"><summary>Left alone <span class="count">newest {len(left)}</span></summary><div class="scroll"><table><tr><th>When</th><th>They wrote</th><th>Why</th></tr>' + "".join(
+            f'<tr><td class="nb">{esc(c["at"])}<br><small>{esc(c.get("where", "your post"))}</small></td><td><b>@{esc(c["who"])}</b><br>{esc(c["text"][:200])}</td><td>{esc(c.get("why") or ("thanks or emoji" if c["topic"] == "thanks" else "not a question for the bot"))}</td></tr>' for c in left) + "</table></div></details>")
     return "".join(out)
 
 
@@ -5608,7 +5709,7 @@ BOTS = [("chat", "Customer bot", "Talks to customers on Telegram: flights, hotel
         ("mh", "Malaysia Airlines bot", "Watches their promo list and codes.", ("Read their promos", "New one?", "Save it", "Customers who said yes"), lambda s: mh_settings(s)["on"], "mas"),
         ("watch", "Price watch bot", "Watches every trip people want, and makes a watcher for each new one by itself.", ("What people want", "Free price look", "Fell 10%?", "Live check"), lambda s: th_settings(s)["want_auto"], "wanted"),
         ("poster", "Threads poster", "Writes and posts good deals, and tells customers who want that trip.", ("Find a deal", "Price check", "AI filter", "Post", "Tell customers"), lambda s: th_settings(s)["auto_post"], "posts"),
-        ("comments", "Comment bot", "Reads comments under your posts and answers the ones that ask.", ("New comment", "AI decides", "Answer, leave or ask you", "Remember"), lambda s: th_settings(s)["reply"], "comments"),
+        ("comments", "Comment bot", "Reads comments under your posts, and the topics you choose, and answers the ones that ask.", ("New comment", "AI decides", "Answer, leave or ask you", "Remember"), lambda s: th_settings(s)["reply"], "comments"),
         ("night", "Night bot", "Checks its own mistakes, learns words and makes a backup.", ("3 am", "Read the day's chats", "Learn", "Backup to you"), None, "review"),
         ("helpers", "Your bots", "Runs the bots you asked for, below.", ("Your request", "A saved task", "Every hour: due?", "Message you"), None, "bots")]
 
@@ -6521,6 +6622,7 @@ button.danger{{background:#dc2626}} button.danger:hover{{background:#b91c1c}} bu
 .flow{{list-style:none;display:flex;flex-wrap:wrap;gap:6px 0;margin:0;padding:0;font-size:13px}} .flow li{{background:#eef4ff;color:var(--navy);border-radius:8px;padding:5px 10px}} .flow li+li{{margin-left:22px;position:relative}}
 .flow li+li::before{{content:"→";position:absolute;left:-18px;color:var(--muted)}}
 @media(max-width:820px){{.hr{{flex-wrap:wrap}} .stopbar{{padding:14px 16px}}}}
+td .chip{{white-space:nowrap}} .tall{{max-height:560px;overflow-y:auto}} .pre{{white-space:pre-line}}
 .sr{{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}}
 @media(max-width:600px){{.feed li{{grid-template-columns:88px minmax(0,1fr)}} .feed li span:last-child{{grid-column:1/-1}}}}
 @media(max-width:1100px){{.view{{grid-template-columns:minmax(0,1fr)}}}}
@@ -6588,7 +6690,7 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 <div class="tabs"><a href="#posts">Posts</a><a href="#comments">Comments</a><a href="#wanted">What people want</a><a href="#codes">Promo codes</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
 <div class="panel" id="posts">{threads_html}</div>
 <div class="panel" id="comments"><h2>Comments</h2><p class="hint">The brain reads every comment under your Threads posts, answers people who ask about flights or the bot, and leaves the rest alone.
-It remembers what they ask, and trips they ask about join "What people want". Only your own posts: answering under strangers' posts can get an account blocked.</p>{talk_html}</div>
+It remembers what they ask, and trips they ask about join "What people want".</p>{talk_html}</div>
 <div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched, or asked about in comments, in the last 30 days (no names, your own chat isn't counted). With auto on, the brain looks at
 every one of them a few times a day with free recent prices. When one falls 10% or more it checks the live price itself (2 a day at most, to save searches), and a real deal goes to Threads and to customers who said yes.
 "Check now" makes a live check right away (2 SerpApi searches, 3 for a good one). It also brings back a trip you skipped.</p>{wanted_html}</div>
@@ -7619,6 +7721,12 @@ class Dashboard(BaseHTTPRequestHandler):
                 except Exception:
                     log_error()
             threading.Thread(target=look, daemon=True).start()
+            return self.go("/#comments")
+        if self.path == "/threads/reading":
+            days = form.get("days", "")
+            s["threads"] = {**th_settings(s), "read_topics": th_topics_clean(form.get("topics", "")[:250]), "read_mentions": form.get("mentions") == "on",
+                            "read_days": min(max(int(days), 1), 30) if re.fullmatch(r"[0-9]{1,3}", days) else th_settings(s)["read_days"]}
+            save_settings(s)
             return self.go("/#comments")
         if self.path == "/threads/comment":
             cid = form.get("id", "")
