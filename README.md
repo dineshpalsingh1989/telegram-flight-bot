@@ -262,7 +262,7 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
 
 ## Promos & Threads
 
-One dashboard page with the tabs Posts, What people want, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
+One dashboard page with the tabs Posts, What people want, Promo codes, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
 once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 
 - **What counts:** an AirAsia route far enough below its usual price (20%, adjustable from 10 to 60%); a promo fare from KL or
@@ -283,9 +283,21 @@ once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 - Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a photo of the place
   (`photos.json`: Wikimedia Commons photos, each picked by eye, with the photographer's name added under the post), or else the airline's
   plane, or else a poster from `assets/brand/`.
+- **Numbers:** Insights → Threads shows followers, profile views, link clicks, and views, likes and replies per post (read from Threads every
+  hour; the key needs `threads_manage_insights`). Each new post has its own link (`t.me/bot?start=th...`), so it also shows link clicks
+  and how many customers opened the bot from that post.
 - To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
   `threads_content_publish`, make a key in User Token Generator and paste it in the Settings tab. The app secret isn't needed.
 - The key is kept in `settings.json` and renewed weekly; drafts and posts are in `logs/threads.json`.
+
+### Promo codes
+
+- Collected at each AirAsia / Malaysia Airlines check: codes named in their promos, and the code cards on AirAsia's campaign pages
+  (discount, minimum spend, "non-AirAsia flights only"...). Kept in `logs/codes.json`; one that leaves the page is no longer shown.
+- Customers see them with "promo code", in deals, and in flight results when a code really makes a fare the cheapest: the bot does the sum
+  only for codes whose conditions it has read, in MYR.
+- The bot doesn't try codes: that happens on the payment page, and AirAsia's robots.txt keeps bots out of its booking pages. Press
+  **Works / Doesn't work** on the Promo codes tab after trying one yourself; "Doesn't work" hides it from customers.
 
 ## Clicks & interest
 

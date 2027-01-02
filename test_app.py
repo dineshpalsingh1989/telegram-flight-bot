@@ -1923,6 +1923,7 @@ assert "💡 Self-review" in app.weekly_summary() or not json.loads(app.REVIEW_F
 
 # ---- AirAsia watcher: banners and route pages from airasia.com, no Gemini; customers opt in, asked once ----
 app.AA_FILE, app.AA_ROUTES_FILE = tmp / "airasia.json", tmp / "aa_routes.json"
+app.CODES_FILE = tmp / "codes.json"
 def banner(t, sub, img, url):
     return '{\\"title\\":\\"%s\\",\\"subTitle\\":\\"%s\\",\\"backgroundImageUrl\\":\\"%s\\",\\"redirectionUrl\\":\\"%s\\"}' % (t, sub, img, url)
 home_page = ('<script>self.__next_f.push([1,"{\\"items\\":[' + ",".join([
@@ -2377,6 +2378,86 @@ for why_, tries_, ends_ in (("An unknown error occurred", 2, "posted"), ("Bad pi
         app.th_post(s_th, k_)
     assert sum(p_ == "v1.0/me/threads" for p_, _ in calls) == tries_ and app.read_json(app.TH_FILE, {})["drafts"][k_]["status"] == ends_, why_
 app.write_json(app.TH_FILE, {})
+
+# ---- promo codes: read with their conditions, compared with real fares, never on a guess ----
+app.CODES_FILE = tmp / "codes.json"
+card = lambda title, off, note, code: f'<div><p>{title}</p><p>{off}</p><div>{note}</div><span>{code}</span><button type="button" aria-label="Copy code {code}" title="Copy"><svg></svg></button></div>'
+campaign = "<html><p>China!</p>" + card("FLIGHTS TO CHINA", "MYR 200 OFF*", "Min. spend of MYR 1,800\nApplicable to non-AirAsia flights only. T&amp;Cs apply.", "FLYCHINA") \
+    + card("FLIGHTS", "10% OFF*", "*Max capped at MYR80. No min. spend required", "FLY10") + card("CHINA HOTELS", "20% OFF*", "Min. spend of MYR 500", "CHINASTAY") + "</html>"
+cpage = "https://www.airasia.com/campaigns/china-trip/en/my/"
+cards_ = {x["code"]: x for x in app.code_cards(campaign, cpage)}
+assert list(cards_) == ["FLYCHINA", "FLY10", "CHINASTAY"] and cards_["CHINASTAY"]["kind"] == "hotel", cards_
+assert app.code_facts(cards_["FLYCHINA"]) == "RM200 off, min spend RM1,800, China only, not for AirAsia flights", app.code_facts(cards_["FLYCHINA"])
+assert app.code_facts(cards_["FLY10"]) == "10% off (RM80 at most)"
+cp = lambda c, *a: app.code_price(cards_[c], *a)
+assert cp("FLYCHINA", 1900, "China Southern", "PEK") == 1700 and cp("FLY10", 500, "AirAsia", "BKK") == 450 and cp("FLY10", 2000, "Scoot", "SIN") == 1920
+assert [cp("FLYCHINA", 1700, "China Southern", "PEK"), cp("FLYCHINA", 1900, "AirAsia X", "PEK"), cp("FLYCHINA", 1900, "ANA", "NRT"), cp("CHINASTAY", 900, "X", "PEK")] == [None] * 4, "its conditions say no"
+offers_ = [{"title": "Enjoy MYR 200 OFF to China", "sub": "from as low as MYR 380. Book with code FLYCHINA for extra discounts!", "url": app.AA_HOME},
+           {"title": "Fly for less", "sub": "RM50 off flights with code [SNAPIT].", "url": app.AA_HOME}]
+found_ = app.codes_found("aa", offers_, cards_.values())
+assert found_["aa:FLYCHINA"]["card"] and not found_["aa:SNAPIT"]["card"] and app.code_price(found_["aa:SNAPIT"], 900, "X", "BKK") is None, "no conditions known: no promise"
+def reads(url, timeout=30):
+    if url == cpage and campaign_down:
+        raise OSError("down")
+    return home_page + f'"{cpage}"' if url == app.AA_HOME else campaign if url == cpage else ""
+campaign_down = False
+with mock.patch.object(app, "_aa_get", side_effect=reads), mock.patch.object(app.time, "sleep"):
+    app.aa_check(dict(s_aa, aa_watch={"routes": ""}), force=True)
+    assert {"FLYCHINA", "FLY10", "JOMSTAY"} <= {x["code"] for x in app.codes_live()}, app.codes_live()
+    campaign_down = True
+    app.aa_check(dict(s_aa, aa_watch={"routes": ""}), force=True)
+    assert "FLY10" in {x["code"] for x in app.codes_live()}, "its page is down: the code isn't called gone"
+    campaign_down, campaign = False, campaign.replace("FLY10", "FLY20")
+    app.aa_check(dict(s_aa, aa_watch={"routes": ""}), force=True)
+assert "FLY10" not in {x["code"] for x in app.codes_live()} and not app.read_json(app.CODES_FILE, {})["aa:FLY10"]["live"], "left the page: gone"
+app.codes_save("mh", app.codes_found("mh", [{"title": "Year-end sale", "sub": "Bundle your flight and hotel, extra savings with code YES200.", "url": "https://www.malaysiaairlines.com/x", "ends": "04 Dec 2026"}]))
+assert "YES200" not in {x["code"] for x in app.codes_live()} and "FLYCHINA" in {x["code"] for x in app.codes_live()}, "past its end date; one airline's check leaves the other's alone"
+fl = lambda price, airline: {"price": price, "total_duration": 300, "flights": [{"airline": airline, "flight_number": "X 1", "departure_airport": {"id": "KUL", "time": "2099-03-07 08:00"}, "arrival_airport": {"id": "PEK", "time": "2099-03-07 13:00"}}]}
+app.codes_save("aa", {"aa:FLYCHINA": dict(cards_["FLYCHINA"], who="aa")})
+trip_ = "KUL → PEK · Sat 7 Mar 2099, one way"
+text = app.tg_results(trip_, [fl(1850, "AirAsia X"), fl(1900, "China Southern")], "https://g.co", None, dict(s, currency="MYR"))
+assert "With code <code>FLYCHINA</code>" in text and "China Southern 1,900" in text and "1,700 MYR" in text and "min spend RM1,800" in text, text
+for opts_, cur_ in (([fl(1500, "AirAsia X"), fl(1900, "China Southern")], "MYR"), ([fl(1900, "China Southern")], "SGD"), ([fl(1000, "China Southern")], "MYR")):
+    assert "With code" not in app.tg_results(trip_, opts_, None, None, dict(s, currency=cur_)), "only when it really ends up cheapest"
+assert all(app.word_command(w) == "/codes" for w in ("promo code", "any promo code?", "Kod promo ada tak?", "airasia promo code")) and app.word_command("airasia promos") == "/aa"
+assert app.word_command("promo code to japan") is None
+assert "FLYCHINA" in app.codes_reply() and "can't test a code" in app.codes_reply() and app.codes_for("NRT") == [] and len(app.codes_for("PEK")) == len(app.codes_for(None, "china")) == 1
+assert "🏷️ FLYCHINA: RM200 off, min spend RM1,800" in app.aa_caption(offers_[0]) and "🏷️" not in app.aa_caption(offers_[1])
+post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "0"}); assert app.codes_live(), "signed in only"
+post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "0"}, cookie); assert not app.codes_live() and "doesn't work" in app.codes_html() and "No promo codes" in app.codes_reply()
+post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "1"}, cookie); assert app.codes_live() and "You: works" in app.codes_html()
+
+# ---- Insights: what Threads brings ----
+app.status["bot"] = "running as @testbot"
+with mock.patch.object(app, "th_sources", return_value=[("fare:KUL-BKK", "Bangkok", "fare", "")]), mock.patch.object(app, "th_judge", return_value=v(9)), mock.patch.object(app, "generate", side_effect=OSError("busy")):
+    app.write_json(app.TH_FILE, {}); k_ = app.th_draft(s_th, force=True)
+tag_ = app.th_tag(k_)
+assert app.read_json(app.TH_FILE, {})["drafts"][k_]["text"].endswith(f"https://t.me/testbot?start={tag_}"), "each post has its own link"
+app._th_update(k_, status="posted", posted=app.date.today().isoformat() + " 11:00", link="https://www.threads.com/@t/post/1")
+def numbers(path, token, post=False, **kw):
+    one = lambda n, x: {"name": n, "values": [{"value": x}]}
+    return {"data": [{"id": "9", "permalink": "https://www.threads.com/@t/post/1"}, {"id": "8", "permalink": "https://www.threads.com/@t/post/other"}] if path.endswith("me/threads") else
+            [one("views", 33), one("likes", 2), one("shares", 1)] if path == "v1.0/9/insights" else
+            [{"name": "views", "values": [{"value": 5, "end_time": "2027-01-01T08:00:00+0000"}]}, {"name": "followers_count", "total_value": {"value": 19}},
+             {"name": "clicks", "link_total_values": [{"value": 16, "link_url": "https://t.me/testbot"}, {"value": 4, "link_url": f"https://t.me/testbot?start={tag_}"}]}]}
+with mock.patch.object(app, "_th_call", side_effect=numbers):
+    app.th_stats(s_th)
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    for cid_, word_ in ((3101, f"/start {tag_}"), (3101, f"/start {tag_}"), (3102, "/start th000000x"), (3102, "/start")):
+        app.handle("t", {"chat": {"id": cid_}, "text": word_}, s)
+assert len([m for m in sent if m[0] == "sendMessage"]) >= 4 and app.read_json(app.TH_FILE, {})["opens"] == {tag_: [3101]}, "counted once; a normal start follows; made-up tags are ignored"
+page_ = app.th_stats_html(s_th)
+assert all(x in page_ for x in ('<b class="kv">19</b>', '<b class="kv">20</b>', '<td class="n">33</td>', '<td class="n">4</td>', '<td class="n">1</td>')), page_
+with mock.patch.object(app, "_th_call", side_effect=RuntimeError("no permission")):
+    app.th_stats(s_th)
+assert "no permission" in app.th_stats_html(s_th) and '<b class="kv">19</b>' in app.th_stats_html(s_th), "a failed read keeps the last numbers"
+page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
+assert 'id="codes"' in page and 'id="threads-stats"' in page
+ids = re.findall(r'\bid="([^"]+)"', page)
+assert len(ids) == len(set(ids)) and {h for h in re.findall(r'href="#([^"]+)"', page)} <= set(ids)
+app.write_json(app.TH_FILE, {}); app.write_json(app.CODES_FILE, {})
+app.status["bot"] = real_bot
 
 # ---- Clicks & interest: button taps, promo response, what people search for ----
 assert app.tap_kind("d3:1") == "✈️ Opened a flight's details" and app.tap_kind("fKULBKK2027-01-05") == "📅 Tapped a cheaper day / deal fare"

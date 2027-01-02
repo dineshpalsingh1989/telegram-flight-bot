@@ -53,6 +53,7 @@ HELP = ("💬 Just talk to me like a friend: any words, any language (English, M
         "🔔 \"alert me below 800\" after a search: I message you when the price drops\n"
         "🎁 \"deal alerts\": the cheapest flights to Asia, Japan, Europe... every week\n"
         "🔥 \"airasia promos\" / \"mas promos\": I tell you when AirAsia or Malaysia Airlines has a new sale\n"
+        "🏷️ \"promo code\": the airlines' codes on now, and what they take off\n"
         "💱 \"currency PHP\" shows your prices in pesos (or SGD, USD, baht...)\n"
         "💾 \"login\" keeps your home city and places · \"my places\" · \"my alerts\" · \"start over\"\n"
         "Or tap the buttons below 👇")
@@ -516,6 +517,8 @@ def tg_results(trip, options, link, ret, s):
         f = min(timed, key=lambda o: (o["total_duration"], o.get("price") or float("inf")))
         fp = option_parts(f, cur)
         lines.append(f"Fastest: {fp['dur']} with {e(fp['airlines'])} ({e(fp['price'])})")
+    if with_code := code_line(trip, options, cur):
+        lines.append(with_code)
     if link:
         lines.append(f'<a href="{e(link, quote=True)}">See all options and book on Google Flights</a> (official)')
     lines.append("Tap a number below for flight details and layovers.")
@@ -2304,7 +2307,8 @@ def aa_check(s, force=False):
         now, today, problems = time.strftime("%Y-%m-%d %H:%M"), date.today().isoformat(), []
         st["checked_at"], st["checked"] = time.time(), now
         try:
-            found = aa_banners(_aa_get(AA_HOME))
+            home = _aa_get(AA_HOME)
+            found = aa_banners(home)
             if not found:
                 problems.append("homepage read, but no banners in it (AirAsia changed the page?)")
         except Exception as e:  # blocked or offline: say so on the dashboard, try again next time
@@ -2318,6 +2322,15 @@ def aa_check(s, force=False):
                 st["banners"][b["title"].lower()] = dict(b, first=now, last=now, live=True, flight=aa_is_flight(b, cfg), sent=None)
                 record("airasia", "new banner: " + b["title"])
         if found:
+            cards, unread = [], []
+            for url in list(dict.fromkeys(_CAMPAIGN_RE.findall(home)))[:5]:  # promo codes and their conditions
+                try:
+                    time.sleep(3)
+                    cards += code_cards(_aa_get(url), url)
+                except Exception as e:
+                    unread.append(url)
+                    problems.append(f"promo page: {e}")
+            codes_save("aa", codes_found("aa", found, cards), unread)
             for k, b in list(st["banners"].items()):
                 b["live"] = k in {x["title"].lower() for x in found}
                 if not b["live"] and b["last"] < (date.today() - timedelta(days=30)).isoformat():
@@ -2372,9 +2385,15 @@ def aa_keys(url, opted, search=None, who="aa"):
                                         {"text": "No thanks", "callback_data": f"{who}:no"}]]}
 
 
+def code_note(b):
+    """"🏷️ FLYCHINA: RM200 off, min spend RM1,800, ...": the conditions a banner leaves out, when we have read them."""
+    live = {x["code"]: x for x in codes_live() if x["card"]}
+    return "".join(f"\n🏷️ {c}: {code_facts(live[c])}" for c in dict.fromkeys(_CODE_RE.findall(f"{b['title']}. {b['sub']}")) if c in live)
+
+
 def aa_caption(b, intro="🔥 <b>AirAsia sale is ON</b>", who="aa"):
     e, (name, site, _) = html.escape, PROMO_BRANDS[who]
-    return (f"{intro}\n<b>{e(b['title'])}</b>\n{e(b['sub'])}\n\n"
+    return (f"{intro}\n<b>{e(b['title'])}</b>\n{e(b['sub'])}{e(code_note(b))}\n\n"
             f"<i>Spotted on {site} by TiketMurah AI. Book on {name}{chr(39) if name.endswith('s') else chr(39) + 's'} official site, it sells out fast.</i>")
 
 
@@ -2626,6 +2645,7 @@ def mh_check(s, force=False):
                 if not first:
                     record("mas promo", "new promo: " + b["title"])
         if found:
+            codes_save("mh", codes_found("mh", [b for b in found if not mh_ended(b)]))
             keys = {b["url"].lower() for b in found}
             for k, b in list(st["promos"].items()):
                 if k not in keys:
@@ -2972,7 +2992,7 @@ def th_sources(s, used, hunt, wanted=True):
                 if who == "aa" and f"aa:{b['url'].lower()}" in used:
                     continue  # posted under its page's address, before 3 Jan 2027
                 yield f"{who}:{b['title' if who == 'aa' else 'url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:120] + ('…' if len(b['sub']) > 120 else '')}"
-                                                                + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
+                                                                + code_note(b) + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
                                                                 + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated." + th_seen(b["last"])), b["img"]
     if wanted:
         yield from th_wanted(s, used, hunt)
@@ -2993,7 +3013,7 @@ def th_write(s, place_name, fare, opening=True):
             hook = ""  # broke the rules: the fare alone is a fine post
     link = f"\n👉 Find yours: https://t.me/{bot_name()}" if bot_name() else ""
     post = fare + "\n\nPrices change fast, check before you book." + link
-    return f"{hook}\n\n{post}" if hook and th_len(hook + post) + 2 <= TH_LIMIT else post
+    return f"{hook}\n\n{post}" if hook and th_len(hook + post) + 92 <= TH_LIMIT else post  # room for the photo credit and the link's tag
 
 
 def th_judge(s, text):
@@ -3062,6 +3082,8 @@ def th_draft(s, force=False, hour=None):
             base = time.time_ns()
             for i, x in enumerate(keep):
                 k = f"{base + len(keep) - i}"  # the best one is the newest, so it shows first
+                if bot_name():  # its own link, so Insights can tell which post brought whom
+                    x["text"] = re.sub(rf"(https://t\.me/{re.escape(bot_name())})$", rf"\1?start={th_tag(k)}", x["text"])
                 photo = {} if x["img"].startswith("https://") else th_photo(x["src"], x["text"])
                 banner = photo.get("url") or (x["img"] if x["img"].startswith("https://") else "")
                 drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner, "credit": photo.get("credit", ""), "topic": th_settings(s)["topic"],
@@ -3182,6 +3204,7 @@ def th_waiting(s, hour=None):
 def th_tick(s):
     """Hourly: keep the key alive, look for a fare worth a post, and post it by itself unless you switched that off."""
     th_renew(s)
+    th_stats(s)
     did = th_waiting(s) or th_draft(s)
     now = load_settings()  # looking takes minutes: you may have switched it off, or changed the key
     if did and not th_settings(now)["want_auto"] and read_json(TH_FILE, {})["drafts"][did]["src"].startswith("want:"):
@@ -4598,6 +4621,10 @@ def promo_reply(chat_id, slots, s, buttons):
     if promos:
         lines += ["", "📰 <b>Sales on the web</b> (they change fast, check the link)"]
         lines += [f'   • {e(line)} <a href="{e(link, quote=True)}">open</a>' for line, link in promos]
+    codes = codes_for(dest, english)[:3]
+    if codes:
+        lines += ["", "🏷️ <b>Promo codes</b> (from the airlines' own pages, check that the total drops before you pay)"]
+        lines += [f"   • <code>{e(x['code'])}</code> · {e(code_facts(x))} · <a href=\"{e(x['url'], quote=True)}\">{CODE_SITES[x['who']][0]}</a>" for x in codes]
     offers = [o for o in special_offers(origin, s, cur) if not dest or dest in (o["dest"], o["city"])][:4]
     if offers:
         lines += ["", f"🔥 <b>Promo fares from {e(_CODE_NAME.get(origin, origin))}</b> (real fares found this week, they sell out fast)"]
@@ -4605,7 +4632,7 @@ def promo_reply(chat_id, slots, s, buttons):
         record("promo", f"{len(offers)} promo fares in deals from {origin}")
         rows = buttons.get("reply_markup", {}).get("inline_keyboard", [])
         buttons["reply_markup"] = {"inline_keyboard": rows + offer_keys(offers, origin)}
-    if not days and not promos and not cheap and not offers:
+    if not days and not promos and not cheap and not offers and not codes:
         lines += ["", "I couldn't find any deals right now 😕 Try another city, or ask \"cheapest day to Perth in March\"."]
     elif days or cheap:
         lines += ["", "Tap a date to see its flights." if days else "Tap a place to see its flights."]
@@ -4733,7 +4760,8 @@ def not_understood(slots):
 
 
 # what customers type (or tap on the menu) instead of /commands: the whole message must be just this
-WORD_COMMANDS = [("/stopmh", r"(stop|cancel|batal|no more|berhenti|henti|tak ?nak|taknak) (the )?(promos? )?(mas|mh|malaysia airlines?)( promos?| promotions?| sales?| alerts?)?"),
+WORD_COMMANDS = [("/codes", r"(any |got |have |show |show me |ada )?(air ?asia |mas |malaysia airlines? |flight )?((promo|promotion|discount|voucher|coupon) ?codes?|kod (promo|diskaun|promosi)|(voucher|coupon)s?)( air ?asia| mas)?( ada)?( tak)?"),
+                 ("/stopmh", r"(stop|cancel|batal|no more|berhenti|henti|tak ?nak|taknak) (the )?(promos? )?(mas|mh|malaysia airlines?)( promos?| promotions?| sales?| alerts?)?"),
                  ("/mh", r"(my )?(mas|mh|malaysia airlines?) (promos?|promotions?|sales?|deals?|alerts?)"),
                  ("/stopaa", r"(stop|cancel|batal|no more|berhenti|henti|tak ?nak|taknak) (the )?(promos? )?air ?asia( promos?| promotions?| sales?| alerts?)?"),
                  ("/aa", r"(my )?air ?asia (promos?|promotions?|sales?|deals?|alerts?)|air ?asia promo monitor"), ("/login", r"log ?in|sign ?in|register|daftar|login please"), ("/logout", r"log ?out|sign ?out"),
@@ -4837,6 +4865,10 @@ def handle(token, msg, s):
         log_tap(chat_id, "menu:" + text.split(" ", 1)[-1])
     if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
         text = word_command(text) or text
+    if came := re.fullmatch(r"/start (\S{1,64})", text):  # opened from a link with a tag: count it, then a normal start
+        text = "/start"
+        if came[1].startswith("th"):
+            th_opened(chat_id, came[1])
     if chat_id in login_steps and text.startswith("/") and text.lower() not in ("/login", "/logout", "/cancel"):
         login_steps.pop(chat_id)  # /start, /help... in the middle of a login: they changed their mind
     secret = login_steps.get(chat_id, {}).get("step") in ("password", "confirm") and text
@@ -4900,6 +4932,8 @@ def handle(token, msg, s):
     if low == "/stopdeals":
         update_profile(chat_id, deals=[])
         return send("🔕 Deal alerts stopped. Say \"deal alerts\" any time to start again.")
+    if low == "/codes":
+        return send(codes_reply(), parse_mode="HTML", disable_web_page_preview=True)
     if low == "/aa":
         text_, keys = aa_reply(chat_id)
         return send(text_, parse_mode="HTML", reply_markup=keys, disable_web_page_preview=True)
@@ -5513,7 +5547,7 @@ fieldset{{border:1px solid var(--line);border-radius:12px;padding:6px 20px 8px;m
 <p class="navh">Grow</p>
 <a href="#threads"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11v2l4 1 10 5V5L7 10zM7 14v5h3v-4M20 9v6"/></svg><span>Promos &amp; Threads</span></a>
 <a href="#customers"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zM2 21c0-4 3-6 7-6s7 2 7 6M16 3a4 4 0 0 1 0 8M18 15c3 .6 4 3 4 6"/></svg><span>Customers</span></a>
-<a href="#clicks"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M21 20H3"/></svg><span>Insights</span></a>
+<a href="#threads-stats"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-8M21 20H3"/></svg><span>Insights</span></a>
 <p class="navh">Bot</p>
 <a href="#gemini"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2 6 6 3-6 3-2 6-2-6-6-3 6-3z"/></svg><span>AI &amp; brain</span></a>
 <a href="#test"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM16 16l5 5"/></svg><span>Test search</span></a>
@@ -5558,10 +5592,12 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 </div>
 <div class="view" data-title="Promos &amp; Threads">
 <section id="threads" class="full studio">
-<div class="tabs"><a href="#posts">Posts</a><a href="#wanted">What people want</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
+<div class="tabs"><a href="#posts">Posts</a><a href="#wanted">What people want</a><a href="#codes">Promo codes</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
 <div class="panel" id="posts">{threads_html}</div>
 <div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched in the last 30 days (no names, your own chat isn't counted). With auto on, once a day the bot finds the cheapest day
 for the next one on the list that leaves from Malaysia, and can post it. "Find cheapest day" does it now: 2 SerpApi searches, refresh after a few seconds. Then "Suggest posts now" can turn a good one into a post.</p>{wanted_html}</div>
+<div class="panel" id="codes"><h2>Promo codes</h2><p class="hint">Found on airasia.com and malaysiaairlines.com, with their conditions. Customers see the live ones when they say "promo code", ask for deals, or when a code makes
+a flight in their results cheaper. The bot can't try a code: that only happens on the payment page, and AirAsia doesn't allow bots in its booking pages. If you try one, press Works or Doesn't work. One that doesn't work is hidden from customers.</p>{codes_html}</div>
 <div class="panel" id="airasia"><h2>AirAsia watch</h2><p class="hint">Sale banners and route prices from airasia.com's public pages. New flight sales go to Telegram customers who said yes.</p>{aa_html}</div>
 <div class="panel" id="mas"><h2>Malaysia Airlines watch</h2><p class="hint">The public promo list on malaysiaairlines.com. New flight promos go to Telegram customers who said yes. Their pages show no route prices.</p>{mh_html}</div>
 <div class="panel" id="promo-settings"><h2>All promo settings</h2>{promo_saved}
@@ -5577,6 +5613,7 @@ for the next one on the list that leaves from Malaysia, and can post it. "Find c
 <th class="n">Messages</th><th>Last seen</th><th></th></tr>{user_rows}</table></div></section>
 </div>
 <div class="view" data-title="Insights">
+<section id="threads-stats" class="full"><h2>Threads</h2>{th_stats_html}</section>
 <section id="clicks" class="full"><h2>Clicks &amp; interest</h2>
 <p><small>Like an ads report, from what the bot already sees (free, no Gemini, no names, your own chat isn't counted): which
 buttons customers tap, how each promo did, and what they search for.</small></p>
@@ -5875,6 +5912,230 @@ def behaviour_html(s):
     return "".join(out)
 
 
+# ---------- promo codes: read from the airlines' own pages, with their conditions, and compared with real fares ----------
+CODES_FILE = LOG_FILE.with_name("codes.json")
+_codes_lock = threading.Lock()
+_CODE_RE = re.compile(r"\b[Cc]odes?:?\s+\[?([A-Z][A-Z0-9]{3,19})\b")
+_CARD_RE = re.compile(r'aria-label="Copy code ([A-Z0-9]{4,20})"')
+_CAMPAIGN_RE = re.compile(r"https://www\.airasia\.com/campaigns/[a-z0-9-]+/en/my/")
+CODE_SITES = {"aa": ("airasia.com", AA_HOME), "mh": ("malaysiaairlines.com", MH_SITE)}
+_COUNTRY_AIRPORTS = {
+    "china": set("PEK PKX PVG SHA CAN SZX CTU TFU CKG XIY HGH KMG HAK XMN WUX WUH CSX NKG NNG KWL TAO SYX FOC DLC TSN".split()),
+    "japan": set("HND NRT KIX ITM CTS FUK NGO OKA".split()), "korea": set("ICN GMP PUS CJU TAE".split()),
+    "taiwan": set("TPE TSA KHH RMQ".split()), "india": set("DEL BOM MAA BLR CCU COK HYD TRV TRZ AMD".split()),
+    "thailand": _HOME_CURRENCY["THB"], "indonesia": _HOME_CURRENCY["IDR"] | {"JOG", "LBJ"}, "vietnam": _HOME_CURRENCY["VND"],
+    "philippines": _HOME_CURRENCY["PHP"], "australia": _HOME_CURRENCY["AUD"], "malaysia": _MY_AIRPORTS}
+
+
+def code_terms(title, text):
+    """What the airline's own words say about a code: what it's for, how much off, the conditions."""
+    words = f"{title}. {text}"
+    def num(rx):
+        m = re.search(rx, words, re.I)
+        return int(m[1].replace(",", "")) if m else None
+    hotel, flight = re.search(r"hotel|stays?\b", words, re.I), re.search(r"flight|\bfly\b|fares?\b", words, re.I)
+    country = _COUNTRY_RE.search(words.lower())
+    return {"kind": "flight + hotel" if hotel and flight else "hotel" if hotel else "flight" if flight else "other",
+            "off": num(r"(?:MYR|RM)\s?(\d[\d,]*)\s+(?:off|in extra savings)"), "pct": num(r"(\d{1,2})% off"),
+            "cap": num(r"capped at\s+(?:MYR|RM)\s?(\d[\d,]*)"), "min": num(r"spend(?: of)?\s+(?:MYR|RM)\s?(\d[\d,]*)"),
+            "not_aa": bool(re.search(r"non-airasia flights only", words, re.I)), "up_to": bool(re.search(r"up to", words, re.I)),
+            "place": next((k for k, v in COUNTRY_IDS.items() if v == COUNTRY_IDS[country[1]]), "") if country else
+                     "?" if re.search(r"\bto\s+\w", title, re.I) else ""}  # "?" = somewhere we can't match: never compared
+
+
+def code_cards(page, url):
+    """The codes on an AirAsia campaign page ("Copy code FLYCHINA"), each with the title, discount and conditions above it."""
+    parts, out = _CARD_RE.split(page), []
+    for before, code in zip(parts[::2], parts[1::2]):
+        before = before[-8000:] if not out else before[before.find(">") + 1:]
+        seen = [html.unescape(x).strip() for x in re.sub(r"<[^>]*>?", "\0", before).split("\0") if x.strip()]
+        if seen and seen[-1] == code and len(seen) >= 3:
+            title, text = seen[-4] if len(seen) >= 4 else "", f"{seen[-3]} {seen[-2]}"
+            out.append({"code": code, "title": title[:120], "text": " ".join(text.split())[:300], "url": url, "card": True, **code_terms(title, text)})
+    return out
+
+
+def codes_found(who, offers, cards=()):
+    """Codes named in the airline's own promo texts, and on its campaign pages (those come with conditions, so they win)."""
+    out = {c: {"code": c, "title": b["title"], "text": b["sub"][:300], "url": b["url"], "card": False, "ends": b.get("ends", ""), **code_terms(b["title"], b["sub"])}
+           for b in offers for c in _CODE_RE.findall(f"{b['title']}. {b['sub']}")}
+    return {f"{who}:{c}": {**x, "who": who} for c, x in {**out, **{x["code"]: x for x in cards}}.items()}
+
+
+def codes_save(who, found, unread=()):
+    """Keep every code seen. One that left the airline's page is "gone", unless its page couldn't be read this time."""
+    with _codes_lock:
+        st, now = read_json(CODES_FILE, {}), time.strftime("%Y-%m-%d %H:%M")
+        for k, x in found.items():
+            if k not in st:
+                record("promo code", f"new: {k} {x['title']}")
+            old = st.get(k, {})
+            if old.get("card") and not x["card"] and old["url"] in unread:
+                x = {}  # its conditions page is down: keep the conditions we know
+            st[k] = {**old, **x, "first": old.get("first", now), "last": now, "live": True}
+        for k, x in list(st.items()):
+            if x["who"] == who and k not in found and x["url"] not in unread:
+                x["live"] = False
+                if x["last"] < (date.today() - timedelta(days=90)).isoformat():
+                    del st[k]
+        CODES_FILE.parent.mkdir(exist_ok=True)
+        write_json(CODES_FILE, st)
+
+
+def codes_live():
+    """Codes still on the airline's page (seen in the last 26 hours), not past their end date, and not marked "doesn't work" by you."""
+    fresh = (datetime.now() - timedelta(hours=26)).strftime("%Y-%m-%d %H:%M")
+    return [x for x in read_json(CODES_FILE, {}).values() if x["live"] and x["last"] >= fresh and not mh_ended(x) and (x.get("tested") or {}).get("ok") is not False]
+
+
+def code_facts(x):
+    """ "RM200 off, min spend RM1,800, China only, not for AirAsia flights" """
+    off = f"RM{x['off']:,} off" if x["off"] else f"{x['pct']}% off" + (f" (RM{x['cap']:,} at most)" if x["cap"] else "") if x["pct"] else "discount"
+    return ", ".join(w for w in (("up to " if x["up_to"] else "") + off, f"min spend RM{x['min']:,}" if x["min"] else "",
+                                 f"{x['place'].title()} only" if x["place"] not in ("", "?") else "", "not for AirAsia flights" if x["not_aa"] else "") if w)
+
+
+def code_price(x, price, airlines, dest):
+    """A fare with the code taken off, or None when its own conditions say no, or we don't know them."""
+    if x["kind"] != "flight" or not x["card"] or x["up_to"] or price < (x["min"] or 0) or (x["not_aa"] and "airasia" in airlines.lower()) \
+            or (x["place"] and dest not in _COUNTRY_AIRPORTS.get(x["place"], ())):
+        return None
+    save = x["off"] or min(price * (x["pct"] or 0) / 100, x["cap"] or float("inf"))
+    return round(price - save) if 0 < save < price else None
+
+
+def code_line(trip, options, cur):
+    """For flight results: the cheapest fare once a code is taken off, e.g. "🏷️ With code FLYCHINA on airasia.com: ..." or ""."""
+    m = re.match(r"[A-Z]{3} → ([A-Z]{3})\b", trip)
+    if cur != "MYR" or not m:
+        return ""
+    codes = codes_live()
+    best = min(((net, o["price"], option_parts(o, cur)["airlines"], i) for i, x in enumerate(codes) for o in options
+                if o.get("price") and (net := code_price(x, o["price"], option_parts(o, cur)["airlines"], m[1]))), default=None)
+    if not best or best[0] >= (options[0].get("price") or 0):
+        return ""
+    net, price, airlines, x = best[0], best[1], best[2], codes[best[3]]
+    e = html.escape
+    return (f"🏷️ With code <code>{e(x['code'])}</code> on airasia.com: {e(airlines)} {price:,} → about <b>{net:,} MYR</b>\n"
+            f"     <i>{e(code_facts(x))}. airasia.com's own price can differ: check the total before you pay.</i>")
+
+
+def codes_for(dest=None, country=None):
+    """Live flight codes that fit a trip (or all of them)."""
+    return [x for x in codes_live() if x["kind"] == "flight" and (not x["place"] or (not dest and not country) or x["place"] == country
+                                                                 or dest in _COUNTRY_AIRPORTS.get(x["place"], ()))]
+
+
+def codes_reply():
+    """"promo code": the airlines' codes on now, flights first. (text, buttons)"""
+    e, live = html.escape, codes_live()
+    groups = [("✈️ Flights", "flight"), ("🧳 Flight + hotel", "flight + hotel"), ("🏨 Hotels", "hotel")]
+    lines = ["🏷️ <b>Promo codes on now</b>"]
+    for name, kind in groups:
+        some = [x for x in live if x["kind"] == kind][:6]
+        if some:
+            lines += ["", f"<b>{name}</b>"] + [f"• <code>{e(x['code'])}</code> · {e(code_facts(x))}" + (f" · until {e(x['ends'])}" if x.get("ends") else "")
+                                               + f' · <a href="{e(x["url"], quote=True)}">{CODE_SITES[x["who"]][0]}</a>' for x in some]
+    if len(lines) == 1:
+        return "No promo codes on AirAsia's or Malaysia Airlines' pages right now 🙏 Tell me your trip and I'll find the cheapest flight."
+    return "\n".join(lines + ["", "<i>From the airlines' own pages. I can't test a code at the payment page, so check that the total drops before you pay.</i>",
+                              "", "Tell me your trip (e.g. \"KL to Shanghai 10 March\") and I'll work out the price with the code 😊"])
+
+
+def codes_html():
+    """Promos & Threads → Promo codes."""
+    esc = lambda v: html.escape(str(v), quote=True)
+    fresh = {f"{x['who']}:{x['code']}" for x in codes_live()}
+    rows = ""
+    for k, x in sorted(read_json(CODES_FILE, {}).items(), key=lambda kv: (kv[0] not in fresh, kv[1]["kind"] != "flight", kv[0])):
+        mark = x.get("tested") or {}
+        state = ('<span class="chip bad">You: doesn\'t work</span>' if mark.get("ok") is False else '<span class="chip">Gone from the page</span>' if k not in fresh
+                 else '<span class="chip good">You: works</span>' if mark.get("ok") else '<span class="chip warn">Not tried yet</span>')
+        rows += (f'<tr><td><b>{esc(x["code"])}</b><br><small>{esc(PROMO_BRANDS[x["who"]][0])}</small></td><td>{esc(x["kind"])}</td><td>{esc(code_facts(x))}<br>'
+                 f'<small>{esc(x["title"])}</small></td><td class="nb">{state}{"<br><small>" + esc(mark["at"]) + "</small>" if mark else ""}</td><td class="nb"><small>{esc(x["last"])}</small></td>'
+                 f'<td class="nb"><a href="{esc(x["url"])}" target="_blank" rel="noopener">Page</a></td>'
+                 f'<td><form method="post" action="/codes/tested"><input type="hidden" name="key" value="{esc(k)}">'
+                 f'<button class="small" name="ok" value="1" aria-label="{esc(x["code"])} works">Works</button> '
+                 f'<button class="small ghost" name="ok" value="0" aria-label="{esc(x["code"])} doesn\'t work">Doesn\'t work</button></form></td></tr>')
+    return ('<div class="scroll"><table><tr><th>Code</th><th>For</th><th>Discount and conditions</th><th>Status</th><th>Last seen</th><th></th><th>Tried it?</th></tr>'
+            + (rows or '<tr><td colspan="7"><small>No codes yet. They are collected each time AirAsia and Malaysia Airlines are checked.</small></td></tr>') + "</table></div>")
+
+
+def th_stats(s):
+    """Hourly: how the posts do (views, likes..., link clicks) from Threads itself. Kept in threads.json for Insights."""
+    token = th_settings(s)["token"]
+    if not token:
+        return
+    def value(x):
+        return (x.get("total_value") or {}).get("value", sum(v.get("value") or 0 for v in x.get("values", [])))
+    try:
+        posts = {d["link"]: k for k, d in read_json(TH_FILE, {}).get("drafts", {}).items()
+                 if d["status"] == "posted" and d.get("link") and d["made"] >= (date.today() - timedelta(days=30)).isoformat()}
+        media = _th_call("v1.0/me/threads", token, fields="id,permalink", limit=50).get("data", []) if posts else []
+        numbers = {posts[m["permalink"]]: {x["name"]: value(x) for x in _th_call(f"v1.0/{m['id']}/insights", token, metric="views,likes,replies,reposts,quotes,shares")["data"]}
+                   for m in media if m.get("permalink") in posts}
+        now = int(time.time())
+        me = {x["name"]: x for x in _th_call("v1.0/me/threads_insights", token, metric="views,clicks,followers_count", since=now - 30 * 86400, until=now)["data"]}
+        stats = {"at": time.strftime("%Y-%m-%d %H:%M"), "problem": "", "followers": value(me.get("followers_count", {})),
+                 "views": [[v["end_time"][:10], v.get("value") or 0] for v in me.get("views", {}).get("values", [])][-30:],
+                 "clicks": {x["link_url"]: x["value"] for x in me.get("clicks", {}).get("link_total_values", [])}}
+    except Exception as e:
+        numbers, stats = {}, {"problem": str(e)[:300]}
+    with _th_lock:
+        st = read_json(TH_FILE, {})
+        for k, n in numbers.items():
+            if k in st["drafts"]:
+                st["drafts"][k]["stats"] = n
+        st["stats"] = {**st.get("stats", {}), **stats}
+        write_json(TH_FILE, st)
+
+
+def th_opened(chat_id, tag):
+    """A customer came from a Threads post's link (t.me/bot?start=th123456)."""
+    with _th_lock:
+        st = read_json(TH_FILE, {})
+        if tag not in {th_tag(k) for k in st.get("drafts", {})}:
+            return  # not one of ours: anyone can type a made-up link
+        came = st.setdefault("opens", {}).setdefault(tag, [])
+        if chat_id not in came:
+            came.append(chat_id)
+            write_json(TH_FILE, st)
+    record("threads open", tag, chat=chat_id)
+
+
+def th_tag(did):
+    return "th" + did[-6:]
+
+
+def th_stats_html(s):
+    """Insights: what Threads brings."""
+    st, esc = read_json(TH_FILE, {}), lambda v: html.escape(str(v), quote=True)
+    x, owner = st.get("stats", {}), str(s.get("owner_chat_id") or "")
+    if not x:
+        return '<p class="empty">No numbers yet. Once Threads is connected they are read every hour.</p>'
+    came = {k: sum(str(c) != owner for c in v) for k, v in st.get("opens", {}).items()}
+    clicks_ = x.get("clicks", {})
+    cards = [("Followers", x.get("followers", "-"), "on Threads now"), ("Profile views", sum(n for _, n in x.get("views", [])[-7:]), f"last 7 days · {sum(n for _, n in x.get('views', [])):,} in 30 days"),
+             ("Link clicks", sum(clicks_.values()), "on your Threads links, 30 days"), ("Opened the bot", sum(came.values()), "customers who came from a post")]
+    out = ['<div class="kpis" style="margin:12px 0">' + "".join(f'<div class="kpi"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>' for k, v, sub in cards) + "</div>"]
+    if x.get("problem"):
+        out.append(f'<div class="err" role="alert">Couldn\'t read Threads: {esc(x["problem"])}</div>')
+    rows = ""
+    for k, d in sorted(st.get("drafts", {}).items(), reverse=True):
+        if d["status"] != "posted":
+            continue
+        n, tag = d.get("stats"), th_tag(k)
+        own = f"start={tag}" in d["text"]  # older posts all share one link
+        cell = lambda v: f'<td class="n">{v}</td>'
+        rows += (f'<tr><td class="nb">{esc(d["posted"])}</td><td>' + (f'<a href="{esc(d["link"])}" target="_blank" rel="noopener">{esc(d["text"][:90])}…</a>' if d.get("link", "").startswith("https://") else esc(d["text"][:90]))
+                 + "</td>" + "".join(cell(n.get(f, 0) if n else "-") for f in ("views", "likes", "replies")) + cell(sum(n.get(f, 0) for f in ("reposts", "quotes", "shares")) if n else "-")
+                 + cell(sum(v for u, v in clicks_.items() if u.endswith(f"start={tag}")) if own else "-") + cell(came.get(tag, 0) if own else "-") + "</tr>")
+    out.append('<div class="scroll"><table><tr><th>Posted</th><th>Post</th><th class="n">Views</th><th class="n">Likes</th><th class="n">Replies</th><th class="n">Shared</th>'
+               '<th class="n">Link clicks</th><th class="n">Opened the bot</th></tr>' + (rows or '<tr><td colspan="8"><small>No posts yet.</small></td></tr>')
+               + f'</table></div><p><small>Read from Threads at {esc(x.get("at", "-"))}, every hour. "-" in the last two: that post went out before each post had its own link.</small></p>')
+    return "".join(out)
+
+
 def clicks_html(s):
     c = clicks(30, skip={str(s.get("owner_chat_id") or "")})
     esc = lambda v: html.escape(str(v), quote=True)
@@ -6046,7 +6307,7 @@ class Dashboard(BaseHTTPRequestHandler):
         body = PAGE.format(
             kpis="".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                          for k, v, sub, tone in kpis),
-            review_html=review_html(), behaviour_html=behaviour_html(s), clicks_html=clicks_html(s), aa_html=aa_html(s), mh_html=mh_html(s), threads_html=threads_html(s), wanted_html=wanted_html(s), promo_settings_html=promo_settings_html(s),
+            review_html=review_html(), behaviour_html=behaviour_html(s), clicks_html=clicks_html(s), aa_html=aa_html(s), mh_html=mh_html(s), threads_html=threads_html(s), th_stats_html=th_stats_html(s), codes_html=codes_html(), wanted_html=wanted_html(s), promo_settings_html=promo_settings_html(s),
             promo_saved='<div class="ok">Settings saved.</div><script>history.replaceState(null, "", "/#promo-settings")</script>' if saved == "promos" else "", start="test" if result else "brain" if teach_msg else "overview", user_name=esc(s.get("dashboard_user", "")), today_date=date.today().strftime("%A, %d %B %Y"), pw_msg=pw_msg,
             new_count=len(new) or "", new_rows=new_rows, today_rows=today_rows(), health_rows=health_rows, health_time=health_time, ai_rows=ai_rows, ai_week=("Last 7 days · " + ai_week) if ai_week else "",
             model_options="".join(
@@ -6263,6 +6524,13 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/mh/check":
             threading.Thread(target=lambda: (mh_check(s, True), mh_deliver(s)), daemon=True).start()
             return self.go("/#mas")
+        if self.path == "/codes/tested":
+            with _codes_lock:
+                st = read_json(CODES_FILE, {})
+                if form.get("key") in st and form.get("ok") in ("0", "1"):
+                    st[form["key"]]["tested"] = {"ok": form["ok"] == "1", "at": time.strftime("%Y-%m-%d %H:%M")}
+                    write_json(CODES_FILE, st)
+            return self.go("/#codes")
         if self.path == "/threads/draft":
             threading.Thread(target=th_draft, args=(s, True), daemon=True).start()
             return self.go("/#threads")
