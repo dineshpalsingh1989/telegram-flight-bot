@@ -1989,7 +1989,7 @@ with mock.patch.object(app, "tg", blocked):
 assert app.read_json(app.USERS_DIR / "3001" / "profile.json", {})["aa_promos"] is False, "blocked the bot: no more promos"
 page = get("/", cookie).wfile.write.call_args[0][0].decode()
 assert 'id="airasia"' in page and "Enjoy MYR 200 OFF to China" in page and "KUL-BKK" in page and "📣 sent to" in page, "dashboard shows the watcher"
-d, saved = post("/aawatch", {"on": "on", "every_hours": "1", "drop_pct": "30", "routes": "KUL-PVG", "sale_words": "sale"}, cookie)
+d, saved = post("/promos/settings", {"aa_on": "on", "aa_every_hours": "1", "aa_drop_pct": "30", "aa_routes": "KUL-PVG", "aa_sale_words": "sale"}, cookie)
 w = saved.call_args[0][0]["aa_watch"]
 assert w["every_hours"] == 3 and w["drop_pct"] == 30 and w["routes"] == "KUL-PVG" and w["auto_send"] is False and w["on"] is True, w
 st = app.read_json(app.AA_FILE, {})
@@ -2050,7 +2050,7 @@ with mock.patch.object(app, "tg", side_effect=fake_tg):
     assert app.read_json(app.USERS_DIR / "3102" / "profile.json", {})["mh_promos"] is False and "stopped" in sent[-1][1]["text"]
 page = get("/", cookie).wfile.write.call_args[0][0].decode()
 assert 'id="mas"' in page and "Time for New Destinations" in page and "Malaysia Airlines watch" in page, "dashboard shows it"
-d, saved = post("/mhwatch", {"on": "on", "every_hours": "99", "tags": "Flights, MHholidays"}, cookie)
+d, saved = post("/promos/settings", {"mh_on": "on", "mh_every_hours": "99", "mh_tags": "Flights, MHholidays"}, cookie)
 w = saved.call_args[0][0]["mh_watch"]
 assert w["every_hours"] == 24 and w["tags"] == "Flights, MHholidays" and w["auto_send"] is False, w
 post("/mh/skip", {"key": "https://www.malaysiaairlines.com/my/en/promotions/mhh-year-end-sales.html"}, cookie)
@@ -2058,6 +2058,8 @@ assert app.read_json(app.MH_FILE, {})["promos"]["https://www.malaysiaairlines.co
 
 # ---- Threads: drafts wait for you, invented prices are refused, one post per draft, the key never shows ----
 app.TH_FILE = tmp / "threads.json"
+real_judge, good = app.th_judge, {"score": 9, "why": "Clear deal.", "ok": True}
+app.th_judge = lambda s_, text: dict(good)
 s_th = dict(s_login, gemini_key="g", threads={"token": "THKEY", "user": "tiket", "renewed": app.date.today().isoformat()})
 real_bot, app.status["bot"] = app.status["bot"], "running as @testbot"
 fare = "🔥 KL → Bangkok from RM120 one way\n✈️ AirAsia · Sat 7 Mar 2099"
@@ -2111,7 +2113,7 @@ assert sum(p == "v1.0/me/threads" for p, _ in calls) == 1, "a retry reuses what 
 assert sum(p.endswith("threads_publish") for p, _ in calls) == 2, "posted once: a third tap does nothing"
 assert next(kw for p, kw in calls if p == "v1.0/me/threads")["image_url"].startswith(app.TH_PICS)
 with mock.patch.object(app, "th_sources", return_value=[]):
-    assert app.th_draft(s_th, force=True) is None and "nothing cheap enough" in app.read_json(app.TH_FILE, {})["looked"]
+    assert app.th_draft(s_th, force=True) is None and "nothing cheap enough" in app.read_json(app.TH_FILE, {})["result"]
 with mock.patch.object(app, "th_sources", return_value=[(f"aa:{i}", "China", f"🔥 AirAsia: MYR 20{i} off", "https://static.airasia.com/sale.jpg") for i in range(5)]), \
      mock.patch.object(app, "generate", side_effect=OSError("busy")):
     did2 = app.th_draft(s_th, force=True)
@@ -2132,15 +2134,91 @@ page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
 assert 'id="threads"' in page and "@tiket" in page and "Too long" in page and "THKEY" not in page, "the key never shows"
 post("/threads/act", {"id": did2, "do": "skip", "text": "x"}, cookie)
 assert app.read_json(app.TH_FILE, {})["drafts"][did2]["status"] == "skipped"
-d, saved = post("/threads/settings", {"auto_post": "on"}, cookie, settings=s_th)
+d, saved = post("/promos/settings", {"auto_post": "on", "min_score": "8", "cheap_pct": "99"}, cookie, settings=s_th)
 assert saved.call_args[0][0]["threads"]["auto_post"] and saved.call_args[0][0]["threads"]["token"] == "THKEY", "empty box keeps the key"
-d, saved = post("/threads/settings", {"auto_post": "on"})
+assert (saved.call_args[0][0]["threads"]["min_score"], saved.call_args[0][0]["threads"]["cheap_pct"]) == (8, 60)
+d, saved = post("/promos/settings", {"auto_post": "on"})
 assert not saved.called, "signed in only"
 old = dict(s_th, threads=dict(s_th["threads"], renewed="2020-01-01"))
 with mock.patch.object(app, "_th_call", return_value={"access_token": "NEW"}), mock.patch.object(app, "load_settings", return_value=dict(old)), \
      mock.patch.object(app, "save_settings") as saved:
     app.th_renew(old)
 assert saved.call_args[0][0]["threads"]["token"] == "NEW", "renewed weekly"
+# the AI filter: a low score, or no answer, is never posted by itself; the best one wins
+app.th_judge = real_judge
+verdict = lambda n: mock.Mock(parsed=app.PostCheck(score=n, reason="Needs a bank card."))
+with mock.patch.object(app, "generate", return_value=verdict(6)):
+    assert app.th_judge(s_th, "x") == {"score": 6, "why": "Needs a bank card.", "ok": False}
+    assert app.th_judge(dict(s_th, threads=dict(s_th["threads"], min_score=6)), "x")["ok"], "the strictness is yours to set"
+with mock.patch.object(app, "generate", return_value=mock.Mock(parsed=None, text='{"score": 99, "reason": "x"}')):
+    assert app.th_judge(s_th, "x") is None, "an odd answer isn't a yes"
+assert app.th_judge(dict(s_th, gemini_key=""), "x") is None
+deals = [(f"aa:deal{i}", "China", f"deal{i}", "") for i in range(3)]
+def auto_run(scores, sources=deals):
+    app.write_json(app.TH_FILE, {})
+    with mock.patch.object(app, "th_sources", return_value=sources), mock.patch.object(app, "th_write", side_effect=lambda s_, place, f, opening=True: f), \
+         mock.patch.object(app, "th_judge", side_effect=lambda s_, x: scores.get(x)), mock.patch.object(app, "th_post") as posted:
+        app.time.localtime, real_now = (lambda *a: real_now(*a) if a else app.time.struct_time((2027, 1, 2, 12, 0, 0, 5, 2, 0))), app.time.localtime
+        try:
+            app.th_tick(s_th)
+        finally:
+            app.time.localtime = real_now
+    st = app.read_json(app.TH_FILE, {})
+    return [st["drafts"][c.args[1]]["text"] for c in posted.call_args_list], {d["text"]: d["status"] for d in st["drafts"].values()}, st
+v = lambda n: {"score": n, "why": "w", "ok": n >= 7}
+assert auto_run({"deal0": v(7), "deal1": v(9), "deal2": v(3)})[:2] == (["deal1"], {"deal1": "draft", "deal2": "held"}), "the best goes, rubbish is held, the other waits for another day"
+posted, kept, st = auto_run({"deal0": v(2)}, deals[:1])
+assert not posted and kept == {"deal0": "held"} and not st.get("drafted"), "turned down: a better one may still come today"
+posted, kept, st = auto_run({})
+assert not posted and not kept and not st.get("drafted") and "not checked" in st["result"], "Gemini away: nothing goes, and it tries again"
+# what the review found
+assert not app.aa_is_flight({"title": "Hotel sale", "sub": "", "url": ""}, dict(app.aa_settings({}), skip_words="ride\r\nhotel")), "words on their own lines count"
+seen = lambda h: (app.datetime.now() - app.timedelta(hours=h)).strftime("%Y-%m-%d %H:%M")
+sale = lambda name, h, **k: {"title": name, "sub": "from MYR 99 " + "x" * 300, "img": "", "url": app.AA_HOME, "last": seen(h), **k}
+with mock.patch.object(app, "read_json", return_value={}), mock.patch.object(app, "aa_live_sales", return_value=[sale("Gone", 50), sale("A", 1), sale("B", 2)]), \
+     mock.patch.object(app, "mh_live", return_value=[sale("Over", 1, ends="01 Jan 2020")]):
+    found = list(app.th_sources(s_th, set(), None))
+assert [x[0] for x in found] == ["aa:b", "aa:a"], "not one the watcher hasn't seen lately, nor an ended one; each its own key"
+with mock.patch.object(app, "generate", return_value=mock.Mock(text="y" * 155)):
+    assert all(app.th_len(app.th_write(s_th, "x", x[2])) <= app.TH_LIMIT for x in found) and "Seen" in found[0][2]
+def hunts(sales, verdict):
+    """Two hourly looks: how often the paid fare search ran, and what was kept."""
+    app.write_json(app.TH_FILE, {})
+    with mock.patch.object(app, "aa_live_sales", return_value=[sale(f"S{i}", 1) for i in range(sales)]), mock.patch.object(app, "mh_live", return_value=[]), \
+         mock.patch.object(app, "AA_FILE", tmp / "none.json"), \
+         mock.patch.object(app, "th_fares", side_effect=lambda s_, used: iter([("fare:KUL-DPS", "Bali", "good fare", "")])) as paid, \
+         mock.patch.object(app, "th_write", side_effect=lambda s_, place, f, opening=True: f), mock.patch.object(app, "th_judge", side_effect=verdict):
+        got = [app.th_draft(s_th, hour=h) for h in (12, 13)]
+    return paid.call_count, got
+paid, got = hunts(3, lambda s_, x: v(9) if x == "good fare" else v(2))
+assert paid == 1 and got[0] is None and got[1], "3 weak sales don't use up the day's fare hunt"
+assert hunts(0, lambda s_, x: None) == (1, [None, None]), "Gemini away: the paid hunt still runs once a day"
+app.write_json(app.TH_FILE, {})
+with mock.patch.object(app, "th_sources", return_value=deals[:1]), mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: "bad line " * opening + f), \
+     mock.patch.object(app, "th_judge", side_effect=lambda s_, x: v(2 if "bad" in x else 8)):
+    did = app.th_draft(s_th, hour=12)
+assert app.read_json(app.TH_FILE, {})["drafts"][did]["text"] == "deal0", "a bad opening line doesn't cost the deal"
+st = app.read_json(app.TH_FILE, {}); st["drafts"]["9"] = dict(st["drafts"][did], status="posted", posted=app.date.today().isoformat() + " 11:00"); app.write_json(app.TH_FILE, st)
+with mock.patch.object(app, "_th_call", side_effect=AssertionError("second post")):
+    app.th_post(s_th, did, auto=True)
+assert app.read_json(app.TH_FILE, {})["drafts"][did]["status"] == "draft", "you posted meanwhile: the autopilot stays quiet"
+with mock.patch.object(app, "th_draft", return_value=did), mock.patch.object(app, "load_settings", return_value=dict(s_th, threads=dict(s_th["threads"], auto_post=False))), \
+     mock.patch.object(app, "th_post") as posted:
+    app.th_tick(s_th)
+assert not posted.called, "switched off while it was looking"
+st = {"drafts": {"1": {"src": "aa:deal0", "text": "old", "img": "", "made": "2026-12-01 10:00", "status": "draft"},
+                 "2": {"src": "aa:deal1", "text": "maybe out", "img": "", "made": "2026-12-20 10:00", "status": "draft", "tried": True}}}
+app.write_json(app.TH_FILE, st)
+with mock.patch.object(app, "th_sources", return_value=deals[:2]), mock.patch.object(app, "generate", side_effect=OSError("busy")):
+    app.th_draft(s_th, force=True)
+new = [d for d in app.read_json(app.TH_FILE, {})["drafts"].values() if d["made"] > "2027"]
+assert [d["src"] for d in new] == ["aa:deal0"] and new[0]["ai"] is None, "an unposted sale may come back; one Threads may have taken can't"
+page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
+views = re.findall(r'<div class="view" data-title="([^"]+)">', page)
+assert len(views) == 7 and "AI didn&#x27;t check" in page, views
+ids = re.findall(r'\bid="([^"]+)"', page)
+assert len(ids) == len(set(ids)), [x for x in ids if ids.count(x) > 1]
+assert {h for h in re.findall(r'href="#([^"]+)"', page)} <= set(ids), "every menu link and tab leads somewhere"
 app.status["bot"] = real_bot
 
 # ---- Clicks & interest: button taps, promo response, what people search for ----

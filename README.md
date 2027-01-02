@@ -237,7 +237,7 @@ Every 6 hours (you can change it in the dashboard) the bot reads two kinds of pu
 - **The homepage sale banners.** A new banner with a sale word ("off to", "free seats", "as low as"...) and no skip word (hotel, ride, perfume...) counts as a flight sale. It goes to customers as AirAsia's own picture, with an **Open on AirAsia** button. Customers who were never asked get it once with **🔔 Yes, tell me AirAsia promos / No thanks**. After that, only the ones who said yes get sales.
 - **The route pages** ("Cheap Flights from Kuala Lumpur to Bangkok from MYR 253"). The bot keeps each route's price history. When a price falls 20% below its usual price, customers who said yes and fly from that city get a message with a search button.
 
-Messages go out only between 10 am and 9 pm, and each sale goes out once. "airasia promos" shows the sales on now; "stop airasia" stops them. A customer who blocked the bot is never sent promos again. A new customer who says /start during a sale sees it once. The dashboard's **AirAsia** section shows:
+Messages go out only between 10 am and 9 pm, and each sale goes out once. "airasia promos" shows the sales on now; "stop airasia" stops them. A customer who blocked the bot is never sent promos again. A new customer who says /start during a sale sees it once. The dashboard's **Promos & Threads → AirAsia** tab shows (settings are in the Settings tab there):
 
 - every banner, with **Send to customers** and **Don't send** buttons
 - the route prices
@@ -258,21 +258,25 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
   after that only those who said yes. "mas promos" shows what's on, "stop mas" stops them. Customers who said no to
   AirAsia promos (or blocked the bot) are not asked.
 - Their route pages show no prices, so there are no price-drop alerts for Malaysia Airlines.
-- Dashboard section "Malaysia Airlines watch": the promos, Send / Don't send, who said yes, and the settings.
+- Dashboard: Promos & Threads → Malaysia Airlines (the promos, Send / Don't send, who said yes); settings in its Settings tab.
 
-## Threads posts
+## Promos & Threads
 
-Dashboard section "Threads posts": at most one post a day (10 am to 9 pm), and only for a real deal. No deal, no post.
+One dashboard page with the tabs Posts, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
+once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 
-- **What counts:** an AirAsia route 20% or more below its usual price; a promo fare from KL or Penang 20% or more below that
-  month's usual fare (Travelpayouts) that is still that cheap on Google Flights (at most 2 SerpApi searches a day by itself,
-  none when searches run low); or an airline promo with a price in it. The same route isn't posted again for 2 weeks.
+- **What counts:** an AirAsia route far enough below its usual price (20%, adjustable from 10 to 60%); a promo fare from KL or
+  Penang that far below that month's usual fare (Travelpayouts) and still that cheap on Google Flights (the automatic look uses at
+  most 2 SerpApi searches a day, none when searches run low); or an airline promo with a price in it, seen in the last 26 hours.
+  The same route isn't posted again for 2 weeks.
+- **AI filter:** Gemini scores up to 3 deals from 1 to 10 with a reason. Only the best one is posted, and only at 7 or more
+  (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
-- "Auto-post cheap fares" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
+- "AI autopilot" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
+- **Suggest posts now** makes up to 3 drafts. If you post one yourself, the autopilot doesn't add another that day.
 - Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a poster from `assets/brand/`.
-- **Suggest posts now** makes up to 3 drafts. If you post one yourself, auto-post doesn't add another that day.
 - To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
-  `threads_content_publish`, make a key in User Token Generator and paste it in the section. The app secret isn't needed.
+  `threads_content_publish`, make a key in User Token Generator and paste it in the Settings tab. The app secret isn't needed.
 - The key is kept in `settings.json` and renewed weekly; drafts and posts are in `logs/threads.json`.
 
 ## Clicks & interest
