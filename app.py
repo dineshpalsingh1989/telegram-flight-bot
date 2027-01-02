@@ -2738,7 +2738,9 @@ TH_API = "https://graph.threads.com"
 TH_PICS = "https://raw.githubusercontent.com/dineshpalsingh1989/telegram-flight-bot/main/assets/brand/"  # Threads only takes public links
 TH_POSTERS = {"can-do.png": "What I can do", "new-features.png": "New features", "whats-new.png": "What's new",
               "update-dec.png": "December update", "threads-post.png": "First poster", "": "No picture"}
-TH_ROTATE = ("can-do.png", "new-features.png", "whats-new.png")  # for fares, which have no picture of their own
+TH_ROTATE = ("can-do.png", "new-features.png", "whats-new.png")  # when there's no photo of the place or the airline
+_TH_PHOTOS_FILE = Path(__file__).with_name("photos.json")  # {"DPS": {"url", "credit"}}: each one looked at by eye, free to use with the credit
+TH_PHOTOS = json.loads(_TH_PHOTOS_FILE.read_text("utf-8")) if _TH_PHOTOS_FILE.exists() else {}
 TH_TOPICS = ("travelthreads", "cheapflights", "traveldeals", "Malaysia travel", "AirAsia", "budget travel", "cuti cuti Malaysia", "travel tips")  # ideas, not ranked
 TH_LIMIT = 500
 TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
@@ -2918,7 +2920,8 @@ def th_wanted(s, used, hunt=None):
     """The cheapest day for trips from Malaysia that customers search for. Today's answers are free to use again; one new
     trip a day is searched (hunt is a list): first a good one that never got its draft, then never checked ones, then old ones."""
     st, today = read_json(TH_FILE, {}), date.today()
-    done, drafted = st.get("wanted", {}), {d["src"] for d in st.get("drafts", {}).values()}
+    # on autopilot, a draft that didn't go out (one post a day) doesn't count: it's checked again and gets its turn
+    done, drafted = st.get("wanted", {}), {d["src"] for d in st.get("drafts", {}).values() if d.get("status") != "draft" or not th_settings(s)["auto_post"]}
     week = (today - timedelta(days=7)).isoformat()
 
     def post(origin, dest, ym, r):
@@ -3059,8 +3062,9 @@ def th_draft(s, force=False, hour=None):
             base = time.time_ns()
             for i, x in enumerate(keep):
                 k = f"{base + len(keep) - i}"  # the best one is the newest, so it shows first
-                banner = x["img"] if x["img"].startswith("https://") else ""
-                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner, "topic": th_settings(s)["topic"],
+                photo = {} if x["img"].startswith("https://") else th_photo(x["src"], x["text"])
+                banner = photo.get("url") or (x["img"] if x["img"].startswith("https://") else "")
+                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner, "credit": photo.get("credit", ""), "topic": th_settings(s)["topic"],
                              "img": banner or TH_ROTATE[len(drafts) % len(TH_ROTATE)], "made": time.strftime("%Y-%m-%d %H:%M"),
                              "status": "held" if x["ai"] and not x["ai"]["ok"] else "draft"}
                 if passed and x is passed[0]:
@@ -3076,8 +3080,21 @@ def th_draft(s, force=False, hour=None):
         _th_writing.release()
 
 
+def th_photo(src, text):
+    """A photo that fits the post: the place it flies to, or else the airline's plane. {} = we have none."""
+    who, _, rest = src.partition(":")
+    place = rest.split(":")[0][-3:] if who in ("fare", "want") else ""
+    plane = "MH" if who == "mh" or "Malaysia Airlines" in text else "AA" if who == "aa" or "AirAsia" in text else ""
+    return TH_PHOTOS.get(place) or TH_PHOTOS.get(plane) or {}
+
+
+def th_text(d):
+    """The text as it goes out: a photo's licence asks for the photographer's name."""
+    return d["text"] + (f"\n{d['credit']}" if d["text"] and d.get("credit") and d["img"] == d["banner"] else "")
+
+
 def th_pic(img):
-    """The public link of a draft's picture: the airline's own sale picture, or one of our posters."""
+    """The public link of a draft's picture: the sale's own, a photo of the place, or one of our posters."""
     return img if img.startswith("https://") else TH_PICS + img
 
 
@@ -3104,7 +3121,7 @@ def th_post(s, did, auto=False):
             return write_json(TH_FILE, st)
         d["error"] = ("Connect Threads first (in the Settings tab)." if not token else "The post is empty." if not d["text"] else
                       "This price is from another day. Press \"Suggest posts now\"." if d["made"][:10] != date.today().isoformat() else
-                      f"Too long: {th_len(d['text'])} of {TH_LIMIT} characters." if th_len(d["text"]) > TH_LIMIT else "")
+                      f"Too long: {th_len(th_text(d))} of {TH_LIMIT} characters." if th_len(th_text(d)) > TH_LIMIT else "")
         if not d["error"]:
             d["posting"] = time.time()
         write_json(TH_FILE, st)
@@ -3117,7 +3134,14 @@ def th_post(s, did, auto=False):
             pic = dict(media_type="IMAGE", image_url=th_pic(d["img"])) if d["img"] else dict(media_type="TEXT")
             if d.get("topic"):
                 pic["topic_tag"] = d["topic"]
-            box, state = _th_call("v1.0/me/threads", token, post=True, text=d["text"], **pic)["id"], {}
+            for last in (False, True):  # Meta now and then answers "unknown error" and takes the same thing a moment later
+                try:
+                    box, state = _th_call("v1.0/me/threads", token, post=True, text=th_text(d), **pic)["id"], {}
+                    break
+                except RuntimeError as e:
+                    if last or "unknown error" not in str(e):
+                        raise
+                    time.sleep(5)
             _th_update(did, container=box)
         for wait in (5, 10, 15, 30, 60, 60):
             if state.get("status") in ("FINISHED", "PUBLISHED"):
@@ -3144,10 +3168,21 @@ def th_post(s, did, auto=False):
         log_error()
 
 
+def th_waiting(s, hour=None):
+    """Today's best draft the AI passed that's still waiting (you asked for suggestions): the autopilot may post it. Or None."""
+    cfg, today = th_settings(s), date.today().isoformat()
+    if not cfg["auto_post"] or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+        return None
+    ok = [(d["ai"]["score"], k) for k, d in read_json(TH_FILE, {}).get("drafts", {}).items()
+          if d.get("status") == "draft" and d["made"][:10] == today and (d.get("ai") or {}).get("ok") and not d.get("error") and not d.get("tried")
+          and (cfg["want_auto"] or not d["src"].startswith("want:"))]
+    return max(ok)[1] if ok else None
+
+
 def th_tick(s):
     """Hourly: keep the key alive, look for a fare worth a post, and post it by itself unless you switched that off."""
     th_renew(s)
-    did = th_draft(s)
+    did = th_waiting(s) or th_draft(s)
     now = load_settings()  # looking takes minutes: you may have switched it off, or changed the key
     if did and not th_settings(now)["want_auto"] and read_json(TH_FILE, {})["drafts"][did]["src"].startswith("want:"):
         return  # "What people want" was switched off meanwhile: the draft waits
@@ -3181,27 +3216,29 @@ def threads_html(s):
         out.append(f'<div class="err" role="alert">The last post ({esc(last["made"])}) didn\'t go out: {esc(last["error"])}</div>')
     out.append(f"""<div class="bar"><div><b>Last look:</b> {esc(st.get('looked', 'not yet'))}{' · ' + esc(st['result']) if st.get('result') else ''}</div>
 <form method="post" action="/threads/draft"><button>Suggest posts now</button></form></div>
-<p class="hint">Up to 3 suggestions, scored by the AI. Nothing is posted until you press Post. Takes about a minute, then refresh. Uses up to 4 SerpApi searches.
-These drafts wait for you: the autopilot won't post them, and it won't search for more fares that day.</p>""")
+<p class="hint">Up to 3 suggestions, scored by the AI. Takes about a minute, then refresh. Uses up to 4 SerpApi searches.
+{"You don't have to press Post: if nothing was posted today, the best one goes out by itself within about an hour (10 am to 9 pm). Press Skip if you don't want it." if cfg["auto_post"] else "Nothing is posted until you press Post, because the AI autopilot is off in the Settings tab."}</p>""")
 
     def card(k, d):
         tone, words = th_state(d)
         pics = "".join(f'<option value="{esc(f)}"{" selected" if f == d["img"] else ""}>{esc(n)}</option>' for f, n in
-                       ([(d["banner"], "The sale's own picture (from the airline)")] if d.get("banner") else []) + list(TH_POSTERS.items()))
+                       ([(d["banner"], "Photo that fits this post" if d.get("credit") else "The sale's own picture (from the airline)")] if d.get("banner") else []) + list(TH_POSTERS.items()))
+        credit = f'<small>Added under the post: {esc(d["credit"])}</small>' if d.get("credit") and d["img"] == d["banner"] else ""
         return (f'<form method="post" action="/threads/act" class="post"><input type="hidden" name="id" value="{k}">'
                 + (f'<img src="{esc(th_pic(d["img"]))}" alt="Picture for this post" loading="lazy">' if d["img"] else '<div class="nopic">No picture</div>')
                 + f'<div><p class="verdict"><span class="chip {tone}">{esc(words)}</span> {esc((d.get("ai") or {}).get("why", ""))}</p>'
                 + (f'<div class="err" role="alert">Not posted: {esc(d["error"])}</div>' if d.get("error") else "")
-                + f'<div class="f"><label for="tt{k}">Post text <span class="count">{th_len(d["text"])} of {TH_LIMIT} characters</span></label>'
+                + f'<div class="f"><label for="tt{k}">Post text <span class="count">{th_len(th_text(d))} of {TH_LIMIT} characters</span></label>'
                 f'<textarea id="tt{k}" name="text" rows="9">{esc(d["text"])}</textarea></div>'
-                f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select></div>'
+                f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select>{credit}</div>'
                 f'<div class="f"><label for="to{k}">Topic on Threads</label><input id="to{k}" name="topic" list="topics" maxlength="50" value="{esc(d.get("topic", ""))}" placeholder="No topic"></div>'
                 + ('<p class="hint">⏳ Posting now. Refresh in a minute.</p>' if time.time() - d.get("posting", 0) < 600 else
                    '<div class="acts"><button name="do" value="post">Post to Threads</button><button class="ghost" name="do" value="save">Save changes</button>'
                    '<button class="ghost" name="do" value="skip">Skip</button></div>') + "</div></form>")
     now = [(k, d) for k, d in items if d["made"][:10] == today]  # a price from another day can't be posted
     waiting, held = [x for x in now if x[1]["status"] == "draft"], [x for x in now if x[1]["status"] == "held"]
-    out.append("<h3>Waiting for you</h3>" + ("".join(card(k, d) for k, d in waiting) or '<p class="empty">Nothing waiting today.</p>'))
+    sent = any(d["posted"][:10] == today for d in posted)
+    out.append("<h3>Waiting</h3>" + ('<p class="hint">Today\'s post is already out, so these won\'t go by themselves today. Tomorrow the bot checks the prices again.</p>' if waiting and sent and cfg["auto_post"] else "") + ("".join(card(k, d) for k, d in waiting) or '<p class="empty">Nothing waiting today.</p>'))
     if held:
         out.append(f'<details class="folder"><summary>Held back by the AI today <span class="count">{len(held)}</span></summary>'
                    + "".join(card(k, d) for k, d in held) + "</details>")

@@ -277,9 +277,12 @@ once a day (10 am to 9 pm), and only a real deal. No deal, no post.
   (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
 - "AI autopilot" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
-- **Suggest posts now** makes up to 3 drafts. If you post one yourself, the autopilot doesn't add another that day.
+- **Suggest posts now** makes up to 3 drafts. On autopilot the best one the AI passed goes out by itself within about an hour, if nothing
+  was posted that day; Skip stops it, and a text you edited waits for you. If you post one yourself, the autopilot doesn't add another that day.
 - **Topic:** posts go under one Threads topic (default `travelthreads`), set in the Settings tab and changeable on each draft.
-- Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a poster from `assets/brand/`.
+- Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a photo of the place
+  (`photos.json`: Wikimedia Commons photos, each picked by eye, with the photographer's name added under the post), or else the airline's
+  plane, or else a poster from `assets/brand/`.
 - To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
   `threads_content_publish`, make a key in User Token Generator and paste it in the Settings tab. The app secret isn't needed.
 - The key is kept in `settings.json` and renewed weekly; drafts and posts are in `logs/threads.json`.
@@ -380,6 +383,7 @@ The tests mock every network call, so no keys are needed. On Windows, set `PYTHO
 | `app.py` | The bot, the language brain and the dashboard |
 | `test_app.py` | Self-test |
 | `airports.json` | World cities → airport codes |
+| `photos.json` | Photos of places and planes for Threads posts, with their credits |
 | `make_airports.py` | Rebuilds `airports.json` from OurAirports |
 | `tests/limits/` | Load and limit probes |
 | `tools/make_screenshots.py` | Rebuilds the README pictures |

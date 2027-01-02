@@ -2111,7 +2111,7 @@ with mock.patch.object(app, "_th_call", side_effect=fake_threads), mock.patch.ob
     app.th_post(s_th, did)
 assert sum(p == "v1.0/me/threads" for p, _ in calls) == 1, "a retry reuses what Threads prepared: no double post"
 assert sum(p.endswith("threads_publish") for p, _ in calls) == 2, "posted once: a third tap does nothing"
-assert next(kw for p, kw in calls if p == "v1.0/me/threads")["image_url"].startswith(app.TH_PICS)
+assert next(kw for p, kw in calls if p == "v1.0/me/threads")["image_url"] == app.TH_PHOTOS["BKK"]["url"]
 with mock.patch.object(app, "th_sources", return_value=[]):
     assert app.th_draft(s_th, force=True) is None and "nothing cheap enough" in app.read_json(app.TH_FILE, {})["result"]
 with mock.patch.object(app, "th_sources", return_value=[(f"aa:{i}", "China", f"🔥 AirAsia: MYR 20{i} off", "https://static.airasia.com/sale.jpg") for i in range(5)]), \
@@ -2335,6 +2335,47 @@ app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "want:KUL-NRT:2099-06"}}})
 with mock.patch.object(app, "th_draft", return_value="1"), mock.patch.object(app, "load_settings", return_value=off), mock.patch.object(app, "th_post") as posted:
     app.th_tick(s_th)
 assert not posted.called, "switched off while it was looking"
+# the picture fits the post: the place, else the airline's plane, else a poster; the photographer is named
+assert all(x["url"].startswith("https://") and "?" not in x["url"] and x["credit"].startswith("📷") for x in app.TH_PHOTOS.values()) and len(app.TH_PHOTOS) > 50
+assert "TanahLot" in app.th_photo("want:KUL-DPS:2027-01", "AirAsia")["url"] and app.th_photo("fare:KUL-NRT", "") == app.TH_PHOTOS["HND"]
+assert app.th_photo("fare:KUL-XXX", "✈️ AirAsia") == app.TH_PHOTOS["AA"] and app.th_photo("mh:https://x", "") == app.TH_PHOTOS["MH"] and app.th_photo("fare:KUL-XXX", "✈️ Scoot") == {}
+def draft_of(src, img="", force=True):
+    with mock.patch.object(app, "th_sources", return_value=[(src, "P", "fare", img)]), mock.patch.object(app, "th_write", return_value="fare text"), \
+         mock.patch.object(app, "th_judge", return_value=v(9)):
+        app.write_json(app.TH_FILE, {}); k_ = app.th_draft(s_th, force=force, hour=12)
+    return k_, app.read_json(app.TH_FILE, {})["drafts"][k_]
+assert draft_of("fare:KUL-XXX")[1]["img"] in app.TH_ROTATE
+k_, d_ = draft_of("aa:sale", "https://static.airasia.com/sale.jpg")
+assert d_["img"] == "https://static.airasia.com/sale.jpg" and app.th_text(d_) == "fare text", "a sale keeps its own picture, no photo credit"
+k_, d_ = draft_of("want:KUL-DPS:2099-01")
+assert d_["img"] == app.TH_PHOTOS["DPS"]["url"] and app.th_text(d_).endswith("Wikimedia Commons") and app.th_text(dict(d_, img="can-do.png")) == "fare text"
+assert "Photo that fits this post" in app.threads_html(s_th) and "don't have to press Post" in app.threads_html(s_th)
+calls.clear(); broken[:] = [False]
+with mock.patch.object(app, "_th_call", side_effect=fake_threads), mock.patch.object(app.time, "sleep"):
+    # a suggestion you asked for goes out by itself, once, unless something says no
+    assert app.th_waiting(s_th, 9) is None and app.th_waiting(s_th, 21) is None and app.th_waiting(s_th, 12) == k_
+    assert app.th_waiting(off, 12) is None and app.th_waiting(dict(s_th, threads=dict(s_th["threads"], auto_post=False)), 12) is None
+    for bad in ({"ai": None}, {"ai": v(3)}, {"error": "x"}, {"tried": True}, {"status": "skipped"}, {"made": "2026-12-01 10:00"}):
+        app.write_json(app.TH_FILE, {"drafts": {k_: {**d_, **bad}}})
+        assert app.th_waiting(s_th, 12) is None, bad
+    app.write_json(app.TH_FILE, {"drafts": {k_: d_, "5": dict(d_, ai=v(7))}})
+    with mock.patch.object(app, "th_waiting", side_effect=lambda s_, real=app.th_waiting: real(s_, 12)), mock.patch.object(app, "load_settings", return_value=s_th), \
+         mock.patch.object(app, "th_draft", return_value=None):
+        app.th_tick(s_th); app.th_tick(s_th)
+st = app.read_json(app.TH_FILE, {})["drafts"]
+assert st[k_]["status"] == "posted" and st["5"]["status"] == "draft" and sum(p_.endswith("threads_publish") for p_, _ in calls) == 1, "the best one, one a day"
+made_ = next(kw for p_, kw in calls if p_ == "v1.0/me/threads")
+assert made_["image_url"] == app.TH_PHOTOS["DPS"]["url"] and made_["text"].endswith("Wikimedia Commons")
+assert "already out" in app.threads_html(s_th)
+for why_, tries_, ends_ in (("An unknown error occurred", 2, "posted"), ("Bad picture", 1, "draft")):  # preparing it again is safe: nothing is public yet
+    app.write_json(app.TH_FILE, {"drafts": {k_: d_}}); calls.clear(); broken[:] = [False]; oops = [why_]
+    def flaky(path, token, post=False, **kw):
+        if path == "v1.0/me/threads" and oops:
+            calls.append((path, kw)); raise RuntimeError(oops.pop())
+        return fake_threads(path, token, post, **kw)
+    with mock.patch.object(app, "_th_call", side_effect=flaky), mock.patch.object(app.time, "sleep"):
+        app.th_post(s_th, k_)
+    assert sum(p_ == "v1.0/me/threads" for p_, _ in calls) == tries_ and app.read_json(app.TH_FILE, {})["drafts"][k_]["status"] == ends_, why_
 app.write_json(app.TH_FILE, {})
 
 # ---- Clicks & interest: button taps, promo response, what people search for ----
