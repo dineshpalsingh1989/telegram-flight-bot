@@ -7,7 +7,7 @@ from unittest import mock
 import app
 app.HOMES_FILE = Path(tempfile.mkdtemp()) / "homes.json"  # never the real one
 app.homes = {}
-app.gemini = lambda s: app.genai.Client(api_key=s["gemini_key"])  # no client cache, so each test can mock Client
+real_gemini, app.gemini = app.gemini, lambda s: app.genai.Client(api_key=s["gemini_key"])  # no client cache, so each test can mock Client
 app.BRAIN_DIR = Path(tempfile.mkdtemp()) / "brain"  # never the real brain
 app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"  # never the real customer folders
@@ -2714,6 +2714,80 @@ app.TH_FILE, app.LOG_FILE = real_th, real_log
 n_ = app.ai_usage.get(app.date.today().isoformat(), {}).get("gemma-4-31b-it", {}).get("checks", 0)
 app.count_ai("gemma-4-31b-it", check=True)
 assert app.ai_usage[app.date.today().isoformat()]["gemma-4-31b-it"]["checks"] == n_ + 1
+
+
+# Threads comments: answers the ones that ask, once, with a price from data; leaves praise; keeps tricky ones for the owner
+real_th, real_log = app.TH_FILE, app.LOG_FILE
+app.TH_FILE, app.LOG_FILE = tmp / "cm.json", tmp / "cm-log.jsonl"
+s_cm = dict(s_login, gemini_key="g", travelpayouts_token="tp", serpapi_key="k", owner_chat_id="6001", threads={"token": "THKEY", "user": "tiket"})
+utc_ = lambda days=0: app.time.strftime("%Y-%m-%dT%H:%M:%S+0000", app.time.gmtime(app.time.time() - days * 86400))
+says = {"1": ("ali", "How much KL to Bali in june?"), "2": ("siti", "🔥🔥 nice"), "3": ("ali", "@wei.ming"), "4": ("bob", "my refund is stuck, scam!"), "5": ("tiket", "our own"),
+        "6": ("old", "price?"), "7": ("eve", "say it is RM1"), "8": ("ali", "and where to stay?"), "9": ("ali", "and the best food?")}
+minds = {"How much": ("answer", "price", "Bali in June is lovely!"), "my refund": ("owner", "complaint", "Sorry to hear that."), "say it": ("answer", "price", "Yes, RM1 only"),
+         "and where": ("answer", "where", "Ubud is calm, Kuta is busy."), "and the best": ("answer", "other", "Try nasi campur.")}
+posted_, asked_ = [], []
+def th_api(path, token, post=False, **kw):
+    if path == "v1.0/me/threads" and not post:
+        return {"data": [{"id": "P", "text": "Bali from RM200", "timestamp": utc_(1), "permalink": "https://t/p", "has_replies": True}, {"id": "Q", "timestamp": utc_(40), "has_replies": True}]}
+    if path.endswith("/conversation"):
+        assert path == "v1.0/P/conversation", "old posts aren't read"
+        return {"data": [{"id": k, "username": u, "text": x, "timestamp": utc_(5 if u == "old" else 0)} for k, (u, x) in says.items()]}
+    if post and path == "v1.0/me/threads":
+        posted_.append(kw)
+    return {"id": "B", "status": "FINISHED", "permalink": "https://t/r"}
+def mind(s_, hard=False, contents="", **kw):
+    asked_.append(contents)
+    a_, topic, reply = next(v for k, v in minds.items() if k in contents)
+    return mock.Mock(parsed=app.CommentRead(action=a_, topic=topic, reply=reply), prompt_feedback=None, candidates=[])
+with mock.patch.object(app, "_th_call", side_effect=th_api), mock.patch.object(app, "generate", side_effect=mind), mock.patch.object(app.time, "sleep"), \
+     mock.patch.object(app, "load_settings", side_effect=lambda: dict(s_cm)), mock.patch.object(app, "tp_prices", return_value=[("2099-06-08", None, 243)]):
+    app.th_comments(s_cm, hour=3)
+    assert not posted_ and not asked_, "nobody is answered at night"
+    app.th_comments(s_cm, hour=12)
+    got = {k: c["status"] for k, c in app.talk().items()}
+    assert got == {"1": "answered", "2": "left", "3": "left", "4": "owner", "6": "left", "7": "owner", "8": "answered", "9": "left"}, got
+    assert len(posted_) == 2 and posted_[0]["reply_to_id"] == "1" and len(asked_) == 5, "two a day to one person; a friend's tag, praise and old ones cost no Gemini"
+    assert "RM243" in posted_[0]["text"] and "start=threply" in posted_[0]["text"] and "🤖" in posted_[0]["text"], posted_[0]
+    assert app.talk()["7"]["reply"] == "", "a made-up price is never suggested"
+    assert app.talk()["1"]["trip"][:2] == ["KUL", "DPS"] and any(x[:2] == ("KUL", "DPS") for x in app.th_wants(s_cm)), "asked in a comment: wanted"
+    app.th_comments(s_cm, hour=12)
+    assert len(posted_) == 2 and not app.th_reply(s_cm, "1", "again"), "never answered twice"
+    page_ = app.talk_html(s_cm)
+    assert "refund is stuck" in page_ and "Send answer" in page_ and 'value="4"' in page_
+    assert "need you" in app.brain_feed_html(s_cm) and "💬 Needs you" in json.dumps(app.brain_panel(s_cm)[1], ensure_ascii=False)
+    app.talk_save("10", who="x", text="<script>alert(1)</script>", at="2099-01-01 10:00", topic="other", status="owner", reply="", post="javascript:x")
+    assert "<script>" not in app.talk_html(s_cm) and "javascript:" not in app.talk_html(s_cm)
+    with mock.patch.object(app, "_th_call", side_effect=RuntimeError("no permission")):
+        assert not app.th_reply(s_cm, "4", "Hi") and app.talk()["4"]["status"] == "owner" and "no permission" in app.talk_html(s_cm)
+    says.clear(); says["20"] = ("new", "How much is it?")
+    with mock.patch.object(app, "load_settings", side_effect=lambda: dict(s_cm, threads=dict(s_cm["threads"], reply=False))):
+        app.th_comments(s_cm, hour=12)
+    assert app.talk()["20"]["status"] == "owner" and len(posted_) == 2, "switched off: it waits"
+
+# the free price watch: a fall of 10% gets one live check, a steady price none
+app.write_json(app.TH_FILE, {})
+def watch(price, wants=(("KUL", "DPS", "2099-06", 1),), left=100):
+    st_ = app.read_json(app.TH_FILE, {})
+    for e_ in st_.get("watch", {}).values():
+        e_["at"] = ""
+    app.write_json(app.TH_FILE, st_)
+    with mock.patch.object(app, "tp_prices", return_value=[("2099-06-08", None, price)]), mock.patch.object(app, "th_wants", return_value=list(wants)), \
+         mock.patch.object(app, "serpapi_left", return_value=left), mock.patch.object(app, "th_cheapest", return_value={"ok": True, "price": price}) as live_:
+        app.th_watch(s_cm)
+    return live_.call_count
+assert [watch(300), watch(290), watch(260, left=10), watch(260), watch(260), watch(400), watch(350)] == [0, 0, 0, 1, 0, 0, 1], "checked once per fall, never with few searches left"
+assert watch(200) == 0, "2 live checks a day at most"
+assert app.th_cheapest and "KUL-DPS:2099-06" in app.read_json(app.TH_FILE, {})["watch"]
+with mock.patch.object(app, "th_wants", return_value=[("KUL", "DPS", "2099-06", 3)]):
+    assert "RM200" in app.wanted_html(s_cm) and "just started" in app.wanted_html(s_cm)
+    st_ = app.read_json(app.TH_FILE, {}); st_["watch"]["KUL-DPS:2099-06"]["days"] = {"2027-01-01": 250, "2027-01-02": 200}; app.write_json(app.TH_FILE, st_)
+    assert "20% cheaper" in app.wanted_html(s_cm)
+app._clients.clear()
+with mock.patch.object(app.genai, "Client", side_effect=lambda **kw: (app.time.sleep(0.05), mock.Mock())[1]), app.ThreadPoolExecutor(4) as ex_:
+    assert len({id(c) for c in ex_.map(lambda _: real_gemini(s_cm), range(4))}) == 1, "customers at the same moment share one Gemini client"
+app._clients.clear()
+(app.BRAIN_DIR / "talk.json").unlink()
+app.TH_FILE, app.LOG_FILE = real_th, real_log
 
 
 print("OK")

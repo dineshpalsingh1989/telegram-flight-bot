@@ -222,6 +222,10 @@ The free brain reads messages with rules. On top of that it keeps a list of lear
 
 **It needs Gemini less over time.** With "Gemini reads every message" on, each double-check is a lesson. Messages are remembered by kind, e.g. `cheapest flight to {place} in {month}` (`brain/shapes.json`). Once Gemini has agreed twice with the brain on a kind, the brain reads that kind alone. One in 10 is still checked, and one disagreement sends the kind back to Gemini until it has proved itself again. Long messages, questions about results, voice notes and the check before a public post always use Gemini.
 
+**It reads and answers comments on your Threads posts.** Every hour it reads new comments under your posts of the last 2 weeks. People who ask about flights, dates or the bot get a short answer in their language, with a recent price from Travelpayouts (never one Gemini made up), signed as the bot. At most 10 a day and 2 to one person, 8 am to 11 pm. Praise, tags and jokes are left alone; complaints and unclear ones wait for you on the dashboard (Promos & Threads → Comments) and in Telegram. Everything is remembered in `brain/talk.json`, trips people ask about join "What people want", and the nightly self-review learns from them. It needs the `threads_read_replies` and `threads_manage_replies` permissions on the Threads key. It never comments on other people's posts.
+
+**It watches every trip people want, free.** A few times a day it looks up each wanted trip with Travelpayouts' recent prices. A fall of 10% or more gets one live Google Flights check (2 a day at most). A real deal goes through the AI filter to Threads, and to customers who looked at that trip and said yes to alerts.
+
 **Control it from Telegram.** From your own chat (Your Telegram chat ID in Settings), say `brain`: customers, what they want, posts, promo codes, prices and Gemini use in one message, with buttons to switch auto posts, posts about what people want and customer fare messages on or off, look for deals, and post or skip a draft. `stop posting` and `start posting` work too. Nobody else can open it.
 
 | Word | Means |
