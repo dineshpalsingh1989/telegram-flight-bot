@@ -2186,13 +2186,51 @@ def hunts(sales, verdict):
     app.write_json(app.TH_FILE, {})
     with mock.patch.object(app, "aa_live_sales", return_value=[sale(f"S{i}", 1) for i in range(sales)]), mock.patch.object(app, "mh_live", return_value=[]), \
          mock.patch.object(app, "AA_FILE", tmp / "none.json"), \
-         mock.patch.object(app, "th_fares", side_effect=lambda s_, used: iter([("fare:KUL-DPS", "Bali", "good fare", "")])) as paid, \
+         mock.patch.object(app, "th_fares", side_effect=lambda s_, used, hunt: (hunt.append(1), iter([("fare:KUL-DPS", "Bali", "good fare", "")]))[1]) as paid, \
          mock.patch.object(app, "th_write", side_effect=lambda s_, place, f, opening=True: f), mock.patch.object(app, "th_judge", side_effect=verdict):
         got = [app.th_draft(s_th, hour=h) for h in (12, 13)]
     return paid.call_count, got
 paid, got = hunts(3, lambda s_, x: v(9) if x == "good fare" else v(2))
 assert paid == 1 and got[0] is None and got[1], "3 weak sales don't use up the day's fare hunt"
 assert hunts(0, lambda s_, x: None) == (1, [None, None]), "Gemini away: the paid hunt still runs once a day"
+for words, cmd in (("berhenti airasia", "/stopaa"), ("tak nak promo airasia", "/stopaa"), ("henti promo mas", "/stopmh"), ("stop airasia", "/stopaa")):
+    assert app.word_command(words) == cmd, words
+assert app.word_command("tak nak airasia to bangkok") is None, "a trip isn't a stop"
+# what the two-week simulation found
+app.write_json(app.TH_FILE, {})
+gone = [[("fare:KUL-BKK", "Bangkok", "RM99", "")], []]
+with mock.patch.object(app, "th_sources", side_effect=lambda *a: iter(gone.pop(0))), mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: f), \
+     mock.patch.object(app, "th_judge", side_effect=[None, v(9)]):
+    assert app.th_draft(s_th, hour=12) is None and app.th_draft(s_th, hour=13) is None, "a free price that's over isn't posted after an outage"
+app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "fare:KUL-BKK", "text": "x", "img": "", "made": (app.date.today() - app.timedelta(days=1)).isoformat() + " 11:00", "status": "posted", "posted": "2020-01-01 11:00", "ai": None},
+    "2": {"src": "aa:lost", "text": "x", "img": "", "made": (app.date.today() - app.timedelta(days=5)).isoformat() + " 11:00", "status": "draft", "container": "c", "ai": v(9)}}})
+with mock.patch.object(app, "th_sources", return_value=[("want:KUL-BKK:2099-03", "Bangkok", "same route", ""), ("aa:lost", "X", "sale", "")]), \
+     mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: f), mock.patch.object(app, "th_judge", return_value=v(9)):
+    did = app.th_draft(s_th, hour=12)
+assert app.read_json(app.TH_FILE, {})["drafts"][did]["text"] == "sale", "not the same route twice; a sale that never went out gets another go"
+answers = iter([None, v(9)])
+paid, got = hunts(0, lambda s_, x: next(answers))
+assert paid == 1 and got[0] is None and got[1], "what it paid for is judged again when Gemini is back"
+with mock.patch.object(app, "serpapi_left", return_value=None), mock.patch.object(app, "AA_FILE", tmp / "none.json"), \
+     mock.patch.object(app, "MH_FILE", tmp / "none.json"), mock.patch.object(app, "clicks", return_value={"wants": {}}):
+    app.write_json(app.TH_FILE, {}); app.th_draft(s_tp, hour=12)
+assert not app.read_json(app.TH_FILE, {}).get("scanned"), "nothing paid for: it looks again next hour"
+yesterday = (app.date.today() - app.timedelta(days=1)).isoformat() + " 11:00"
+app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "aa:deal0", "text": "x", "img": "", "made": yesterday, "status": "draft", "error": "bad picture"}}})
+with mock.patch.object(app, "th_sources", return_value=deals[:2]), mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: f), \
+     mock.patch.object(app, "th_judge", return_value=v(9)):
+    did = app.th_draft(s_th, hour=12)
+assert app.read_json(app.TH_FILE, {})["drafts"][did]["src"] == "aa:deal1", "one Threads refused steps aside"
+st = app.read_json(app.TH_FILE, {}); st["drafts"]["1"].update(made=st["drafts"][did]["made"], posting=app.time.time()); app.write_json(app.TH_FILE, st)
+with mock.patch.object(app, "_th_call", side_effect=AssertionError("overlap")):
+    app.th_post(s_th, did)
+assert "Another post is going out" in app.read_json(app.TH_FILE, {})["drafts"][did]["error"]
+st["drafts"]["1"]["posting"] = 0; app.write_json(app.TH_FILE, st)
+with mock.patch.object(app, "_th_call", side_effect=lambda path, *a, **k: {"id": "b", "status": "FINISHED"} if "publish" not in path else 1 / 0), mock.patch.object(app.time, "sleep"), \
+     mock.patch.object(app, "load_settings", return_value=dict(s_th, threads=dict(s_th["threads"], auto_post=False))):
+    app.th_post(s_th, did, auto=True)
+d3 = app.read_json(app.TH_FILE, {})["drafts"][did]
+assert d3["status"] == "draft" and not d3.get("tried") and not d3["posting"] and not d3.get("error"), ("switched off at the last moment", d3)
 app.write_json(app.TH_FILE, {})
 with mock.patch.object(app, "th_sources", return_value=deals[:1]), mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: "bad line " * opening + f), \
      mock.patch.object(app, "th_judge", side_effect=lambda s_, x: v(2 if "bad" in x else 8)):
@@ -2221,6 +2259,49 @@ assert len(ids) == len(set(ids)), [x for x in ids if ids.count(x) > 1]
 assert {h for h in re.findall(r'href="#([^"]+)"', page)} <= set(ids), "every menu link and tab leads somewhere"
 app.status["bot"] = real_bot
 
+# ---- what people want: the cheapest day of the month customers search for ----
+wants = {"NRT": {"from": {"KUL": 3, "PEN": 1}, "trips": {"KUL|2099-06": 4, "KUL|2020-01": 9}}, "BKK": {"from": {"PEN": 1}, "trips": {"PEN|2099-03": 1}},
+         "TPE": {"from": {"MNL": 1}, "trips": {"MNL|2099-02": 1}}}
+month_days = [("2099-06-09", None, 400), ("2099-06-10", None, 450)] + [(f"2099-06-{i}", None, 700) for i in range(11, 31)]
+app.write_json(app.TH_FILE, {})
+def want_run(price=400, days=month_days, left=500, used=(), hunt=True):
+    with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch.object(app, "calendar", return_value=days) as cal_, \
+         mock.patch.object(app, "search", return_value=(live(price), "")), mock.patch.object(app, "serpapi_left", return_value=left), \
+         mock.patch.object(app, "alert_every", side_effect=lambda n: int(n > 30)):
+        return list(app.th_wanted(s_tp, set(used), [] if hunt else None)), cal_.call_args_list
+with mock.patch.object(app, "clicks", return_value={"wants": wants}):
+    assert app.th_wants(s_tp) == [("KUL", "NRT", "2099-06", 4), ("MNL", "TPE", "2099-02", 1), ("PEN", "BKK", "2099-03", 1)], "most wanted first, past months out"
+assert want_run(left=10) == ([], []), "searches are kept for customers"
+got, asked = want_run()
+assert len(asked) == 1 and asked[0].args[2:4] == ("2099-06-01", "2099-06-30") and got[0][0] == "want:KUL-NRT:2099-06", got
+assert all(x in got[0][2] for x in ("Cheapest day in June", "RM400 one way", "9 Jun 2099", "AirAsia", "about RM700")), got
+got, asked = want_run(hunt=False)
+assert len(got) == 1 and not asked, "today's answer is free to use again"
+got, asked = want_run(days=[(f"2099-03-{i:02d}", None, 700) for i in range(1, 32)], price=700)
+assert [x[0] for x in got][:1] == ["want:KUL-NRT:2099-06"] and [a.args[1] for a in asked] == ["BKK"], "the next trip gets its turn, and only trips from Malaysia"
+assert want_run(used=["want:KUL-NRT:2099-06", "want:PEN-BKK:2099-03"]) == ([], [])
+for price, days in ((460, month_days), (650, [(o, r, 700) for o, r, _ in month_days]), (400, month_days[:3]), (400, month_days[:9]), (None, month_days)):
+    app.write_json(app.TH_FILE, {})
+    assert want_run(price, days)[0] == [], ("not the cheapest day any more, or nothing special", price)
+app.write_json(app.TH_FILE, {})
+def aged(days_ago, ok):
+    at = (app.date.today() - app.timedelta(days=days_ago)).isoformat() + " 11:00"
+    rec = {"at": at, "ok": ok, "note": "", "out": "2099-06-09", "price": 400, "usual": 700, "airline": "AirAsia"}
+    app.write_json(app.TH_FILE, {"wanted": {"KUL-NRT:2099-06": rec, "PEN-BKK:2099-03": dict(rec, at=app.date.today().isoformat() + " 09:00", ok=False)}})
+    return [a.args[1] for a in want_run()[1]]
+assert aged(1, True) == ["NRT"] and aged(1, False) == [] and aged(8, False) == ["NRT"], "a good one again tomorrow, the others after a week"
+aged(1, True); app.write_json(app.TH_FILE, {"wanted": {"KUL-NRT:2099-06": {"at": app.date.today().isoformat() + " 09:00", "ok": True, "note": "", "price": 400}}})
+with mock.patch.object(app, "calendar", side_effect=OSError("down")):
+    r = app.th_cheapest(s_tp, "KUL", "NRT", "2099-06")
+assert r["ok"] and r["price"] == 400 and "couldn't check" in r["note"], "a failed check keeps the last good answer"
+app.write_json(app.TH_FILE, {})
+with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch.object(app, "calendar", side_effect=OSError("down")):
+    assert "couldn't check" in app.th_cheapest(s_tp, "KUL", "NRT", "2099-06")["note"] and "couldn&#x27;t check" in app.wanted_html(s_tp)
+with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch.object(app, "th_cheapest") as look, \
+     mock.patch.object(app.threading, "Thread", side_effect=lambda target, args, daemon: mock.Mock(start=lambda: target(*args))):
+    post("/threads/want", {"key": "KUL-XXX:2099-06"}, cookie); assert not look.called, "only trips on the list"
+    post("/threads/want", {"key": "KUL-NRT:2099-06"}, cookie); assert look.call_args.args[1:] == ("KUL", "NRT", "2099-06")
+
 # ---- Clicks & interest: button taps, promo response, what people search for ----
 assert app.tap_kind("d3:1") == "✈️ Opened a flight's details" and app.tap_kind("fKULBKK2027-01-05") == "📅 Tapped a cheaper day / deal fare"
 assert app.tap_kind("menu:Deal alerts") == "☰ Menu: Deal alerts" and app.tap_kind("zzz") == "other button"
@@ -2240,7 +2321,7 @@ app.USERS_DIR.joinpath("3201", "chat.jsonl").write_text("\n".join(json.dumps(x) 
 c = app.clicks(30, skip={"999"})
 assert c["kinds"]["✈️ MAS promos: no thanks"] == [1, 1] and "✈️ Opened a flight's details" not in c["kinds"], c["kinds"]
 w = c["wants"]["TRZ"]
-assert w["all"] == 1 and w["week"] == 1 and w["cheapest"] == (398.0, "MYR") and w["from"] == {"KUL": 1}, w
+assert w["all"] == 1 and w["week"] == 1 and w["cheapest"] == (398.0, "MYR") and w["from"] == {"KUL": 1} and w["trips"] == {"KUL|2027-03": 1}, w
 assert c["months"]["Mar 2027"] >= 1 and 800 in c["budgets"], c
 mh_row = next(x for x in c["promos"] if x["title"] == "Time for New Destinations")
 assert mh_row["no"] == 1 and mh_row["to"] >= 2 and mh_row["searched"] is None, mh_row
@@ -2267,6 +2348,18 @@ line, key_btn = app.welcome_back(3201)
 assert "Last time you looked at" in line and "from 520 MYR" in line and "fares from 480 MYR 🎉" in line, line
 assert key_btn["callback_data"] == "fKULTRZ2099-03-072099-03-10"
 assert app.welcome_back(3999) == ("", None)
+cal_days = [("2099-12-30", None, 300), ("2100-01-02", None, 350)]
+for n_, raw in enumerate((lambda x: x, lambda x: re.sub(r"<[^>]+>", "", x))):
+    (app.USERS_DIR / f"34{n_}").mkdir(parents=True, exist_ok=True)
+    app.USERS_DIR.joinpath(f"34{n_}", "chat.jsonl").write_text(json.dumps({"time": stamp, "who": "bot", "text":
+        raw(app.calendar_text("KUL", "CTS", "2099-12-20", "2100-01-10", cal_days, None, {}, "MYR"))}) + "\n", "utf-8")
+asked_ = app.clicks(30)["wants"]["CTS"]
+assert asked_["trips"] == {"KUL|2099-12": 2} and asked_["cheapest"] == (300.0, "MYR"), ("'cheapest day' questions count too", asked_)
+(app.USERS_DIR / "3499").mkdir(parents=True, exist_ok=True)
+app.USERS_DIR.joinpath("3499", "chat.jsonl").write_text("".join(json.dumps({"time": stamp, "who": "bot", "text":
+    f"✈️ KUL → OKA · Sat 7 {m_} 2099, one way\n🔥 From 480 MYR · 3 options"}) + "\n" for m_ in ("Mar", "Jun", "Jun")), "utf-8")
+asked_ = app.clicks(30)["wants"]["OKA"]
+assert asked_["all"] == 1 and asked_["trips"] == {"KUL|2099-03": 1, "KUL|2099-06": 1}, asked_
 for i in range(2):  # TRZ searched by two more customers this week, and Google says it's low
     (app.USERS_DIR / f"33{i}").mkdir(parents=True, exist_ok=True)
     app.USERS_DIR.joinpath(f"33{i}", "chat.jsonl").write_text(json.dumps({"time": stamp, "who": "bot", "text":

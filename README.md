@@ -262,13 +262,16 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
 
 ## Promos & Threads
 
-One dashboard page with the tabs Posts, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
+One dashboard page with the tabs Posts, What people want, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
 once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 
 - **What counts:** an AirAsia route far enough below its usual price (20%, adjustable from 10 to 60%); a promo fare from KL or
   Penang that far below that month's usual fare (Travelpayouts) and still that cheap on Google Flights (the automatic look uses at
   most 2 SerpApi searches a day, none when searches run low); or an airline promo with a price in it, seen in the last 26 hours.
   The same route isn't posted again for 2 weeks.
+- **What people want:** the trips customers searched in the last 30 days, by month (no names, the owner not counted). Once a day
+  the bot takes the most wanted trip it hasn't checked this week, reads the prices of the whole month, confirms the cheapest day
+  live, and can post "Cheapest day in June: KL → Tokyo". 2 more SerpApi searches a day, every 3 days below 100 left, none below 30.
 - **AI filter:** Gemini scores up to 3 deals from 1 to 10 with a reason. Only the best one is posted, and only at 7 or more
   (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
