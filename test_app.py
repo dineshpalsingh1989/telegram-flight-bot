@@ -2061,7 +2061,7 @@ assert app.read_json(app.MH_FILE, {})["promos"]["https://www.malaysiaairlines.co
 app.TH_FILE = tmp / "threads.json"
 real_judge, good = app.th_judge, {"score": 9, "why": "Clear deal.", "ok": True}
 app.th_judge = lambda s_, text: dict(good)
-s_th = dict(s_login, gemini_key="g", threads={"token": "THKEY", "user": "tiket", "renewed": app.date.today().isoformat()})
+s_th = dict(s_login, gemini_key="g", threads={"token": "THKEY", "user": "tiket", "renewed": app.date.today().isoformat(), "max_day": 1})
 real_bot, app.status["bot"] = app.status["bot"], "running as @testbot"
 fare = "🔥 KL → Bangkok from RM120 one way\n✈️ AirAsia · Sat 7 Mar 2099"
 with mock.patch.object(app, "generate", return_value=mock.Mock(text="Bangkok from RM99!")):
@@ -2078,7 +2078,7 @@ def hunt(price, usual=fares, left=500, used=()):
     with mock.patch.object(app, "special_offers", side_effect=lambda o, *_: [offer] if o == "KUL" else []), \
          mock.patch.object(app, "tp_prices", return_value=usual), mock.patch.object(app, "serpapi_left", return_value=left), \
          mock.patch.object(app, "search", return_value=(live(price), "")) as looked:
-        return list(app.th_fares(s_tp, set(used))), looked.call_count
+        return list(app.th_fares(s_tp, dict.fromkeys(used, 0))), looked.call_count
 got, n = hunt(110)
 assert n == 1 and got[0][0] == "fare:KUL-BKK" and all(x in got[0][2] for x in ("RM110", "AirAsia", "7 Mar 2099", "Usually about RM200")), got
 assert hunt(190) == ([], 1), "gone up since: no post"
@@ -2269,7 +2269,7 @@ def want_run(price=400, days=month_days, left=500, used=(), hunt=True):
     with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch.object(app, "calendar", return_value=days) as cal_, \
          mock.patch.object(app, "search", return_value=(live(price), "")), mock.patch.object(app, "serpapi_left", return_value=left), \
          mock.patch.object(app, "alert_every", side_effect=lambda n: int(n > 30)):
-        return list(app.th_wanted(s_tp, set(used), [] if hunt else None)), cal_.call_args_list
+        return list(app.th_wanted(s_tp, used if isinstance(used, dict) else dict.fromkeys(used, 0), [] if hunt else None)), cal_.call_args_list
 with mock.patch.object(app, "clicks", return_value={"wants": wants}):
     assert app.th_wants(s_tp) == [("KUL", "NRT", "2099-06", 4), ("MNL", "TPE", "2099-02", 1), ("PEN", "BKK", "2099-03", 1)], "most wanted first, past months out"
 assert want_run(left=10) == ([], []), "searches are kept for customers"
@@ -2303,6 +2303,44 @@ with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch
     post("/threads/want", {"key": "KUL-XXX:2099-06"}, cookie); assert not look.called, "only trips on the list"
     post("/threads/want", {"key": "KUL-NRT:2099-06"}, cookie); assert look.call_args.args[1:] == ("KUL", "NRT", "2099-06")
 
+# a few posts a day, 2 hours apart; the same route again only when it got clearly cheaper
+s_3 = dict(s_th, threads=dict(s_th["threads"], max_day=3))
+at_ = lambda hours: app.time.strftime("%Y-%m-%d %H:%M", app.time.localtime(app.time.time() - hours * 3600))
+today_ = app.date.today().isoformat()
+out_ = lambda posted, **k: {"src": "fare:KUL-BKK", "text": "RM200", "status": "posted", "made": today_ + " 00:01", "posted": posted, **k}
+full = lambda *ds, cfg=s_3, but=None: app.th_full({"drafts": dict(enumerate(ds))}, app.th_settings(cfg), but)
+assert not full() and full(out_(at_(1))) and not full(out_(at_(30))) and not full(out_(at_(1)), but=0)
+assert not full(out_(today_ + " 00:00"), cfg=s_3) or at_(2) < today_, "room for more, hours later"
+assert full(*[out_(today_ + " 00:00")] * 3) and full(out_(today_ + " 00:00"), cfg=s_th) and full(out_("", status="draft", tried=True), cfg=s_th)
+assert app.th_price("🔥 KL → Bali\nRM1,259 one way, RM99") == 1259 and app.th_price("no price") == 0
+blk = app.th_blocked
+assert not blk({}, "fare:KUL-BKK") and blk({"fare:KUL-BKK": 200}, "fare:KUL-BKK", 190) and not blk({"fare:KUL-BKK": 200}, "fare:KUL-BKK", 180)
+assert blk({"KUL-BKK": 200}, "want:KUL-BKK:2099-03", 0) and blk({"KUL-BKK": 0}, "want:KUL-BKK:2099-03", 50) and blk({"aa:x": 0}, "aa:x")
+for price_, want_ in ((190, None), (150, "RM150")):
+    app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "fare:KUL-BKK", "text": "RM200", "img": "", "made": yesterday, "status": "posted", "posted": yesterday, "ai": None}}})
+    with mock.patch.object(app, "th_sources", return_value=[("want:KUL-BKK:2099-03", "Bangkok", f"RM{price_} one way", "")]), mock.patch.object(app, "th_judge", return_value=v(9)), \
+         mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: f):
+        k_ = app.th_draft(s_3, hour=12)
+    assert bool(k_) == bool(want_), ("a 10% lower price is news", price_)
+app.write_json(app.TH_FILE, {})
+with mock.patch.object(app, "th_sources", return_value=[("fare:KUL-BKK", "B", "RM100", ""), ("fare:KUL-SIN", "S", "RM50", "")]), mock.patch.object(app, "th_judge", side_effect=lambda s_, x: v(9 if "100" in x else 8)), \
+     mock.patch.object(app, "th_write", side_effect=lambda s_, p_, f, opening=True: f):
+    app.th_draft(s_3, hour=12)
+assert app.read_json(app.TH_FILE, {})["pending"]["deal"][0] == "fare:KUL-SIN", "the second good fare waits for its turn, not searched again"
+app.write_json(app.TH_FILE, {"wanted": {"KUL-NRT:2099-06": {"at": at_(0), "ok": True, "note": "", "out": "2099-06-09", "price": 400, "usual": 700, "airline": "AirAsia"}}})
+assert want_run(used={"KUL-NRT": 410}, hunt=False)[0] == [] and len(want_run(used={"KUL-NRT": 500}, hunt=False)[0]) == 1
+def shows(**d):
+    st_ = app.read_json(app.TH_FILE, {}); st_["drafts"] = {"1": {"src": "want:KUL-NRT:2099-06", "text": "RM400", "made": today_ + " 09:00", **d}} if d else {}
+    app.write_json(app.TH_FILE, st_)
+    with mock.patch.object(app, "clicks", return_value={"wants": wants}):
+        return app.wanted_html(s_3)
+assert "Will post by itself" in shows() and "one way" in shows() and "You skipped it" in shows(status="skipped") and "Posted " in shows(status="posted", posted=today_ + " 10:00")
+with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch.object(app, "th_cheapest"):
+    shows(status="skipped"); post("/threads/want", {"key": "KUL-NRT:2099-06"}, cookie)
+assert app.read_json(app.TH_FILE, {})["drafts"] == {}, "Check now brings back a trip you skipped"
+d, saved = post("/promos/settings", {"max_day": "99"}, cookie, settings=s_th)
+assert saved.call_args[0][0]["threads"]["max_day"] == 10
+app.write_json(app.TH_FILE, {})
 # the topic a post goes under
 assert app.th_topic(" #travel.threads & more ") == "travel threads more" and app.th_topic("x" * 80) == "x" * 50 and app.th_topic("") == ""
 d, saved = post("/promos/settings", {"topic": "#cheapflights"}, cookie, settings=s_th)
@@ -2375,7 +2413,7 @@ st = app.read_json(app.TH_FILE, {})["drafts"]
 assert st[k_]["status"] == "posted" and st["5"]["status"] == "draft" and sum(p_.endswith("threads_publish") for p_, _ in calls) == 1, "the best one, one a day"
 made_ = next(kw for p_, kw in calls if p_ == "v1.0/me/threads")
 assert made_["image_url"] == app.TH_PHOTOS["DPS"]["url"] and made_["text"].endswith("Wikimedia Commons")
-assert "already out" in app.threads_html(s_th)
+assert "posts are all out" in app.threads_html(s_th)
 for why_, tries_, ends_ in (("An unknown error occurred", 2, "posted"), ("Bad picture", 1, "draft")):  # preparing it again is safe: nothing is public yet
     app.write_json(app.TH_FILE, {"drafts": {k_: d_}}); calls.clear(); broken[:] = [False]; oops = [why_]
     def flaky(path, token, post=False, **kw):

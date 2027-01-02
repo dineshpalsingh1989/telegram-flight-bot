@@ -2752,7 +2752,7 @@ def mh_html(s):
     return "".join(out)
 
 
-# ---------- Threads: at most one post a day, only for a fare that's really cheap (checked price, airline named) ----------
+# ---------- Threads: a few posts a day at most (your setting), only for a fare that's really cheap (checked price, airline named) ----------
 TH_FILE = LOG_FILE.with_name("threads.json")  # drafts and what was posted (never the access key: that's in settings.json)
 TH_API = "https://graph.threads.com"
 TH_PICS = "https://raw.githubusercontent.com/dineshpalsingh1989/telegram-flight-bot/main/assets/brand/"  # Threads only takes public links
@@ -2763,6 +2763,8 @@ _TH_PHOTOS_FILE = Path(__file__).with_name("photos.json")  # {"DPS": {"url", "cr
 TH_PHOTOS = json.loads(_TH_PHOTOS_FILE.read_text("utf-8")) if _TH_PHOTOS_FILE.exists() else {}
 TH_TOPICS = ("travelthreads", "cheapflights", "traveldeals", "Malaysia travel", "AirAsia", "budget travel", "cuti cuti Malaysia", "travel tips")  # ideas, not ranked
 TH_LIMIT = 500
+TH_GAP = 2 * 3600  # between two automatic posts, so followers don't get them all at once
+TH_AGAIN = 0.9  # the same route again within 2 weeks only when it got at least 10% cheaper
 TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
 TH_ORIGINS = ("KUL", "PEN")
 _th_lock, _th_writing, _th_searching = threading.Lock(), threading.Lock(), threading.Lock()
@@ -2791,7 +2793,7 @@ class PostCheck(BaseModel):
 
 
 def th_settings(s):
-    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, **(s.get("threads") or {})}
+    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, "max_day": 3, **(s.get("threads") or {})}
 
 
 def th_topic(text):
@@ -2802,6 +2804,26 @@ def th_topic(text):
 def th_cheap(s):
     """A fare is worth a post at this share of its usual price or less (20% below = 0.8)."""
     return 1 - th_settings(s)["cheap_pct"] / 100
+
+
+def th_full(st, cfg, but=None):
+    """No room for an automatic post now: the day's posts are used up, or the last one was under 2 hours ago. Yours count too."""
+    today, out = date.today().isoformat(), [d for k, d in st.get("drafts", {}).items() if k != but]
+    last = max((d.get("posted", "") for d in out), default="")
+    used = sum(d.get("posted", "")[:10] == today or bool(d.get("tried") and d["status"] != "posted" and d["made"][:10] == today) for d in out)
+    return used >= cfg["max_day"] or last > time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() - TH_GAP))
+
+
+def th_price(text):
+    """The fare in a post's text: its first RM amount."""
+    m = re.search(r"RM(\d[\d,]*)", text)
+    return int(m[1].replace(",", "")) if m else 0
+
+
+def th_blocked(used, src, price=0):
+    """Posted (or turned down) lately, and not clearly cheaper now. used: {"fare:KUL-BKK" or "KUL-BKK": its price then, 0 = not again}."""
+    then = [used[k] for k in (src, src.split(":")[1]) if k in used]
+    return bool(then) and not 0 < price <= TH_AGAIN * min(then)
 
 
 def th_len(text):
@@ -2874,7 +2896,7 @@ def th_fares(s, used, hunt=None):
     for origin in TH_ORIGINS:
         for o in special_offers(origin, s, "MYR")[:10]:
             key = f"fare:{origin}-{o['dest']}"
-            if {key, key[5:]} & used:
+            if th_blocked(used, key, o["price"]):
                 continue
             try:
                 usual = th_usual(origin, o, s)
@@ -2891,7 +2913,7 @@ def th_fares(s, used, hunt=None):
                 continue
             price = options[0].get("price") if options else None
             level = (_insights.get((origin, o["dest"], o["out"], None, "MYR")) or {}).get("price_level")
-            if price and price <= usual * th_cheap(s) and level != "high":
+            if price and price <= usual * th_cheap(s) and level != "high" and not th_blocked(used, key, price):
                 yield key, city_name(o["dest"]), (
                     f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way\n"
                     f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}" + th_seen(date.today().isoformat(), "Google Flights")), ""
@@ -2940,7 +2962,7 @@ def th_wanted(s, used, hunt=None):
     """The cheapest day for trips from Malaysia that customers search for. Today's answers are free to use again; one new
     trip a day is searched (hunt is a list): first a good one that never got its draft, then never checked ones, then old ones."""
     st, today = read_json(TH_FILE, {}), date.today()
-    # on autopilot, a draft that didn't go out (one post a day) doesn't count: it's checked again and gets its turn
+    # on autopilot, a draft that didn't go out (the day was full) doesn't count: it's checked again and gets its turn
     done, drafted = st.get("wanted", {}), {d["src"] for d in st.get("drafts", {}).values() if d.get("status") != "draft" or not th_settings(s)["auto_post"]}
     week = (today - timedelta(days=7)).isoformat()
 
@@ -2952,11 +2974,15 @@ def th_wanted(s, used, hunt=None):
     due = []
     for origin, dest, ym, _ in th_wants(s):
         r = done.get(f"{origin}-{dest}:{ym}") or {}
-        if origin not in _MY_AIRPORTS or {f"want:{origin}-{dest}:{ym}", f"{origin}-{dest}"} & used:
+        src = f"want:{origin}-{dest}:{ym}"
+        if origin not in _MY_AIRPORTS:
             continue
         if r.get("at", "")[:10] == today.isoformat():
-            if r["ok"]:
+            if r["ok"] and not th_blocked(used, src, r["price"]):
                 yield post(origin, dest, ym, r)
+        elif th_blocked(used, src):  # posted or skipped lately: look again after a few days, a much lower price is news
+            if min(used[k] for k in (src, src.split(":")[1]) if k in used) and r.get("at", "") < (today - timedelta(days=3)).isoformat():
+                due.append((3, (origin, dest, ym)))
         elif r.get("ok") or r.get("at", "") < week:
             due.append((0 if r.get("ok") and f"want:{origin}-{dest}:{ym}" not in drafted else 2 if r else 1, (origin, dest, ym)))
     if hunt is None or not due or not s.get("serpapi_key"):
@@ -2966,7 +2992,7 @@ def th_wanted(s, used, hunt=None):
         hunt.append(True)
         trip = min(due, key=lambda x: x[0])[1]  # min keeps the most wanted first
         r = th_cheapest(s, *trip)
-        if r["ok"] and r["at"][:10] == today.isoformat():
+        if r["ok"] and r["at"][:10] == today.isoformat() and not th_blocked(used, f"want:{trip[0]}-{trip[1]}:{trip[2]}", r["price"]):
             yield post(*trip, r)
 
 
@@ -2997,7 +3023,7 @@ def th_sources(s, used, hunt, wanted=True):
                 and r["price"] <= r["usual"] * th_cheap(s):
             a, b = route.split("-")
             cur = r["cur"].replace("MYR", "RM")
-            yield f"fare:{route}", city_name(b), (f"🔥 {city_name(a)} → {city_name(b)} from {cur}{r['price']:,.0f}\n"
+            yield f"fare:{route}", city_name(b), (f"🔥 {city_name(a)} → {city_name(b)} from {cur}{r['price']:,.0f} one way\n"
                                                   f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}" + th_seen(r["checked"], "airasia.com")), ""
     fresh = (datetime.now() - timedelta(hours=26)).strftime("%Y-%m-%d %H:%M")  # a watcher that's off or blocked can't tell if a sale ended
     for who, live in (("aa", aa_live_sales()), ("mh", mh_live())):
@@ -3006,6 +3032,7 @@ def th_sources(s, used, hunt, wanted=True):
                 if who == "aa" and f"aa:{b['url'].lower()}" in used:
                     continue  # posted under its page's address, before 3 Jan 2027
                 yield f"{who}:{b['title' if who == 'aa' else 'url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:120] + ('…' if len(b['sub']) > 120 else '')}"
+                                                                + ("" if re.search(r"one[- ]way|return|round[- ]trip", f"{b['title']} {b['sub']}", re.I) else f"\n↔️ One way or return: check on {PROMO_BRANDS[who][1]}")
                                                                 + code_note(b) + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
                                                                 + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated." + th_seen(b["last"], PROMO_BRANDS[who][1])), b["img"]
     if wanted:
@@ -3048,7 +3075,7 @@ def th_judge(s, text):
 
 def th_draft(s, force=False, hour=None):
     """Collect up to 3 deals, let the AI score them, keep the best. From the button: all of them, as suggestions.
-    By itself: one a day, in the daytime; what the AI turns down is kept as "held". Returns the best passed one's id, or None."""
+    By itself: in the daytime, while there is room today (th_full); what the AI turns down is kept as "held". Returns the best passed one's id, or None."""
     today = date.today().isoformat()
     if not force and (not th_settings(s)["token"] or not s.get("gemini_key") or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21):
         return None
@@ -3056,25 +3083,28 @@ def th_draft(s, force=False, hour=None):
         return None  # already looking
     try:
         st = read_json(TH_FILE, {})
-        if not force and (st.get("drafted") == today or any(d.get("posted", "")[:10] == today for d in st.get("drafts", {}).values())):
-            return None
+        if not force and (th_full(st, th_settings(s)) or (st.get("drafted") == today and not th_settings(s)["auto_post"])):
+            return None  # the day is full, or autopilot is off and today's draft already waits for you
         hunt = [] if force or st.get("scanned") != today else None  # the fare hunt costs searches: once a day
         recent = (date.today() - timedelta(days=14)).isoformat()  # the same route again after 2 weeks; a promo after 60 days at the earliest
         # an old draft nobody posted may come back with a fresh price, unless Threads may have published it, or refused it lately
-        used = {d["src"] for d in st.get("drafts", {}).values()
+        def then(d):  # the price it had, when it's over and done: a clearly lower one may come back
+            return th_price(d["text"]) if d["status"] in ("posted", "skipped") and d["src"].startswith(("fare:", "want:")) else 0
+        drafts = sorted(st.get("drafts", {}).items())
+        used = {d["src"]: then(d) for _, d in drafts
                 if (d["status"] != "draft" or d["made"][:10] == today or d.get("tried") or (d.get("container") and "ai" not in d) or (d.get("error") and d["made"] >= (date.today() - timedelta(days=3)).isoformat()))
                 and (not d["src"].startswith(("fare:", "want:")) or d["made"] >= recent)}
-        used |= {d["src"].split(":")[1] for d in st.get("drafts", {}).values()  # a posted route, whichever way it was found
+        used |= {d["src"].split(":")[1]: then(d) for _, d in drafts  # a posted route, whichever way it was found
                  if d["status"] == "posted" and d["src"].startswith(("fare:", "want:")) and d["made"] >= recent}
         picks, pend, asked = [], st.get("pending") or {}, None  # pending: found today, but Gemini couldn't check it yet
         sources = itertools.chain([pend["deal"]] if pend.get("day") == today else [], th_sources(s, used, hunt, force or th_settings(s)["want_auto"]))
-        for src, place_name, fare, img in itertools.islice((x for x in sources if not {x[0], x[0].split(":")[1]} & used), 3):
-            used.add(src)  # shared with the sources: the same route isn't searched or offered twice
+        for src, place_name, fare, img in itertools.islice((x for x in sources if not th_blocked(used, x[0], th_price(x[2]) if x[0].startswith(("fare:", "want:")) else 0)), 3):
+            used[src] = 0  # shared with the sources: the same route isn't searched or offered twice
             text = th_write(s, place_name, fare)
             ai = th_judge(s, text)
             if ai and not ai["ok"] and (plain := th_write(s, place_name, fare, opening=False)) != text:
                 text, ai = plain, th_judge(s, plain)  # maybe only Gemini's own opening line was bad: the deal alone gets a second look
-            picks.append({"src": src, "text": text, "img": img, "ai": ai})
+            picks.append({"src": src, "text": text, "img": img, "ai": ai, "deal": [src, place_name, fare, img]})
             if not ai and not force:
                 if src.startswith("fare:") and (hunt or pend.get("deal", [""])[0] == src):  # paid for: kept. Free ones come back with today's price
                     asked = {"day": today, "deal": [src, place_name, fare, img]}
@@ -3082,6 +3112,8 @@ def th_draft(s, force=False, hour=None):
         unchecked = sum(not x["ai"] for x in picks)
         picks.sort(key=lambda x: x["ai"]["score"] if x["ai"] else 0, reverse=True)
         passed = [x for x in picks if x["ai"] and x["ai"]["ok"]]
+        if not force and not asked:  # a good fare that has to wait its turn today: its search is already paid
+            asked = next(({"day": today, "deal": x["deal"]} for x in passed[1:] if x["src"].startswith("fare:")), None)
         keep = picks if force else passed[:1] + [x for x in picks if x["ai"] and not x["ai"]["ok"]]  # other good ones: another day
         with _th_lock:
             st = read_json(TH_FILE, {})
@@ -3149,9 +3181,8 @@ def th_post(s, did, auto=False):
         d = st.get("drafts", {}).get(did)
         if not d or d["status"] not in ("draft", "held") or time.time() - d.get("posting", 0) < 600:
             return
-        if auto and any(x.get("posted", "")[:10] == date.today().isoformat() or time.time() - x.get("posting", 0) < 600
-                        or (x.get("tried") and x["made"][:10] == date.today().isoformat()) for k, x in st["drafts"].items() if k != did):
-            return  # you posted one while it was looking: still one a day
+        if auto and (th_full(st, th_settings(s), did) or any(time.time() - x.get("posting", 0) < 600 for k, x in st["drafts"].items() if k != did)):
+            return  # you posted one while it was looking
         if not auto and any(time.time() - x.get("posting", 0) < 600 for x in st["drafts"].values()):
             d["error"] = "Another post is going out now. Try again in a few minutes."
             return write_json(TH_FILE, st)
@@ -3242,7 +3273,7 @@ def threads_html(s):
     week = (date.today() - timedelta(days=6)).isoformat()
     cards = [("Threads account", "@" + cfg["user"] if cfg["token"] else "Not connected", "key renewed " + cfg["renewed"] if cfg["token"] else "add the key in Settings", "good" if cfg["token"] else "warn"),
              ("AI autopilot", "On" if cfg["auto_post"] else "Off", f"posts at {cfg['min_score']}/10 or better" if cfg["auto_post"] else "drafts wait for you", "good" if cfg["auto_post"] else ""),
-             ("Posted", sum(d["posted"][:10] >= week for d in posted), "last 7 days, at most 1 a day", ""),
+             ("Posted", sum(d["posted"][:10] >= week for d in posted), f"last 7 days, at most {cfg['max_day']} a day", ""),
              ("Sales on now", len(aa_live_sales()) + len(mh_live()), "AirAsia and Malaysia Airlines", "")]
     out = ['<div class="kpis">' + "".join(f'<div class="kpi {tone}"><span class="kl">{esc(k)}</span><b class="kv">{esc(v)}</b><small>{esc(sub)}</small></div>'
                                           for k, v, sub, tone in cards) + "</div>"]
@@ -3254,7 +3285,7 @@ def threads_html(s):
     out.append(f"""<div class="bar"><div><b>Last look:</b> {esc(st.get('looked', 'not yet'))}{' · ' + esc(st['result']) if st.get('result') else ''}</div>
 <form method="post" action="/threads/draft"><button>Suggest posts now</button></form></div>
 <p class="hint">Up to 3 suggestions, scored by the AI. Takes about a minute, then refresh. Uses up to 4 SerpApi searches.
-{"You don't have to press Post: if nothing was posted today, the best one goes out by itself within about an hour (10 am to 9 pm). Press Skip if you don't want it." if cfg["auto_post"] else "Nothing is posted until you press Post, because the AI autopilot is off in the Settings tab."}</p>""")
+{"You don't have to press Post: the best one goes out by itself within about an hour (10 am to 9 pm, 2 hours after the last post, at most " + str(cfg["max_day"]) + " a day). Press Skip if you don't want it." if cfg["auto_post"] else "Nothing is posted until you press Post, because the AI autopilot is off in the Settings tab."}</p>""")
 
     def card(k, d):
         tone, words = th_state(d)
@@ -3275,8 +3306,8 @@ def threads_html(s):
                    '<button class="ghost" name="do" value="skip">Skip</button></div>') + "</div></form>")
     now = [(k, d) for k, d in items if d["made"][:10] == today]  # a price from another day can't be posted
     waiting, held = [x for x in now if x[1]["status"] == "draft"], [x for x in now if x[1]["status"] == "held"]
-    sent = any(d["posted"][:10] == today for d in posted)
-    out.append("<h3>Waiting</h3>" + ('<p class="hint">Today\'s post is already out, so these won\'t go by themselves today. Tomorrow the bot checks the prices again.</p>' if waiting and sent and cfg["auto_post"] else "") + ("".join(card(k, d) for k, d in waiting) or '<p class="empty">Nothing waiting today.</p>'))
+    sent = sum(d["posted"][:10] == today for d in posted) >= cfg["max_day"]
+    out.append("<h3>Waiting</h3>" + ('<p class="hint">Today\'s posts are all out, so these won\'t go by themselves today. Tomorrow the bot checks the prices again.</p>' if waiting and sent and cfg["auto_post"] else "") + ("".join(card(k, d) for k, d in waiting) or '<p class="empty">Nothing waiting today.</p>'))
     if held:
         out.append(f'<details class="folder"><summary>Held back by the AI today <span class="count">{len(held)}</span></summary>'
                    + "".join(card(k, d) for k, d in held) + "</details>")
@@ -3290,27 +3321,43 @@ def threads_html(s):
 
 def wanted_html(s):
     """Promos & Threads, second tab: what customers search for, and the cheapest day the bot found for it."""
-    done, esc = read_json(TH_FILE, {}).get("wanted", {}), lambda v: html.escape(str(v), quote=True)
-    cfg, rows = th_settings(s), ""
+    st, esc = read_json(TH_FILE, {}), lambda v: html.escape(str(v), quote=True)
+    done, cfg, rows = st.get("wanted", {}), th_settings(s), ""
+    made = {d["src"]: d for _, d in sorted(st.get("drafts", {}).items())}  # the newest one of each trip
+
+    def fate(k, origin, r):
+        """(tone, words): what happens with this trip."""
+        d = made.get("want:" + k) or {}
+        again = not d or 0 < r["price"] <= TH_AGAIN * th_price(d["text"]) or d["made"] < (date.today() - timedelta(days=14)).isoformat()
+        if not again and d["status"] == "posted":
+            return "good", f"Posted {nice_date(d['posted'][:10])[4:-5]}"
+        if not r["ok"]:
+            return "", "Normal price, no post"
+        if origin not in _MY_AIRPORTS:
+            return "good", "Good price, not from Malaysia"
+        if not again and d["status"] in ("skipped", "held"):
+            return "", "You skipped it" if d["status"] == "skipped" else "AI held it back"
+        return "good", "Will post by itself" if cfg["auto_post"] and on else "Worth a post"
     on, account = cfg["want_auto"], f"Threads account <b>@{esc(cfg['user'])}</b>" if cfg["token"] else "Threads (not connected yet: see the Settings tab)"
     account += f", topic <b>{esc(cfg['topic'])}</b>" if cfg["topic"] else ""
     where = (f"Off: the bot doesn't check or post these trips by itself. The buttons below still work." if not on else
-             f"Good deals are posted to your {account}, at most one post a day in total." if cfg["auto_post"] else
+             f"Good deals are posted to your {account}, at most {cfg['max_day']} a day in total, 2 hours apart." if cfg["auto_post"] else
              "Good deals wait in the Posts tab, because the AI autopilot is off in the Settings tab.")
     top = (f'<div class="bar"><div><span class="chip {"good" if on else ""}">Auto is {"ON" if on else "OFF"}</span> {where}</div>'
            f'<form method="post" action="/threads/want-auto"><input type="hidden" name="on" value="{"0" if on else "1"}">'
            f'<button{" class=ghost" if on else ""}>Turn auto {"off" if on else "on"}</button></form></div>')
+    small = lambda at: f"{nice_date(at[:10])[4:-5]}, {at[11:]}" if at else "-"
     for origin, dest, ym, n in th_wants(s)[:15]:
         k = f"{origin}-{dest}:{ym}"
         r = done.get(k) or {}
-        found = (f'<b>{esc(nice_date(r["out"]))}</b><br><small>{esc(r["airline"])}{" · " + esc(r["note"]) if r["note"] else ""}</small></td><td class="n"><b>RM{r["price"]:,}</b></td><td class="n">RM{r["usual"]:,}</td>'
-                 f'<td><span class="chip {"good" if r["ok"] else ""}">{"Normal price" if not r["ok"] else "Worth a post" if origin in _MY_AIRPORTS else "Good price"}</span>' if r.get("price") else
+        found = (f'<b>{esc(nice_date(r["out"]))}</b><br><small>{esc(r["airline"])}{" · " + esc(r["note"]) if r["note"] else ""}</small></td><td class="n"><b>RM{r["price"]:,}</b><br><small class="nb">one way</small></td><td class="n">RM{r["usual"]:,}</td>'
+                 f'<td><span class="chip {fate(k, origin, r)[0]}">{fate(k, origin, r)[1]}</span>' if r.get("price") else
                  f'<small>{esc(r.get("note") or "not checked yet")}</small></td><td class="n">-</td><td class="n">-</td><td>')
-        rows += (f'<tr><td><b>{esc(city_name(origin))} → {esc(city_name(dest))}</b></td><td class="nb">{date.fromisoformat(ym + "-01"):%B %Y}</td><td class="n">{n}</td>'
-                 f'<td>{found}</td><td class="nb"><small>{esc(r.get("at", "-"))}</small></td><td><form method="post" action="/threads/want"><input type="hidden" name="key" value="{esc(k)}">'
-                 f'<button class="small" aria-label="Find the cheapest day, {esc(city_name(dest))}, {ym}">Find cheapest day</button></form></td></tr>')
-    return top + ('<div class="scroll"><table><tr><th>Trip</th><th>Month</th><th class="n">Searches</th><th>Cheapest day</th><th class="n">Price, one way</th>'
-            f'<th class="n">Most days</th><th></th><th>Checked</th><th></th></tr>{rows}</table></div>' if rows else
+        rows += (f'<tr><td><b>{esc(city_name(origin))} → {esc(city_name(dest))}</b><br><small class="nb">{date.fromisoformat(ym + "-01"):%B %Y}</small></td><td class="n">{n}</td>'
+                 f'<td>{found}</td><td class="nb"><small>{small(r.get("at", ""))}</small><form method="post" action="/threads/want" style="margin-top:6px"><input type="hidden" name="key" value="{esc(k)}">'
+                 f'<button class="small nb" aria-label="Find the cheapest day, {esc(city_name(dest))}, {ym}">Check now</button></form></td></tr>')
+    return top + ('<div class="scroll"><table><tr><th>Trip</th><th class="n">Searches</th><th>Cheapest day</th><th class="n">Price</th>'
+            f'<th class="n">Most days</th><th>What happens</th><th>Checked</th></tr>{rows}</table></div>' if rows else
             '<p class="empty">Nobody searched a trip in the last 30 days. Trips show up here as customers search.</p>')
 
 
@@ -3324,7 +3371,8 @@ def promo_settings_html(s):
                      ((6, "Relaxed: 6/10 or better"), (7, "Normal: 7/10 or better"), (8, "Strict: 8/10 or better"), (9, "Very strict: 9/10 or better")))
     return f"""<form method="post" action="/promos/settings">
 <fieldset><legend>Threads and the AI</legend><div class="fields">
-{box("auto_post", th["auto_post"], "AI autopilot: post good deals by itself", "At most one a day, 10 am to 9 pm. If the AI says no, or can't check, nothing is posted. Off: drafts wait for you.")}
+{box("auto_post", th["auto_post"], "AI autopilot: post good deals by itself", "Whenever it finds something worth it, 10 am to 9 pm, at least 2 hours apart. If the AI says no, or can't check, nothing is posted. Off: drafts wait for you.")}
+<div class="f"><label for="pmd">Posts a day, at most</label><input id="pmd" name="max_day" type="number" min="1" max="10" value="{th['max_day']}"><small>Posts you make yourself count too. The same route comes back within 2 weeks only if it got at least 10% cheaper.</small></div>
 <div class="f"><label for="ps">How strict the AI is</label><select id="ps" name="min_score">{strict}</select></div>
 <div class="f"><label for="pch">A fare must be this much below usual (%)</label><input id="pch" name="cheap_pct" type="number" min="10" max="60" value="{th['cheap_pct']}"></div>
 <div class="f"><label for="tpc">Where to post: topic on Threads</label><input id="tpc" name="topic" list="topics" maxlength="50" value="{esc(th['topic'])}" placeholder="No topic">
@@ -5611,7 +5659,7 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 <div class="tabs"><a href="#posts">Posts</a><a href="#wanted">What people want</a><a href="#codes">Promo codes</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
 <div class="panel" id="posts">{threads_html}</div>
 <div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched in the last 30 days (no names, your own chat isn't counted). With auto on, once a day the bot finds the cheapest day
-for the next one on the list that leaves from Malaysia, and can post it. "Find cheapest day" does it now: 2 SerpApi searches, refresh after a few seconds. Then "Suggest posts now" can turn a good one into a post.</p>{wanted_html}</div>
+for the next one on the list that leaves from Malaysia, and can post it. All prices are one way. "Check now" looks again right away (2 SerpApi searches, refresh after a few seconds); a good one is then posted by itself. It also brings back a trip you skipped.</p>{wanted_html}</div>
 <div class="panel" id="codes"><h2>Promo codes</h2><p class="hint">Found on airasia.com and malaysiaairlines.com, with their conditions. Customers see the live ones when they say "promo code", ask for deals, or when a code makes
 a flight in their results cheaper. The bot can't try a code: that only happens on the payment page, and AirAsia doesn't allow bots in its booking pages. If you try one, press Works or Doesn't work. One that doesn't work is hidden from customers.</p>{codes_html}</div>
 <div class="panel" id="airasia"><h2>AirAsia watch</h2><p class="hint">Sale banners and route prices from airasia.com's public pages. New flight sales go to Telegram customers who said yes.</p>{aa_html}</div>
@@ -5619,7 +5667,7 @@ a flight in their results cheaper. The bot can't try a code: that only happens o
 <div class="panel" id="promo-settings"><h2>All promo settings</h2>{promo_saved}
 <p class="hint">How a post gets made:</p>
 <ol class="steps"><li><b>1. Watch</b> sales, promo fares and the trips customers search for</li><li><b>2. Price check</b> against the usual price</li>
-<li><b>3. AI filter</b> scores the post and stops weak ones</li><li><b>4. Post</b> the best one, at most one a day</li></ol>{promo_settings_html}</div></section>
+<li><b>3. AI filter</b> scores the post and stops weak ones</li><li><b>4. Post</b> the best one, whenever it's worth it</li></ol>{promo_settings_html}</div></section>
 </div>
 <div class="view" data-title="Customers">
 <section id="customers" class="full"><h2>Customers</h2>
@@ -6494,7 +6542,7 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/promos/settings":  # Threads, AirAsia and Malaysia Airlines in one form
             num = lambda k, lo, hi, old: min(max(int(form[k]), lo), hi) if re.fullmatch(r"[0-9]{1,4}", form.get(k, "")) else old
             th, aa, mh = th_settings(s), aa_settings(s), mh_settings(s)
-            th.update(auto_post=form.get("auto_post") == "on", topic=th_topic(form.get("topic", "")), min_score=num("min_score", 1, 10, th["min_score"]),
+            th.update(auto_post=form.get("auto_post") == "on", topic=th_topic(form.get("topic", "")), min_score=num("min_score", 1, 10, th["min_score"]), max_day=num("max_day", 1, 10, th["max_day"]),
                       cheap_pct=num("cheap_pct", 10, 60, th["cheap_pct"]))
             aa.update({k: form.get("aa_" + k) == "on" for k in ("on", "auto_send", "alert_routes")},
                       every_hours=num("aa_every_hours", 3, 24, aa["every_hours"]), drop_pct=num("aa_drop_pct", 5, 70, aa["drop_pct"]),
@@ -6557,6 +6605,11 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/threads/want":
             pick = next((x[:3] for x in th_wants(s) if f"{x[0]}-{x[1]}:{x[2]}" == form.get("key")), None)
             if pick:
+                with _th_lock:  # you want this one after all: forget that you skipped it
+                    st = read_json(TH_FILE, {})
+                    for d in [k for k, d in st.get("drafts", {}).items() if d["src"] == "want:" + form["key"] and d.get("status") == "skipped"]:
+                        del st["drafts"][d]
+                        write_json(TH_FILE, st)
                 threading.Thread(target=th_cheapest, args=(s, *pick), daemon=True).start()
             return self.go("/#wanted")
         if self.path == "/threads/act":

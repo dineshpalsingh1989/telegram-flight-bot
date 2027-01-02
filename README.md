@@ -262,13 +262,13 @@ Every 6 hours (dashboard setting) the bot reads the promo list behind malaysiaai
 
 ## Promos & Threads
 
-One dashboard page with the tabs Posts, What people want, Promo codes, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts at most
-once a day (10 am to 9 pm), and only a real deal. No deal, no post.
+One dashboard page with the tabs Posts, What people want, Promo codes, AirAsia, Malaysia Airlines and Settings (one form for everything). The bot posts
+whenever it finds a real deal, 10 am to 9 pm, at least 2 hours apart, at most 3 a day (a setting, 1 to 10; your own posts count). No deal, no post.
 
 - **What counts:** an AirAsia route far enough below its usual price (20%, adjustable from 10 to 60%); a promo fare from KL or
   Penang that far below that month's usual fare (Travelpayouts) and still that cheap on Google Flights (the automatic look uses at
   most 2 SerpApi searches a day, none when searches run low); or an airline promo with a price in it, seen in the last 26 hours.
-  The same route isn't posted again for 2 weeks.
+  The same route comes back within 2 weeks only if it got at least 10% cheaper. Every fare says "one way"; a sale that doesn't say tells people to check.
 - **What people want:** the trips customers searched in the last 30 days, by month (no names, the owner not counted). Once a day
   the bot takes the most wanted trip it hasn't checked this week, reads the prices of the whole month, confirms the cheapest day
   live, and can post "Cheapest day in June: KL → Tokyo". 2 more SerpApi searches a day, every 3 days below 100 left, none below 30.
@@ -278,8 +278,8 @@ once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
   Each post says where the price was seen (Google Flights, airasia.com...), and the dashboard links to the same search on Google Flights.
 - "AI autopilot" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
-- **Suggest posts now** makes up to 3 drafts. On autopilot the best one the AI passed goes out by itself within about an hour, if nothing
-  was posted that day; Skip stops it, and a text you edited waits for you. If you post one yourself, the autopilot doesn't add another that day.
+- **Suggest posts now** makes up to 3 drafts. On autopilot the best one the AI passed goes out by itself within about an hour, if the
+  day has room; Skip stops it, and a text you edited waits for you.
 - **Topic:** posts go under one Threads topic (default `travelthreads`), set in the Settings tab and changeable on each draft.
 - Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a photo of the place
   (`photos.json`: Wikimedia Commons photos, each picked by eye, with the photographer's name added under the post), or else the airline's
