@@ -2336,6 +2336,14 @@ app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "want:KUL-NRT:2099-06"}}})
 with mock.patch.object(app, "th_draft", return_value="1"), mock.patch.object(app, "load_settings", return_value=off), mock.patch.object(app, "th_post") as posted:
     app.th_tick(s_th)
 assert not posted.called, "switched off while it was looking"
+# where the price came from: named in the post, and one tap to check it
+assert app.th_seen("2027-01-02 19:33", "Google Flights") == "\n🕒 Seen 2 Jan on Google Flights"
+link_ = app.th_source({"src": "want:KUL-PDG:2027-01", "text": "🔥 RM139 one way on Fri 15 Jan 2027\n🕒 Seen 2 Jan on Google Flights"})
+assert "from+KUL+to+PDG+on+2027-01-15+one+way" in link_ and "curr=MYR" in link_, link_
+assert [app.th_source(x) for x in ({"src": "aa:sale", "text": "15 Jan 2027"}, {"src": "fare:KUL-BKK", "text": "no date"}, {"src": "fare:KUL-BKK", "text": "99 Jan 2027"})] == [""] * 3
+app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "want:KUL-PDG:2027-01", "text": "Fri 15 Jan 2027", "img": "", "made": app.date.today().isoformat() + " 11:00", "status": "draft", "ai": v(9)},
+    "2": {"src": "want:KUL-PDG:2027-01", "text": "Fri 15 Jan 2027", "img": "", "made": app.date.today().isoformat() + " 11:00", "status": "posted", "posted": "2027-01-02 20:00", "ai": None}}})
+assert "Check this price on Google Flights" in app.threads_html(s_th) and ">Check price</a>" in app.threads_html(s_th)
 # the picture fits the post: the place, else the airline's plane, else a poster; the photographer is named
 assert all(x["url"].startswith("https://") and "?" not in x["url"] and x["credit"].startswith("📷") for x in app.TH_PHOTOS.values()) and len(app.TH_PHOTOS) > 50
 assert "TanahLot" in app.th_photo("want:KUL-DPS:2027-01", "AirAsia")["url"] and app.th_photo("fare:KUL-NRT", "") == app.TH_PHOTOS["HND"]

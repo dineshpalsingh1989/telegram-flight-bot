@@ -276,6 +276,7 @@ once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 - **AI filter:** Gemini scores up to 3 deals from 1 to 10 with a reason. Only the best one is posted, and only at 7 or more
   (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
+  Each post says where the price was seen (Google Flights, airasia.com...), and the dashboard links to the same search on Google Flights.
 - "AI autopilot" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
 - **Suggest posts now** makes up to 3 drafts. On autopilot the best one the AI passed goes out by itself within about an hour, if nothing
   was posted that day; Skip stops it, and a text you edited waits for you. If you post one yourself, the autopilot doesn't add another that day.

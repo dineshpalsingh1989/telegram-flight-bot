@@ -2894,7 +2894,7 @@ def th_fares(s, used, hunt=None):
             if price and price <= usual * th_cheap(s) and level != "high":
                 yield key, city_name(o["dest"]), (
                     f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way\n"
-                    f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}" + th_seen(date.today().isoformat())), ""
+                    f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}" + th_seen(date.today().isoformat(), "Google Flights")), ""
 
 
 def th_wants(s):
@@ -2948,7 +2948,7 @@ def th_wanted(s, used, hunt=None):
         return f"want:{origin}-{dest}:{ym}", city_name(dest), (
             f"🗓️ Cheapest day in {date.fromisoformat(ym + '-01'):%B}: {city_name(origin)} → {city_name(dest)}\n"
             f"🔥 RM{r['price']:,} one way on {nice_date(r['out'])}\n✈️ {r['airline']}\n"
-            f"📉 Most days that month: about RM{r['usual']:,}" + th_seen(r["at"])), ""
+            f"📉 Most days that month: about RM{r['usual']:,}" + th_seen(r["at"], "Google Flights")), ""
     due = []
     for origin, dest, ym, _ in th_wants(s):
         r = done.get(f"{origin}-{dest}:{ym}") or {}
@@ -2970,9 +2970,23 @@ def th_wanted(s, used, hunt=None):
             yield post(*trip, r)
 
 
-def th_seen(iso):
+def th_seen(iso, where):
+    """When and where the price was read."""
     d = date.fromisoformat(iso[:10])
-    return f"\n🕒 Seen {d.day} {d:%b}"
+    return f"\n🕒 Seen {d.day} {d:%b} on {where}"
+
+
+def th_source(d):
+    """The same search on Google Flights, for you to check a post's price; "" for sales and AirAsia's own fares (no date)."""
+    route, day = re.match(r"(?:fare|want):([A-Z]{3})-([A-Z]{3})", d["src"]), re.search(r"\b\d{1,2} [A-Z][a-z]{2} 20\d\d\b", d["text"])
+    if not route or not day:
+        return ""
+    try:
+        out = datetime.strptime(day[0], "%d %b %Y").date()
+    except ValueError:  # you edited the date into something else
+        return ""
+    return "https://www.google.com/travel/flights?" + urllib.parse.urlencode(
+        {"q": f"Flights from {route[1]} to {route[2]} on {out} one way", "curr": "MYR", "hl": "en"})
 
 
 def th_sources(s, used, hunt, wanted=True):
@@ -2984,7 +2998,7 @@ def th_sources(s, used, hunt, wanted=True):
             a, b = route.split("-")
             cur = r["cur"].replace("MYR", "RM")
             yield f"fare:{route}", city_name(b), (f"🔥 {city_name(a)} → {city_name(b)} from {cur}{r['price']:,.0f}\n"
-                                                  f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}" + th_seen(r["checked"])), ""
+                                                  f"✈️ AirAsia's own lowest fare\n📉 Usually about {cur}{r['usual']:,.0f}" + th_seen(r["checked"], "airasia.com")), ""
     fresh = (datetime.now() - timedelta(hours=26)).strftime("%Y-%m-%d %H:%M")  # a watcher that's off or blocked can't tell if a sale ended
     for who, live in (("aa", aa_live_sales()), ("mh", mh_live())):
         for b in reversed(live):
@@ -2993,7 +3007,7 @@ def th_sources(s, used, hunt, wanted=True):
                     continue  # posted under its page's address, before 3 Jan 2027
                 yield f"{who}:{b['title' if who == 'aa' else 'url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:120] + ('…' if len(b['sub']) > 120 else '')}"
                                                                 + code_note(b) + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
-                                                                + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated." + th_seen(b["last"])), b["img"]
+                                                                + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated." + th_seen(b["last"], PROMO_BRANDS[who][1])), b["img"]
     if wanted:
         yield from th_wanted(s, used, hunt)
     if hunt is not None:
@@ -3253,6 +3267,7 @@ def threads_html(s):
                 + (f'<div class="err" role="alert">Not posted: {esc(d["error"])}</div>' if d.get("error") else "")
                 + f'<div class="f"><label for="tt{k}">Post text <span class="count">{th_len(th_text(d))} of {TH_LIMIT} characters</span></label>'
                 f'<textarea id="tt{k}" name="text" rows="9">{esc(d["text"])}</textarea></div>'
+                + (f'<p class="hint"><a href="{esc(th_source(d))}" target="_blank" rel="noopener">Check this price on Google Flights</a></p>' if th_source(d) else "") +
                 f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select>{credit}</div>'
                 f'<div class="f"><label for="to{k}">Topic on Threads</label><input id="to{k}" name="topic" list="topics" maxlength="50" value="{esc(d.get("topic", ""))}" placeholder="No topic"></div>'
                 + ('<p class="hint">⏳ Posting now. Refresh in a minute.</p>' if time.time() - d.get("posting", 0) < 600 else
@@ -3268,6 +3283,7 @@ def threads_html(s):
     out.append("<h3>Posted</h3>" + ('<div class="scroll"><table><tr><th>When</th><th>Post</th><th>AI score</th><th></th></tr>' + "".join(
         f'<tr><td class="nb">{esc(d["posted"])}</td><td>{esc(d["text"][:140])}</td><td class="nb">{esc(str(d["ai"]["score"]) + "/10" if d.get("ai") else "-")}</td><td>'
         + (f'<a href="{esc(d["link"])}" target="_blank" rel="noopener">Open</a>' if d.get("link", "").startswith("https://") else "")
+        + (f' · <a href="{esc(th_source(d))}" target="_blank" rel="noopener">Check price</a>' if th_source(d) else "")
         + "</td></tr>" for d in posted[:10]) + "</table></div>" if posted else '<p class="empty">No posts yet.</p>'))
     return "".join(out)
 
