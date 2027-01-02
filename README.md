@@ -272,11 +272,13 @@ once a day (10 am to 9 pm), and only a real deal. No deal, no post.
 - **What people want:** the trips customers searched in the last 30 days, by month (no names, the owner not counted). Once a day
   the bot takes the most wanted trip it hasn't checked this week, reads the prices of the whole month, confirms the cheapest day
   live, and can post "Cheapest day in June: KL → Tokyo". 2 more SerpApi searches a day, every 3 days below 100 left, none below 30.
+  **Turn auto off** on that tab stops the daily check and its posts; the buttons keep working.
 - **AI filter:** Gemini scores up to 3 deals from 1 to 10 with a reason. Only the best one is posted, and only at 7 or more
   (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
 - "AI autopilot" is on once connected. Off: drafts wait for you to edit and press **Post to Threads**, or Skip.
 - **Suggest posts now** makes up to 3 drafts. If you post one yourself, the autopilot doesn't add another that day.
+- **Topic:** posts go under one Threads topic (default `travelthreads`), set in the Settings tab and changeable on each draft.
 - Pictures: a sale gets the airline's own sale picture (their public link), a fare gets a poster from `assets/brand/`.
 - To connect: make an app with the Threads API on developers.facebook.com, add your account as a Threads Tester, add
   `threads_content_publish`, make a key in User Token Generator and paste it in the Settings tab. The app secret isn't needed.

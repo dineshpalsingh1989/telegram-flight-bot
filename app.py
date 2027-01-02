@@ -2739,6 +2739,7 @@ TH_PICS = "https://raw.githubusercontent.com/dineshpalsingh1989/telegram-flight-
 TH_POSTERS = {"can-do.png": "What I can do", "new-features.png": "New features", "whats-new.png": "What's new",
               "update-dec.png": "December update", "threads-post.png": "First poster", "": "No picture"}
 TH_ROTATE = ("can-do.png", "new-features.png", "whats-new.png")  # for fares, which have no picture of their own
+TH_TOPICS = ("travelthreads", "cheapflights", "traveldeals", "Malaysia travel", "AirAsia", "budget travel", "cuti cuti Malaysia", "travel tips")  # ideas, not ranked
 TH_LIMIT = 500
 TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
 TH_ORIGINS = ("KUL", "PEN")
@@ -2768,7 +2769,12 @@ class PostCheck(BaseModel):
 
 
 def th_settings(s):
-    return {"token": "", "user": "", "renewed": "", "auto_post": True, "min_score": 7, "cheap_pct": 20, **(s.get("threads") or {})}
+    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, **(s.get("threads") or {})}
+
+
+def th_topic(text):
+    """A Threads topic as Meta takes it: one per post, no #, full stop or &, 50 characters at most."""
+    return re.sub(r"[.&#\s]+", " ", text).strip()[:50].strip()
 
 
 def th_cheap(s):
@@ -2946,7 +2952,7 @@ def th_seen(iso):
     return f"\n🕒 Seen {d.day} {d:%b}"
 
 
-def th_sources(s, used, hunt):
+def th_sources(s, used, hunt, wanted=True):
     """What's worth a post, best first: (key, place, fare lines, the sale's own picture). No price = not worth a post.
     hunt: a list (marked when a paid search starts), or None: free sources only."""
     for route, r in read_json(AA_FILE, {}).get("routes", {}).items():
@@ -2965,7 +2971,8 @@ def th_sources(s, used, hunt):
                 yield f"{who}:{b['title' if who == 'aa' else 'url'].lower()}", b["title"], (f"🔥 {PROMO_BRANDS[who][0]}: {b['title']}\n{b['sub'][:120] + ('…' if len(b['sub']) > 120 else '')}"
                                                                 + (f"\n⏰ Ends {b['ends']}" if b.get("ends") else "")
                                                                 + f"\nOffer by {PROMO_BRANDS[who][0]}, we're not affiliated." + th_seen(b["last"])), b["img"]
-    yield from th_wanted(s, used, hunt)
+    if wanted:
+        yield from th_wanted(s, used, hunt)
     if hunt is not None:
         yield from th_fares(s, used, hunt)
 
@@ -3023,7 +3030,7 @@ def th_draft(s, force=False, hour=None):
         used |= {d["src"].split(":")[1] for d in st.get("drafts", {}).values()  # a posted route, whichever way it was found
                  if d["status"] == "posted" and d["src"].startswith(("fare:", "want:")) and d["made"] >= recent}
         picks, pend, asked = [], st.get("pending") or {}, None  # pending: found today, but Gemini couldn't check it yet
-        sources = itertools.chain([pend["deal"]] if pend.get("day") == today else [], th_sources(s, used, hunt))
+        sources = itertools.chain([pend["deal"]] if pend.get("day") == today else [], th_sources(s, used, hunt, force or th_settings(s)["want_auto"]))
         for src, place_name, fare, img in itertools.islice((x for x in sources if not {x[0], x[0].split(":")[1]} & used), 3):
             used.add(src)  # shared with the sources: the same route isn't searched or offered twice
             text = th_write(s, place_name, fare)
@@ -3053,7 +3060,7 @@ def th_draft(s, force=False, hour=None):
             for i, x in enumerate(keep):
                 k = f"{base + len(keep) - i}"  # the best one is the newest, so it shows first
                 banner = x["img"] if x["img"].startswith("https://") else ""
-                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner,
+                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner, "topic": th_settings(s)["topic"],
                              "img": banner or TH_ROTATE[len(drafts) % len(TH_ROTATE)], "made": time.strftime("%Y-%m-%d %H:%M"),
                              "status": "held" if x["ai"] and not x["ai"]["ok"] else "draft"}
                 if passed and x is passed[0]:
@@ -3108,6 +3115,8 @@ def th_post(s, did, auto=False):
         state = _th_call(f"v1.0/{box}", token, fields="status,error_message") if box else {}
         if state.get("status") not in ("IN_PROGRESS", "FINISHED", "PUBLISHED"):
             pic = dict(media_type="IMAGE", image_url=th_pic(d["img"])) if d["img"] else dict(media_type="TEXT")
+            if d.get("topic"):
+                pic["topic_tag"] = d["topic"]
             box, state = _th_call("v1.0/me/threads", token, post=True, text=d["text"], **pic)["id"], {}
             _th_update(did, container=box)
         for wait in (5, 10, 15, 30, 60, 60):
@@ -3140,6 +3149,8 @@ def th_tick(s):
     th_renew(s)
     did = th_draft(s)
     now = load_settings()  # looking takes minutes: you may have switched it off, or changed the key
+    if did and not th_settings(now)["want_auto"] and read_json(TH_FILE, {})["drafts"][did]["src"].startswith("want:"):
+        return  # "What people want" was switched off meanwhile: the draft waits
     if did and th_settings(s)["auto_post"] and th_settings(now)["auto_post"]:
         th_post(now, did, auto=True)
 
@@ -3184,6 +3195,7 @@ These drafts wait for you: the autopilot won't post them, and it won't search fo
                 + f'<div class="f"><label for="tt{k}">Post text <span class="count">{th_len(d["text"])} of {TH_LIMIT} characters</span></label>'
                 f'<textarea id="tt{k}" name="text" rows="9">{esc(d["text"])}</textarea></div>'
                 f'<div class="f"><label for="ti{k}">Picture</label><select id="ti{k}" name="img">{pics}</select></div>'
+                f'<div class="f"><label for="to{k}">Topic on Threads</label><input id="to{k}" name="topic" list="topics" maxlength="50" value="{esc(d.get("topic", ""))}" placeholder="No topic"></div>'
                 + ('<p class="hint">⏳ Posting now. Refresh in a minute.</p>' if time.time() - d.get("posting", 0) < 600 else
                    '<div class="acts"><button name="do" value="post">Post to Threads</button><button class="ghost" name="do" value="save">Save changes</button>'
                    '<button class="ghost" name="do" value="skip">Skip</button></div>') + "</div></form>")
@@ -3203,7 +3215,15 @@ These drafts wait for you: the autopilot won't post them, and it won't search fo
 def wanted_html(s):
     """Promos & Threads, second tab: what customers search for, and the cheapest day the bot found for it."""
     done, esc = read_json(TH_FILE, {}).get("wanted", {}), lambda v: html.escape(str(v), quote=True)
-    rows = ""
+    cfg, rows = th_settings(s), ""
+    on, account = cfg["want_auto"], f"Threads account <b>@{esc(cfg['user'])}</b>" if cfg["token"] else "Threads (not connected yet: see the Settings tab)"
+    account += f", topic <b>{esc(cfg['topic'])}</b>" if cfg["topic"] else ""
+    where = (f"Off: the bot doesn't check or post these trips by itself. The buttons below still work." if not on else
+             f"Good deals are posted to your {account}, at most one post a day in total." if cfg["auto_post"] else
+             "Good deals wait in the Posts tab, because the AI autopilot is off in the Settings tab.")
+    top = (f'<div class="bar"><div><span class="chip {"good" if on else ""}">Auto is {"ON" if on else "OFF"}</span> {where}</div>'
+           f'<form method="post" action="/threads/want-auto"><input type="hidden" name="on" value="{"0" if on else "1"}">'
+           f'<button{" class=ghost" if on else ""}>Turn auto {"off" if on else "on"}</button></form></div>')
     for origin, dest, ym, n in th_wants(s)[:15]:
         k = f"{origin}-{dest}:{ym}"
         r = done.get(k) or {}
@@ -3213,7 +3233,7 @@ def wanted_html(s):
         rows += (f'<tr><td><b>{esc(city_name(origin))} → {esc(city_name(dest))}</b></td><td class="nb">{date.fromisoformat(ym + "-01"):%B %Y}</td><td class="n">{n}</td>'
                  f'<td>{found}</td><td class="nb"><small>{esc(r.get("at", "-"))}</small></td><td><form method="post" action="/threads/want"><input type="hidden" name="key" value="{esc(k)}">'
                  f'<button class="small" aria-label="Find the cheapest day, {esc(city_name(dest))}, {ym}">Find cheapest day</button></form></td></tr>')
-    return ('<div class="scroll"><table><tr><th>Trip</th><th>Month</th><th class="n">Searches</th><th>Cheapest day</th><th class="n">Price, one way</th>'
+    return top + ('<div class="scroll"><table><tr><th>Trip</th><th>Month</th><th class="n">Searches</th><th>Cheapest day</th><th class="n">Price, one way</th>'
             f'<th class="n">Most days</th><th></th><th>Checked</th><th></th></tr>{rows}</table></div>' if rows else
             '<p class="empty">Nobody searched a trip in the last 30 days. Trips show up here as customers search.</p>')
 
@@ -3231,6 +3251,9 @@ def promo_settings_html(s):
 {box("auto_post", th["auto_post"], "AI autopilot: post good deals by itself", "At most one a day, 10 am to 9 pm. If the AI says no, or can't check, nothing is posted. Off: drafts wait for you.")}
 <div class="f"><label for="ps">How strict the AI is</label><select id="ps" name="min_score">{strict}</select></div>
 <div class="f"><label for="pch">A fare must be this much below usual (%)</label><input id="pch" name="cheap_pct" type="number" min="10" max="60" value="{th['cheap_pct']}"></div>
+<div class="f"><label for="tpc">Where to post: topic on Threads</label><input id="tpc" name="topic" list="topics" maxlength="50" value="{esc(th['topic'])}" placeholder="No topic">
+<datalist id="topics">{"".join(f'<option value="{x}">' for x in TH_TOPICS)}</datalist>
+<small>Posts go on your profile and under this topic, where people who follow it can find them. One topic per post; pick an idea or type your own. Empty = no topic. You can change it on each draft.</small></div>
 <div class="f"><label for="thk">Threads access key</label><input id="thk" name="token" type="password" autocomplete="off" placeholder="{'Saved. Leave empty to keep it' if th['token'] else 'Paste it here'}">
 <small>developers.facebook.com → your app → Use cases → Customize → Settings → User Token Generator. Renewed every week by itself.</small></div>
 </div></fieldset>
@@ -5500,7 +5523,7 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 <section id="threads" class="full studio">
 <div class="tabs"><a href="#posts">Posts</a><a href="#wanted">What people want</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
 <div class="panel" id="posts">{threads_html}</div>
-<div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched in the last 30 days (no names, your own chat isn't counted). Once a day the bot finds the cheapest day
+<div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched in the last 30 days (no names, your own chat isn't counted). With auto on, once a day the bot finds the cheapest day
 for the next one on the list that leaves from Malaysia, and can post it. "Find cheapest day" does it now: 2 SerpApi searches, refresh after a few seconds. Then "Suggest posts now" can turn a good one into a post.</p>{wanted_html}</div>
 <div class="panel" id="airasia"><h2>AirAsia watch</h2><p class="hint">Sale banners and route prices from airasia.com's public pages. New flight sales go to Telegram customers who said yes.</p>{aa_html}</div>
 <div class="panel" id="mas"><h2>Malaysia Airlines watch</h2><p class="hint">The public promo list on malaysiaairlines.com. New flight promos go to Telegram customers who said yes. Their pages show no route prices.</p>{mh_html}</div>
@@ -6157,7 +6180,7 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/promos/settings":  # Threads, AirAsia and Malaysia Airlines in one form
             num = lambda k, lo, hi, old: min(max(int(form[k]), lo), hi) if re.fullmatch(r"[0-9]{1,4}", form.get(k, "")) else old
             th, aa, mh = th_settings(s), aa_settings(s), mh_settings(s)
-            th.update(auto_post=form.get("auto_post") == "on", min_score=num("min_score", 1, 10, th["min_score"]),
+            th.update(auto_post=form.get("auto_post") == "on", topic=th_topic(form.get("topic", "")), min_score=num("min_score", 1, 10, th["min_score"]),
                       cheap_pct=num("cheap_pct", 10, 60, th["cheap_pct"]))
             aa.update({k: form.get("aa_" + k) == "on" for k in ("on", "auto_send", "alert_routes")},
                       every_hours=num("aa_every_hours", 3, 24, aa["every_hours"]), drop_pct=num("aa_drop_pct", 5, 70, aa["drop_pct"]),
@@ -6206,6 +6229,10 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/threads/draft":
             threading.Thread(target=th_draft, args=(s, True), daemon=True).start()
             return self.go("/#threads")
+        if self.path == "/threads/want-auto":
+            s["threads"] = {**th_settings(s), "want_auto": form.get("on") == "1"}
+            save_settings(s)
+            return self.go("/#wanted")
         if self.path == "/threads/want":
             pick = next((x[:3] for x in th_wants(s) if f"{x[0]}-{x[1]}:{x[2]}" == form.get("key")), None)
             if pick:
@@ -6219,10 +6246,11 @@ class Dashboard(BaseHTTPRequestHandler):
                 if d and d["status"] in ("draft", "held") and time.time() - d.get("posting", 0) >= 600:
                     text, img = form.get("text", "").replace("\r\n", "\n")[:2000], form.get("img", "")
                     img = img if img in TH_POSTERS or img == d.get("banner") else d["img"]
-                    if (text, img) != (d["text"], d["img"]):  # changed: Threads must prepare it again
+                    topic = th_topic(form.get("topic", ""))
+                    if (text, img, topic) != (d["text"], d["img"], d.get("topic", "")):  # changed: Threads must prepare it again
                         if text != d["text"]:
                             d["ai"] = None  # your words now: the AI's score was for the old ones
-                        d.update(text=text, img=img, container=None)
+                        d.update(text=text, img=img, topic=topic, container=None)
                     d["error"] = ""
                     if do == "skip":
                         d["status"] = "skipped"

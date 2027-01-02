@@ -2302,6 +2302,41 @@ with mock.patch.object(app, "clicks", return_value={"wants": wants}), mock.patch
     post("/threads/want", {"key": "KUL-XXX:2099-06"}, cookie); assert not look.called, "only trips on the list"
     post("/threads/want", {"key": "KUL-NRT:2099-06"}, cookie); assert look.call_args.args[1:] == ("KUL", "NRT", "2099-06")
 
+# the topic a post goes under
+assert app.th_topic(" #travel.threads & more ") == "travel threads more" and app.th_topic("x" * 80) == "x" * 50 and app.th_topic("") == ""
+d, saved = post("/promos/settings", {"topic": "#cheapflights"}, cookie, settings=s_th)
+assert saved.call_args[0][0]["threads"]["topic"] == "cheapflights"
+for topic_, img_ in (("travelthreads", "can-do.png"), ("", "")):
+    app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "aa:x", "text": "hi", "img": "can-do.png", "ai": None, "container": "old", "made": app.date.today().isoformat() + " 11:00", "status": "draft"}}})
+    post("/threads/act", {"id": "1", "do": "save", "text": "hi", "img": img_, "topic": topic_}, cookie)
+    calls.clear()
+    with mock.patch.object(app, "_th_call", side_effect=fake_threads), mock.patch.object(app.time, "sleep"):
+        broken[:] = [False]; app.th_post(s_th, "1")
+    made_ = next(kw for p_, kw in calls if p_ == "v1.0/me/threads")
+    assert made_.get("topic_tag", "") == topic_ and ("topic_tag" in made_) == bool(topic_), made_
+with mock.patch.object(app, "th_sources", return_value=deals[:1]), mock.patch.object(app, "th_write", return_value="x"), mock.patch.object(app, "th_judge", return_value=v(9)):
+    app.write_json(app.TH_FILE, {}); did = app.th_draft(s_th, hour=12)
+assert app.read_json(app.TH_FILE, {})["drafts"][did]["topic"] == "travelthreads"
+# the auto switch for "What people want"
+d, saved = post("/threads/want-auto", {"on": "0"}, cookie, settings=s_th)
+off = saved.call_args[0][0]
+assert off["threads"]["want_auto"] is False and off["threads"]["token"] == "THKEY" and off["threads"]["auto_post"]
+d, saved = post("/threads/want-auto", {"on": "0"}); assert not saved.called, "signed in only"
+d, saved = post("/promos/settings", {"auto_post": "on"}, cookie, settings=off)
+assert saved.call_args[0][0]["threads"]["want_auto"] is False, "saving the other settings keeps it"
+with mock.patch.object(app, "clicks", return_value={"wants": wants}):
+    assert "Auto is OFF" in app.wanted_html(off) and "@tiket" in app.wanted_html(s_th) and "wait in the Posts tab" in app.wanted_html(dict(s_th, threads=dict(s_th["threads"], auto_post=False)))
+with mock.patch.object(app, "th_wanted", return_value=iter([])) as look, mock.patch.object(app, "AA_FILE", tmp / "none.json"), mock.patch.object(app, "th_fares", return_value=iter([])), \
+     mock.patch.object(app, "aa_live_sales", return_value=[]), mock.patch.object(app, "mh_live", return_value=[]):
+    for cfg_, force_, n_ in ((off, False, 0), (off, True, 1), (s_th, False, 2)):
+        app.write_json(app.TH_FILE, {}); app.th_draft(cfg_, force=force_, hour=12)
+        assert look.call_count == n_, ("off: not by itself, only from the button", force_)
+app.write_json(app.TH_FILE, {"drafts": {"1": {"src": "want:KUL-NRT:2099-06"}}})
+with mock.patch.object(app, "th_draft", return_value="1"), mock.patch.object(app, "load_settings", return_value=off), mock.patch.object(app, "th_post") as posted:
+    app.th_tick(s_th)
+assert not posted.called, "switched off while it was looking"
+app.write_json(app.TH_FILE, {})
+
 # ---- Clicks & interest: button taps, promo response, what people search for ----
 assert app.tap_kind("d3:1") == "✈️ Opened a flight's details" and app.tap_kind("fKULBKK2027-01-05") == "📅 Tapped a cheaper day / deal fare"
 assert app.tap_kind("menu:Deal alerts") == "☰ Menu: Deal alerts" and app.tap_kind("zzz") == "other button"
