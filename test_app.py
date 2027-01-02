@@ -2643,6 +2643,79 @@ assert "💡 Ideas from the brain" in get("/", cookie).wfile.write.call_args[0][
 app.LOG_FILE = real_log
 
 
+# the brain proves itself: after Gemini agreed twice on one kind of message, the brain reads that kind alone
+assert app.shape_of("cheapest flight to Bali in June", {}) == app.shape_of("Cheapest flight to perth in march", {}) == "new: cheapest flight to {place} in {month}"
+assert "{country}" in app.shape_of("cheapest to japan", {}) and app.shape_of("word " * 13, {}) == ""
+def asks(text, chat, trip):
+    """Is Gemini called for this message? It answers with this trip."""
+    app._resting.clear(); app._benched.clear()
+    c = mock.Mock(); c.models.generate_content.return_value = mock.Mock(parsed=app.TripAI(**trip), text="{}", usage_metadata=None, prompt_feedback=None, candidates=[])
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "http_json", return_value=fake), mock.patch.object(app.genai, "Client", return_value=c):
+        app._clients.clear()
+        app.handle("t", {"chat": {"id": chat}, "text": text}, dict(s_ai, ai_always=True))
+    app._clients.clear()
+    return c.models.generate_content.called
+ask = lambda place, code, chat, **kw: asks(f"kl to {place} 15 jan 2099 one way please", chat, {"origin": "KUL", "destination": code, "depart_date": "2099-01-15", "one_way": True, **kw})
+assert ask("perth", "PER", 5001) and ask("bali", "DPS", 5002), "still learning"
+assert not ask("bangkok", "BKK", 5003) and "/book" not in sent[-1][1]["text"], "a new place, the same kind of message: no Gemini"
+shape = app.shape_of("kl to perth 15 jan 2099 one way please", {})
+assert app.shapes()[shape]["alone"] == 1 and "1 messages" in app.shapes_html()
+app.write_json(app.BRAIN_DIR / "shapes.json", {shape: {"ok": 2, "no": 0, "alone": 9}})
+assert ask("perth", "PER", 5004, adults=2), "every 10th is still checked"
+assert app.shapes()[shape]["no"] == 1 and ask("perth", "PER", 5005), "Gemini changed something: back to asking"
+assert asks("kl to perth 16 jan 2099 one way thanks", 5006, {}) and not app.shapes().get(app.shape_of("kl to perth 16 jan 2099 one way thanks", {})), "an empty answer teaches nothing"
+
+# "brain" in the owner's Telegram: what it knows, switches, drafts; nobody else can open it
+real_th, real_log = app.TH_FILE, app.LOG_FILE
+app.TH_FILE, app.LOG_FILE = tmp / "bz.json", tmp / "bz-log.jsonl"
+now_ = app.time.strftime("%Y-%m-%d %H:%M")
+app.write_json(app.TH_FILE, {"drafts": {i: {"src": "fare:KUL-DPS", "text": "Bali from RM200", "img": "", "made": now_, "status": "draft", "fare": "x",
+                                            "ai": {"ok": True, "score": 8, "why": ""}} for i in ("111111", "222222")}})
+own = dict(s, owner_chat_id="6001", threads={"token": "K", "user": "u"})
+saved_ = []
+def tap(chat, data):
+    app.handle_button("t", {"id": "q", "data": data, "message": {"chat": {"id": chat}}}, own)
+def wait_for(text):
+    for _ in range(100):
+        if text in sent[-1][1].get("text", ""):
+            return True
+        app.time.sleep(0.02)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "load_settings", side_effect=lambda: dict(own)), \
+     mock.patch.object(app, "save_settings", side_effect=saved_.append), mock.patch.object(app, "http_json", return_value=fake):
+    app.handle("t", {"chat": {"id": 6001}, "text": "Brain"}, own)
+    assert sent[-1][1]["text"].startswith("🧠 Brain") and "See draft: Bali" in json.dumps(sent[-1][1]["reply_markup"]), sent[-1]
+    app.handle("t", {"chat": {"id": 6001}, "text": "stop posting"}, own)
+    assert saved_[-1]["threads"]["auto_post"] is False and saved_[-1]["threads"]["token"] == "K"
+    tap(6001, "bz:tell_fans:0")
+    assert saved_[-1]["threads"]["tell_fans"] is False and len(saved_) == 2
+    for m_ in ("brain", "/brain", "/posts off"):
+        app.handle("t", {"chat": {"id": 6002}, "text": m_}, own)
+        assert "🧠 Brain" not in sent[-1][1]["text"]
+    n_ = len(sent)
+    with mock.patch.object(app, "th_post") as tp:
+        for data in ("bz:auto_post:0", "bz:post:111111", "bz:skip:111111", "bz:look"):
+            tap(6002, data)
+    assert len(saved_) == 2 and not tp.called and not any(m == "sendMessage" for m, _ in sent[n_:]), "another customer can't use the owner's buttons"
+    tap(6001, "bz:see:111111")
+    assert "Bali from RM200" in sent[-1][1]["text"] and "bz:post:111111" in json.dumps(sent[-1][1]["reply_markup"])
+    tap(6001, "bz:skip:111111")
+    assert app.read_json(app.TH_FILE, {})["drafts"]["111111"]["status"] == "skipped"
+    tap(6001, "bz:see:111111")
+    assert "gone" in sent[-1][1]["text"]
+    def fake_post(s_, did, auto=False):
+        st = app.read_json(app.TH_FILE, {}); st["drafts"][did].update(status="posted", posted=now_, link="https://t/1"); app.write_json(app.TH_FILE, st)
+    with mock.patch.object(app, "th_post", side_effect=fake_post):
+        tap(6001, "bz:post:222222")
+        assert wait_for("✅ Posted https://t/1"), sent[-1]
+    with mock.patch.object(app, "th_draft"):
+        tap(6001, "bz:look")
+        assert wait_for("nothing good enough"), sent[-1]
+app.TH_FILE, app.LOG_FILE = real_th, real_log
+n_ = app.ai_usage.get(app.date.today().isoformat(), {}).get("gemma-4-31b-it", {}).get("checks", 0)
+app.count_ai("gemma-4-31b-it", check=True)
+assert app.ai_usage[app.date.today().isoformat()]["gemma-4-31b-it"]["checks"] == n_ + 1
+
+
 print("OK")
 
 # the monitor: errors, SerpApi use, AI failures and odd messages land in the log, and the report sums them up

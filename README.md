@@ -220,6 +220,10 @@ The free brain reads messages with rules. On top of that it keeps a list of lear
 2. **From conversations.** When a customer writes something the free brain can't read, Gemini explains it, and each word is saved only if Gemini's own reading of the message agrees with it.
 3. **From you.** **Teach** a word yourself (e.g. `kl sentral` → `KUL`), or **Forget** a wrong one.
 
+**It needs Gemini less over time.** With "Gemini reads every message" on, each double-check is a lesson. Messages are remembered by kind, e.g. `cheapest flight to {place} in {month}` (`brain/shapes.json`). Once Gemini has agreed twice with the brain on a kind, the brain reads that kind alone. One in 10 is still checked, and one disagreement sends the kind back to Gemini until it has proved itself again. Long messages, questions about results, voice notes and the check before a public post always use Gemini.
+
+**Control it from Telegram.** From your own chat (Your Telegram chat ID in Settings), say `brain`: customers, what they want, posts, promo codes, prices and Gemini use in one message, with buttons to switch auto posts, posts about what people want and customer fare messages on or off, look for deals, and post or skip a draft. `stop posting` and `start posting` work too. Nobody else can open it.
+
 | Word | Means |
 |---|---|
 | 吉隆坡 | KUL (Kuala Lumpur) |

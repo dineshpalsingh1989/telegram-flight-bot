@@ -1349,6 +1349,74 @@ def forget(word):
                 _save_brain(kind)
 
 
+# "Gemini reads every message" teaches the brain: when Gemini changes nothing in what the brain read, that shape of
+# message ("cheapest {place} in {month}") counts as right. After SURE times the brain reads that shape alone.
+SURE = 2
+_shape_lock = threading.Lock()
+
+
+def shape_of(text, before):
+    """"cheapest flight to Bali in June" -> "new: cheapest flight to {place} in {month}". "" for a long message: always double-checked."""
+    low = apply_brain(text).lower()
+    for word in sorted(BRAIN["places"], key=len, reverse=True):
+        low = re.sub(_word_re(word), " {place} ", low)
+    low = _CITY_RE.sub(lambda m: " {country} " if m.group(1) in COUNTRY_IDS else " {place} ", low)
+    low = re.sub(r"\b" + _MON, " {month} ", _DATE_RE.sub(" {date} ", low))
+    words = re.sub(r"[^\w{}#]+", " ", re.sub(r"\d+", "#", low)).split()
+    talk = "results shown" if before.get("done") else "mid-chat" if before.get("dest") or before.get("out") else "new"
+    return f"{talk}: {' '.join(words)}" if 0 < len(words) <= 12 else ""
+
+
+def trip_read(slots, chat_id):
+    """What a message was read as, without the differences that change nothing (one adult, the home city said out loud)."""
+    t = {k: slots.get(k) or None for k in (*_TRIP_KEYS, "roundtrip", "area", "anywhere", "abroad", "avoid") if k != "flex_range"}
+    t["origin"] = t["origin"] or homes.get(str(chat_id)) or "KUL"
+    t["adults"] = None if t["adults"] == 1 else t["adults"]
+    if t["ret"]:
+        t["days"] = t["roundtrip"] = None
+    return t
+
+
+def shapes():
+    return read_json(BRAIN_DIR / "shapes.json", {})
+
+
+def brain_sure(shape):
+    """True: the brain reads this message alone (counted). Every 10th one still goes to Gemini, so a wrong habit can't stay."""
+    with _shape_lock:
+        known = shapes()
+        e = known.get(shape)
+        if not e or e["ok"] < SURE + 3 * e["no"]:
+            return False
+        e["alone"] += 1
+        write_json(BRAIN_DIR / "shapes.json", known, indent=1)
+        return e["alone"] % 10 != 0
+
+
+def brain_marked(shape, right):
+    """Gemini checked the brain's reading of a message of this shape."""
+    if not shape:
+        return
+    with _shape_lock:
+        known = shapes()
+        e = known.pop(shape, {"ok": 0, "no": 0, "alone": 0})  # put back last: the oldest ones are dropped first
+        e.update({"ok": e["ok"] + 1} if right else {"ok": 0, "no": e["no"] + 1}, at=time.strftime("%Y-%m-%d %H:%M"))
+        known[shape] = e
+        BRAIN_DIR.mkdir(exist_ok=True)
+        write_json(BRAIN_DIR / "shapes.json", dict(list(known.items())[-500:]), indent=1)
+
+
+def shapes_html():
+    known, esc = shapes(), lambda v: html.escape(str(v), quote=True)
+    alone = [e for e in known.values() if e["ok"] >= SURE + 3 * e["no"]]
+    rows = "".join(f'<tr><td>{esc(k)}</td><td class="n">{e["ok"]}</td><td class="n">{e["no"]}</td><td class="n">{e["alone"]}</td></tr>'
+                   for k, e in sorted(known.items(), key=lambda x: (-x[1]["alone"], -x[1]["ok"]))[:60])
+    return (f'<details class="folder"><summary>🎓 Messages it reads without Gemini <span class="count">{len(alone)} kinds, {sum(e["alone"] for e in known.values())} messages</span></summary>'
+            f"<p><small>When \"Gemini reads every message\" is on, each answer is also a lesson: after Gemini agrees {SURE} times with the brain on one kind of message, "
+            "the brain reads that kind alone. One in 10 is still checked; one disagreement and it goes back to Gemini until it has proved itself again.</small></p>"
+            + (f'<div class="scroll"><table><tr><th>Kind of message</th><th class="n">Gemini agreed</th><th class="n">Corrected</th><th class="n">Read alone</th></tr>{rows}</table></div>' if rows else '<p class="empty">Nothing yet: it learns from the next customer messages.</p>') + "</details>")
+
+
 _homes_lock = threading.Lock()
 
 
@@ -4112,12 +4180,13 @@ USAGE_FILE = Path(__file__).with_name("ai_usage.json")  # day -> model -> calls,
 ai_usage, _usage_lock = read_json(USAGE_FILE, {}), threading.Lock()
 
 
-def count_ai(model, resp=None, error=None):
+def count_ai(model, resp=None, error=None, check=False):
     # shortcut: counts by this PC's day, Google resets at midnight Pacific (4 pm Malaysia); close enough to watch limits
     with _usage_lock:
         day = ai_usage.setdefault(date.today().isoformat(), {})
         u = day.setdefault(model, {"calls": 0, "tokens": 0, "failed": 0})
         u["calls"] += 1
+        u["checks"] = u.get("checks", 0) + check  # the model checker's own tests, not work for customers or posts
         tokens = getattr(getattr(resp, "usage_metadata", None), "total_token_count", None)
         u["tokens"] += tokens if isinstance(tokens, int) else 0
         if error:
@@ -4181,7 +4250,7 @@ def generate(s, hard=False, **kw):
 
 
 model_checks = {}  # model -> {"ok", "time", "detail", "at"}: the model checker's last test of each (dashboard)
-CHECK_EVERY = 3 * 3600  # a model with a big free quota is tested every 3 h; one with 20 a day every 12 h (2 of its 20)
+CHECK_EVERY = 3 * 3600  # every model is tested every 12 h (4 times this)
 
 
 def check_models(s, force=False):
@@ -4200,10 +4269,10 @@ def check_models(s, force=False):
         if not force:
             if _resting.get(m, 0) > now:
                 continue
-            if m in _benched:  # busy or slow lately: retest after 10 min (3 h for the 20-a-day ones) to bring it back
-                if now - _benched[m] < (CHECK_EVERY if small else 600):
+            if m in _benched:  # busy or slow lately: the ones Auto asks first are retested after 10 min, the backups after 6 h
+                if now - _benched[m] < (600 if m in LITE and not small else CHECK_EVERY * 2):
                     continue
-            elif now - last.get("at", 0) < CHECK_EVERY * (4 if small else 1):
+            elif now - last.get("at", 0) < CHECK_EVERY * 4:
                 continue
             elif "last_used" in u and "last_error" not in u:  # answered a customer today without failing
                 model_checks[m] = {"ok": True, "time": u["last_used"], "detail": "answered customers today", "at": now}
@@ -4213,11 +4282,11 @@ def check_models(s, force=False):
             resp = gemini(s).models.generate_content(
                 model=m, contents="Reply with just the word OK.",
                 config=genai_types.GenerateContentConfig(http_options=genai_types.HttpOptions(timeout=30_000, api_version="v1beta")))
-            count_ai(m, resp)
+            count_ai(m, resp, check=True)
             ok, detail = True, f"answered in {time.time() - start:.1f} s"
             _resting.pop(m, None), _benched.pop(m, None)  # works again: Auto may use it at once
         except genai_errors.APIError as e:
-            count_ai(m, error=e)
+            count_ai(m, error=e, check=True)
             ok = False
             detail = {404: "gone (Google removed it)", 429: "out of free quota for now", 503: "Google busy",
                       504: "too slow"}.get(e.code, f"error {e.code}")
@@ -5026,6 +5095,107 @@ def word_command(text):
     return f"/home {code.lower()}" if code else None
 
 
+# ---------- "brain": the owner's control panel in Telegram ----------
+OWNER_WORDS = [("/brain", r"(show |open |my |the )*(power ?)?brain"), ("/posts off", r"(stop|pause|off) (auto ?)?post(s|ing)?"),
+               ("/posts on", r"(start|resume|on) (auto ?)?post(s|ing)?")]
+BRAIN_SWITCH = {"auto_post": "Auto posts", "want_auto": "Posts about what people want", "tell_fans": "Good fares to customers"}
+
+
+def is_owner(chat_id, s):
+    return str(chat_id) == str(s.get("owner_chat_id") or "").strip()
+
+
+def owner_word(text):
+    plain = re.sub(r"\s+", " ", re.sub(r"[^\w\s]", " ", text.lower())).strip()
+    return next((cmd for cmd, words in OWNER_WORDS if re.fullmatch(words, plain)), None)
+
+
+def brain_waiting():
+    """Today's drafts nobody posted or skipped yet, best first."""
+    today = date.today().isoformat()
+    return sorted(((k, d) for k, d in read_json(TH_FILE, {}).get("drafts", {}).items() if d["status"] == "draft" and d["made"][:10] == today),
+                  key=lambda x: -((x[1].get("ai") or {}).get("score") or 0))
+
+
+def brain_panel(s):
+    """(text, keys): everything the bot knows, in one message. Free: no Gemini, no search."""
+    cfg, today = th_settings(s), date.today().isoformat()
+    week_ago = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 7 * 86400))
+    users, seen = load_users(), clicks(30, skip={str(s.get("owner_chat_id") or "")})
+    top = [f"{city_name(d)} ({w['week']})" for d, w in sorted(seen["wants"].items(), key=lambda x: -x[1]["week"]) if w["week"]][:3]
+    posted = [d for d in read_json(TH_FILE, {}).get("drafts", {}).values() if d["status"] == "posted"]
+    waiting, known = brain_waiting()[:3], shapes()
+    ai = ai_usage.get(today, {}).values()
+    checks = sum(u.get("checks", 0) for u in ai)
+    lines = ["🧠 Brain", "",
+             f"👥 {len(users)} customers, {sum(u.get('last_seen', '') >= week_ago for u in users)} active this week",
+             "🔎 They want: " + (", ".join(top) or "no searches this week"),
+             f"🧵 Posts today: {sum(d['posted'][:10] == today for d in posted)} of {cfg['max_day']}" + (f", {len(waiting)} waiting" if waiting else ""),
+             f"🏷️ Promo codes saved: {len(codes_live())}",
+             f"💰 Prices remembered: {len(read_json(prices_file(), {}))} route-months",
+             f"📚 Words learned: {len(BRAIN['places']) + len(BRAIN['words'])}",
+             f"🎓 Messages read without Gemini: {sum(e['alone'] for e in known.values())}",
+             f"✨ Gemini today: {sum(u['calls'] for u in ai) - checks} for work, {checks} tests of its models"]
+    lines += ["", *("💡 " + x for x in seen["ideas"][:2])] if seen["ideas"] else []
+    keys = [[{"text": f"{'🟢' if cfg[k] else '⚪'} {name}: {'on' if cfg[k] else 'off'}", "callback_data": f"bz:{k}:{0 if cfg[k] else 1}"}] for k, name in BRAIN_SWITCH.items()]
+    keys += [[{"text": f"📝 See draft: {d['text'].splitlines()[0][:40]}", "callback_data": f"bz:see:{k}"}] for k, d in waiting if d["text"].strip()]
+    return "\n".join(lines), {"inline_keyboard": keys + [[{"text": "🔍 Look for deals now (up to 4 searches)", "callback_data": "bz:look"}]]}
+
+
+def brain_switch(key, on):
+    s = load_settings()
+    s["threads"] = {**th_settings(s), key: on}
+    save_settings(s)
+    return s
+
+
+def brain_button(chat_id, data, s, say):
+    """A tap on the owner's panel. Slow jobs run on the side, then report back."""
+    _, do, arg = (data + ":").split(":")[:3]
+
+    def later(job):
+        def run():
+            try:
+                say(job())
+            except Exception as e:
+                log_error()
+                say(f"That didn't work 😕 ({type(e).__name__}). Details are in the log.")
+        threading.Thread(target=run, daemon=True).start()
+    if do in BRAIN_SWITCH and arg in ("0", "1"):
+        text, keys = brain_panel(brain_switch(do, arg == "1"))
+        return say(f"✅ {BRAIN_SWITCH[do]}: {'on' if arg == '1' else 'off'}\n\n{text}", reply_markup=keys)
+    if do == "look":
+        def look():
+            th_draft(s, True)
+            n = len(brain_waiting())
+            return f"🔍 Done: {n} draft{'s' * (n != 1)} waiting. Say \"brain\" to see {'them' if n != 1 else 'it'}." if n else "🔍 Done: nothing good enough to post right now."
+        say("🔍 Looking for deals, about a minute…")
+        return later(look)
+    d = read_json(TH_FILE, {}).get("drafts", {}).get(arg)
+    if not d or d["status"] != "draft":
+        return say("That draft is gone: already posted, skipped or too old.")
+    if do == "see":
+        return say(f"{th_text(d)}\n\n({th_state(d)[1]}. Nothing is posted until you tap Post"
+                   + (", or the autopilot picks it)" if th_settings(s)["auto_post"] else ")"),
+                   reply_markup={"inline_keyboard": [[{"text": "✅ Post it", "callback_data": f"bz:post:{arg}"}, {"text": "⏭ Skip", "callback_data": f"bz:skip:{arg}"}]]})
+    if do == "skip":
+        with _th_lock:
+            st = read_json(TH_FILE, {})
+            d = st["drafts"][arg]
+            if d["status"] != "draft" or time.time() - d.get("posting", 0) < 600:
+                return say("Too late to skip: it's being posted now.")
+            d["status"] = "skipped"
+            write_json(TH_FILE, st)
+        return say("⏭ Skipped.")
+    if do == "post":
+        def post():
+            th_post(s, arg)
+            now = read_json(TH_FILE, {})["drafts"][arg]
+            return f"✅ Posted {now.get('link', '')}".strip() if now["status"] == "posted" else f"Not posted: {now.get('error') or 'it is already going out'}"
+        say("⏳ Posting, about a minute…")
+        return later(post)
+
+
 def handle(token, msg, s):
     chat_id, text = msg["chat"]["id"], (msg.get("text") or "").strip()
 
@@ -5057,7 +5227,7 @@ def handle(token, msg, s):
     if any(text == b["text"] for row in MENU["keyboard"] for b in row):
         log_tap(chat_id, "menu:" + text.split(" ", 1)[-1])
     if login_steps.get(chat_id, {}).get("step") not in ("password", "confirm"):  # a password is never a command
-        text = word_command(text) or text
+        text = (is_owner(chat_id, s) and owner_word(text)) or word_command(text) or text
     if came := re.fullmatch(r"/start (\S{1,64})", text):  # opened from a link with a tag: count it, then a normal start
         text = "/start"
         if came[1].startswith("th"):
@@ -5114,6 +5284,9 @@ def handle(token, msg, s):
                     + f"\n{HELP}", reply_markup=MENU)
     if low == "/help":
         return send(f"{HELP}\n\nYour chat ID: {chat_id}", reply_markup=MENU)
+    if low in ("/brain", "/posts on", "/posts off") and is_owner(chat_id, s):
+        text_, keys = brain_panel(s if low == "/brain" else brain_switch("auto_post", low == "/posts on"))
+        return send(text_, reply_markup=keys)
     if low == "/places":
         text_, keys = places_reply(chat_id)
         return send(text_, **({"reply_markup": keys} if keys else {}))
@@ -5262,7 +5435,8 @@ def handle(token, msg, s):
                 reply = (f"Sorry, I don't know \"{unknown_word}\" yet 🙏 Try the nearest big city, "
                          "or its 3-letter airport code (e.g. CTS for Sapporo).")
             elif ((not got and not PROMO_RE.search(low) and not _ANYWHERE_RE.search(low))
-                  or ((missed_place or follow_up or (s.get("ai_always") and not msg.get("button")))
+                  or ((missed_place or follow_up or (s.get("ai_always") and not msg.get("button")
+                                                     and not (got and brain_sure(shape_of(text, before)))))
                       and s["gemini_key"])):  # Gemini reads it with the chat first
                 entry = {"time": time.strftime("%Y-%m-%d %H:%M"), "text": text[:300],
                          "next": "sent to Gemini" if s["gemini_key"] else "help shown"}
@@ -5272,7 +5446,7 @@ def handle(token, msg, s):
                     del unknown[50:]
                 if s["gemini_key"]:
                     asked_ai = True
-                    learned = []
+                    learned, mine = [], got and not missed_place and trip_read(slots, chat_id)
                     try:
                         got2, answer = ai_understand(text, slots, s, learned=learned, context=recent_chat(chat_id),
                                                      hard=follow_up)
@@ -5280,6 +5454,8 @@ def handle(token, msg, s):
                         if not got:
                             raise
                         got2, answer = False, ""  # the free brain already read it: carry on without Gemini
+                    if mine and got2:
+                        brain_marked(shape_of(text, before), mine == trip_read(slots, chat_id))
                     got = got or got2
                     if learned:
                         entry["next"] = "Gemini understood · learned " + ", ".join(learned)
@@ -5443,6 +5619,10 @@ def handle_button(token, cq, s):
             return tg(token, "sendMessage", chat_id=chat_id, text=text)
         trip_of(chat_id).pop("done", None)  # "show all flights" drops the filters (so it counts as understood)
         return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from"), "button": True}, s)
+    if cq.get("data", "").startswith("bz:"):
+        if is_owner(chat_id, s):
+            brain_button(chat_id, cq["data"], s, lambda text, **kw: tg(token, "sendMessage", chat_id=chat_id, text=fit(text), disable_web_page_preview=True, **kw))
+        return
     if cq.get("data", "") in ("aa:yes", "aa:no", "aa:stop", "mh:yes", "mh:no", "mh:stop"):
         return aa_button(token, chat_id, cq["data"])
     if re.fullmatch(r"cd:[01]:(aa|mh):[A-Z0-9]{4,20}", cq.get("data", "")):
@@ -5844,8 +6024,8 @@ Saved in <code>ai_usage.json</code>.</small></p>
 <div class="scroll"><table><tr><th>Model</th><th class="n">Requests / free a day</th><th class="n">Tokens</th>
 <th class="n">Failed</th><th>Last</th><th>Now</th><th>Model checker</th></tr>{ai_rows}</table></div><p><small>{ai_week}</small></p>
 <form method="post" action="/models" style="margin-top:8px"><button>Check all models now</button>
-<small>The model checker tests each free model with a tiny "say OK" request: every 3 h (12 h for the ones with only 20 a day),
-skipping models that already answered customers today. A busy or slow model is benched: Auto skips it until a retest (after 10 min) sees it answer. Uses 1 request per model.</small></form></section>
+<small>The model checker tests each free model with a tiny "say OK" request: every 12 h,
+skipping models that already answered customers today. A busy or slow model is benched: Auto skips it for 3 h, or until a retest sees it answer. Uses 1 request per model.</small></form></section>
 <section id="brain" class="full"><h2>Brain: learned words</h2>
 <p><small>Words the bot learned: Gemini teaches it whole languages up front (below), Gemini explains new words customers write, or you teach it. Places, and words for one way, direct, return,
 dates and times, in any language. Next time it understands them free, without Gemini. Saved in <code>brain/</code>.</small></p>
@@ -5886,8 +6066,8 @@ One Gemini request per language (3 for all).</small></div>
 <small>Comma-separated. Empty = anyone can use the bot and spend your API credits. Message the bot to see your ID.</small></div>
 <div class="f"><label><input type="checkbox" name="nearby_days" style="width:auto"{nearby_checked}> Also check cheaper days nearby</label>
 <small>Shows "save 200 on Tuesday" and finds seats when a day is full. Uses 1 more SerpApi search per search.</small></div>
-<div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message</label>
-<small>Smarter, more human chat. Uses one Gemini request per message (free: about 1,000 a day across models).</small></div>
+<div class="f"><label><input type="checkbox" name="ai_always" style="width:auto"{ai_always_checked}> Gemini reads every message, until the brain has proved it reads that kind right</label>
+<small>Smarter, more human chat. One Gemini request per message at first, fewer as the brain learns (see Brain).</small></div>
 </div><button>Save settings</button></form>
 <hr><h2 id="login">Dashboard login</h2>{pw_msg}
 <form method="post" action="/password"><div class="fields">
@@ -6489,7 +6669,7 @@ class Dashboard(BaseHTTPRequestHandler):
             f"<td>{check_cell(model_checks.get(m))}</td></tr>"
             for m, u in ((m, today.get(m, zero)) for m in models)) \
             or '<tr><td colspan="7"><small>No Gemini requests today yet.</small></td></tr>'
-        ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests, "
+        ai_week = " · ".join(f"{d[5:]}: {sum(u['calls'] for u in day.values())} requests ({sum(u.get('checks', 0) for u in day.values())} model tests), "
                              f"{sum(u['tokens'] for u in day.values()):,} tokens" for d, day in sorted(ai_usage.items()))
         mark = {True: "✅ working", False: "❌ problem", None: "⚪ off"}
         health_rows = "".join(f"<tr><td>{esc(n)}</td><td>{mark[h['ok']]}</td><td>{esc(h['detail'])}</td></tr>"
@@ -6558,7 +6738,7 @@ class Dashboard(BaseHTTPRequestHandler):
                            f"prices remembered for {len(read_json(prices_file(), {}))} route-months in <code>brain/prices.json</code> · "
                            f"{sum(bool(read_json(f, {}).get('interests')) for f in USERS_DIR.glob('*/profile.json'))} customers' interests remembered · "
                            "click a folder to open it"),
-            brain_rows="".join(
+            brain_rows=shapes_html() + "".join(
                 f'<details class="folder"><summary>{esc(name)} <span class="count">{len(items)} words</span></summary>'
                 f'<div class="scroll"><table><tr><th>Word</th><th>Means</th><th>When</th><th></th></tr>'
                 + "".join(
