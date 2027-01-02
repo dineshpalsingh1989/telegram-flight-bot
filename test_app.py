@@ -2080,7 +2080,7 @@ def hunt(price, usual=fares, left=500, used=()):
          mock.patch.object(app, "search", return_value=(live(price), "")) as looked:
         return list(app.th_fares(s_tp, dict.fromkeys(used, 0))), looked.call_count
 got, n = hunt(110)
-assert n == 1 and got[0][0] == "fare:KUL-BKK" and all(x in got[0][2] for x in ("RM110", "AirAsia", "7 Mar 2099", "Usually about RM200")), got
+assert n == 2 and got[0][0] == "fare:KUL-BKK" and all(x in got[0][2] for x in ("RM110 one way", "Return, 5 days: from RM110 (back Thu 12 Mar)", "AirAsia", "7 Mar 2099", "Usually about RM200")), got
 assert hunt(190) == ([], 1), "gone up since: no post"
 assert hunt(110, usual=[(o, r, 110) for o, r, _ in fares]) == ([], 0), "a normal price isn't a deal"
 assert hunt(110, usual=fares[:3]) == ([], 0) and hunt(110, left=10) == ([], 0) and hunt(110, used=["fare:KUL-BKK"]) == ([], 0)
@@ -2472,6 +2472,76 @@ assert "🏷️ FLYCHINA: RM200 off, min spend RM1,800" in app.aa_caption(offers
 post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "0"}); assert app.codes_live(), "signed in only"
 post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "0"}, cookie); assert not app.codes_live() and "doesn't work" in app.codes_html() and "No promo codes" in app.codes_reply()
 post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "1"}, cookie); assert app.codes_live() and "You: works" in app.codes_html()
+
+# customers say if it worked: two "no" hide it, unless more say yes or you marked it
+app.write_json(app.CODES_FILE, {}); app.codes_save("aa", {"aa:FLYCHINA": dict(cards_["FLYCHINA"], who="aa")})
+sent.clear()
+def vote(chat, ok):
+    with mock.patch.object(app, "tg", side_effect=fake_tg):
+        app.handle_button("t", {"id": "q", "data": f"cd:{ok}:aa:FLYCHINA", "message": {"chat": {"id": chat}, "message_id": 1}}, s)
+vote(3101, 0); vote(3101, 0); assert app.codes_live(), "one customer twice is one vote"
+vote(3102, 0); assert not app.codes_live() and "Customers: doesn't work" in app.codes_html()
+vote(3102, 1); assert app.codes_live(), "changed their mind"
+vote(3102, 0); post("/codes/tested", {"key": "aa:FLYCHINA", "ok": "1"}, cookie); assert app.codes_live() and "👎 2" in app.codes_html(), "your own test decides"
+assert app.code_vote(1, "cd:1:aa:NOPE").startswith("That code is gone") and all(len(b["callback_data"]) <= 64 for b in app.code_keys(app.codes_live())[0])
+sent.clear()
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle("t", {"chat": {"id": 3101}, "text": "promo code"}, s)
+assert sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "cd:1:aa:FLYCHINA", sent[-1]
+
+# a good fare goes to customers who looked at that place and said yes to alerts, once a week at most
+look_ = {"DPS": {"origin": "KUL", "out": "2099-01-01", "ret": None, "price": 300, "cur": "MYR", "seen": app.date.today().isoformat(), "times": 1}}
+for cid_, prof_ in {4101: {"deals": ["asia"], "interests": look_}, 4102: {"interests": look_}, 4103: {"deals": ["asia"]}, 4104: {"deals": ["asia"], "interests": {"DPS": dict(look_["DPS"], origin="PEN")}},
+                    4105: {"aa_promos": True, "interests": look_}, 4106: {"mh_promos": True, "interests": look_}, 4107: {"deals": ["asia"], "interests": look_, "fare_news": False},
+                    4108: {"deals": ["asia"], "interests": {"DPS": dict(look_["DPS"], seen="2026-01-01")}}}.items():
+    (app.USERS_DIR / str(cid_)).mkdir(parents=True, exist_ok=True); app.write_json(app.USERS_DIR / str(cid_) / "profile.json", {"id": cid_, **prof_})
+fan_ = {"src": "want:KUL-DPS:2099-01", "text": "x", "fare": "KL → Bali\nRM259 one way on Tue 20 Jan 2099\n✈️ AirAsia", "img": "", "made": app.date.today().isoformat() + " 11:00", "status": "draft", "ai": v(9)}
+def tell(hour=12, cfg=s_th, **d):
+    app.write_json(app.TH_FILE, {"drafts": {"1": {**fan_, **d}}}); sent.clear()
+    with mock.patch.object(app, "tg", side_effect=fake_tg):
+        app.th_tell(dict(cfg, bot_token="t"), hour=hour); app.th_tell(dict(cfg, bot_token="t"), hour=hour)
+    return sorted(m[1]["chat_id"] for m in sent)
+assert tell(hour=3) == tell(status="skipped") == tell(status="held") == tell(ai=None) == tell(made="2026-01-01 11:00") == tell(cfg=dict(s_th, threads=dict(s_th["threads"], tell_fans=False))) == []
+assert tell() == [4101, 4105], "only those who looked at it from that city and said yes"
+assert sent[0][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "fKULDPS2099-01-20" and app.read_json(app.TH_FILE, {})["drafts"]["1"]["told"] == 2
+assert tell() == [], "not again this week"
+with mock.patch.object(app, "tg", side_effect=fake_tg):
+    app.handle_button("t", {"id": "q", "data": "fan:stop", "message": {"chat": {"id": 4101}, "message_id": 1}}, s)
+assert app.read_json(app.USERS_DIR / "4101" / "profile.json", {})["fare_news"] is False
+for cid_ in range(4101, 4109):
+    app.shutil.rmtree(app.USERS_DIR / str(cid_)) if hasattr(app, "shutil") else __import__("shutil").rmtree(app.USERS_DIR / str(cid_))
+
+# the return price: never a guess
+with mock.patch.object(app, "serpapi_left", return_value=500), mock.patch.object(app, "search", return_value=(live(480), "")) as look:
+    r_ = app.th_return("KUL", "DPS", "2099-01-20", s_tp)
+assert look.call_args.args[2:4] == ("2099-01-20", "2099-01-25") and "from RM480 (back Sun 25 Jan)" in app.th_return_line(r_), app.th_return_line(r_)
+for left_, found_ in ((0, (live(480), "")), (500, ([], ""))):
+    with mock.patch.object(app, "serpapi_left", return_value=left_), mock.patch.object(app, "search", return_value=found_):
+        assert app.th_return("KUL", "DPS", "2099-01-20", s_tp) == {} and app.th_return_line({}) == ""
+
+# learning from the numbers, only once there are enough posts
+def done_(n, good="DPS"):
+    return {"drafts": {str(1000000 + i): {"src": f"fare:KUL-{good if i % 2 else 'SIN'}", "text": "x", "status": "posted", "posted": "2026-12-01 11:00", "made": "2026-12-01 10:00", "stats": {"views": 100 if i % 2 else 20}} for i in range(n)}}
+assert app.th_boost(done_(9), "fare:KUL-DPS") == 0 and app.th_boost(done_(10), "fare:KUL-DPS") == 1 and app.th_boost(done_(10), "want:PEN-SIN:2099-01") == -1 and app.th_boost(done_(10), "fare:KUL-NRT") == 0
+assert "9 of 10" in app.th_learned_html(done_(9)) and "Bali" in app.th_learned_html(done_(10))
+
+# older chat bugs
+def says(*texts):
+    got_ = {}
+    for x in texts:
+        app.understand(x, got_, app.date(2027, 1, 2))
+    return got_
+for texts in (["kl to bali 28 dec back 4 jan"], ["kl to bali 28 dec to 4 jan"], ["kl to bali 28 dec", "back 4 jan"], ["kl to bali 28 dec", "4 jan"]):
+    assert (says(*texts)["out"], says(*texts)["ret"]) == ("2027-12-28", "2028-01-04"), (texts, says(*texts))
+assert says("kl to bali 5 jan back 2 jan")["ret"] == "2027-01-02", "a real mistake is still a mistake"
+x_ = says("cheapest days kl to bali 15 dec to 15 jan")
+assert (x_["flex_from"], x_["flex_to"]) == ("2027-12-15", "2028-01-15") and "ret" not in x_ and "out" not in x_, x_
+assert says("kl to tokyo bulan 6")["flex_from"] == "2027-06-01" and says("kl to bali 5hb bulan 6")["out"] == "2027-06-05" and "flex_from" not in says("kl to bali bulan 6 hari")
+with mock.patch.object(app, "tg") as sent_:
+    h_, _ = post("/send", {"id": "3101", "text": ""}, cookie)
+assert not sent_.called
+for path_, to_ in (("/search", "/#test"), ("/teach", "/#brain")):
+    assert any(c.args == ("Location", to_) for c in get(path_, cookie).send_header.call_args_list), path_
 
 # ---- Insights: what Threads brings ----
 app.status["bot"] = "running as @testbot"

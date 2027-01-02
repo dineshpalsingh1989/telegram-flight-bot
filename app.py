@@ -733,6 +733,9 @@ def _day_this_or_next_month(m, today):
     return f"{day} {_MON_SHORT[month - 1]}"
 
 
+_MON_NAMES = "jan feb mar apr may jun jul aug sep oct nov dec".split()
+
+
 def _normalize_dates(low, today):
     """Write odd date forms the way _DATE_RE reads them: "fifth of jan", "20dec", "20-12", "20hb", "the 20th"."""
     low = _ordinals(low)
@@ -740,6 +743,9 @@ def _normalize_dates(low, today):
     low = re.sub(r"\b(\d{1,2})(?=" + _MON + ")", r"\1 ", low)  # "20dec"
     low = re.sub(r"(?<!rm)(?<!rm )(?<![$.\d/-])\b(\d{2})-(\d{2})\b(?![./-]?\d)(?!\s+(?:of\s+)?" + _MON + ")",
                  lambda m: f"{m[1]}/{m[2]}" if 0 < int(m[1]) <= 31 and 0 < int(m[2]) <= 12 else m[0], low)  # "20-12"
+    low = re.sub(r"\b(?:bulan|month) (1[0-2]|[1-9])\b(?!\s*(?:hari|malam|minggu|days?|nights?|weeks?|orang|pax|adults?|dewasa|hb|[/.-]\s*\d))",
+                 lambda m: "bulan " + _MON_NAMES[int(m[1]) - 1], low)  # "bulan 6" = June
+    low = re.sub(r"\b(\d{1,2})\s*(?:hb|haribulan|hari bulan)\s+bulan\s+([a-z]{3})\b", r"\1 \2", low)  # "5hb bulan 6"
     low = re.sub(r"\b(\d{1,2})\s*(?:hb|haribulan|hari bulan)\b", lambda m: _day_this_or_next_month(m, today), low)
     return re.sub(r"\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b(?!\s+(?:of\s+)?" + _MON +
                   r"|\s+(?:week|day|time|floor|night|class|row|seat|choice|flight|option))", lambda m: _day_this_or_next_month(m, today), low)  # "the 20th"
@@ -959,7 +965,7 @@ def understand(text, slots, today=None):
             slots["dest"] = code
     got = bool(places or choices)
     low = _normalize_dates(low, today)  # after the places, which use positions in text
-    dated = False
+    dated, span = False, False  # span: two dates in this message, without "back"
     soon = re.search(r"\b(?:in|lagi)\s+(\d{1,2}|" + "|".join(_NUM) + r")\s*(days?|weeks?|hari|minggu)\b", low)
     if soon and not _DATE_RE.search(low):  # "in 3 days" is when they go, not how long they stay
         n = _NUM.get(soon[1]) or int(soon[1])
@@ -990,12 +996,17 @@ def understand(text, slots, today=None):
                 role = "out"
             else:
                 role = "ret"
+            if role == "ret" and "out" in slots and not any(m[y] for y in ("iso", "wd", "rel", "y1", "y2", "y3", "y4")) and (back or len(ds) == 2 or not slots.get("ret")):
+                out = date.fromisoformat(slots["out"])
+                if d < out and (next_year := _day(d.day, d.month, None, out)) <= out + timedelta(days=60):
+                    d = next_year  # "28 dec back 4 jan", asked in January: the January after that December
             if role == "ret" and len(ds) == 1 and slots.get("ret") and d.isoformat() < slots["out"]:
                 role = "out"  # a new earlier date after a full trip = changing the departure
             if role == "out":
                 _set_out(slots, d.isoformat())
             else:
                 slots.pop("oneway", None)
+                span = (dated or len(ds) == 2) and not back
                 slots["ret"] = d.isoformat()
             got = dated = True
     for m in _LENGTH_RE.finditer(low):
@@ -1040,6 +1051,8 @@ def understand(text, slots, today=None):
     if _CHEAP_DAY_RE.search(low) or (_CHEAP_RE.search(low) and not _DATE_RE.search(low) and ("out" not in slots or after)):
         month = re.search(r"\b" + _MON, _DATE_RE.sub(" ", low))  # "cheapest in january"
         when = None if month else _period(low, today) or (None, None)  # "cheapest next month"
+        if span and slots["ret"] > slots["out"]:  # "cheapest days 15 dec to 15 jan": the days to compare, not a month-long stay
+            month, when = None, (date.fromisoformat(slots.pop("out")), date.fromisoformat(slots.pop("ret")))
         flex_range(slots, today, month=_month(month[1]) if month else None, start=when and when[0], end=when and when[1])
         got = True
     elif slots.get("done") and slots.get("out") and not dated and _CHEAPER_RE.search(low):
@@ -2763,6 +2776,7 @@ _TH_PHOTOS_FILE = Path(__file__).with_name("photos.json")  # {"DPS": {"url", "cr
 TH_PHOTOS = json.loads(_TH_PHOTOS_FILE.read_text("utf-8")) if _TH_PHOTOS_FILE.exists() else {}
 TH_TOPICS = ("travelthreads", "cheapflights", "traveldeals", "Malaysia travel", "AirAsia", "budget travel", "cuti cuti Malaysia", "travel tips")  # ideas, not ranked
 TH_LIMIT = 500
+TH_STAY = 5  # days, for the return price in a post
 TH_GAP = 2 * 3600  # between two automatic posts, so followers don't get them all at once
 TH_AGAIN = 0.9  # the same route again within 2 weeks only when it got at least 10% cheaper
 TH_LIVE_CHECKS = 2  # SerpApi searches a day to confirm a fare before it's posted
@@ -2793,7 +2807,7 @@ class PostCheck(BaseModel):
 
 
 def th_settings(s):
-    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, "max_day": 3, **(s.get("threads") or {})}
+    return {"token": "", "user": "", "renewed": "", "auto_post": True, "want_auto": True, "topic": "travelthreads", "min_score": 7, "cheap_pct": 20, "max_day": 3, "tell_fans": True, **(s.get("threads") or {})}
 
 
 def th_topic(text):
@@ -2880,6 +2894,24 @@ def th_renew(s):
         write_json(TH_FILE, st)
 
 
+def th_return(origin, dest, out, s):
+    """What it costs to come back after TH_STAY days too (one search): {"back", "ret_price"}, or {} when we can't tell."""
+    try:
+        if (serpapi_left(s) or 0) <= ALERT_RESERVE:
+            return {}
+        back = (date.fromisoformat(out) + timedelta(days=TH_STAY)).isoformat()
+        options, _ = search(origin, dest, out, back, dict(s, currency="MYR"))
+        return {"back": back, "ret_price": options[0]["price"]} if options and options[0].get("price") else {}
+    except Exception:
+        log_error()
+        return {}
+
+
+def th_return_line(r):
+    """ "\n🔁 Return, 5 days: from RM480 (back Mon 25 Jan)" """
+    return f"\n🔁 Return, {TH_STAY} days: from RM{r['ret_price']:,} (back {nice_date(r['back'])[:-5]})" if r.get("ret_price") else ""
+
+
 def th_usual(origin, offer, s):
     """What a one-way ticket usually costs that month: the middle of each day's cheapest recent fare (5 days at least), or None."""
     days, month = {}, offer["out"][:7]
@@ -2915,7 +2947,7 @@ def th_fares(s, used, hunt=None):
             level = (_insights.get((origin, o["dest"], o["out"], None, "MYR")) or {}).get("price_level")
             if price and price <= usual * th_cheap(s) and level != "high" and not th_blocked(used, key, price):
                 yield key, city_name(o["dest"]), (
-                    f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way\n"
+                    f"🔥 {city_name(origin)} → {city_name(o['dest'])} from RM{price:,} one way{th_return_line(th_return(origin, o['dest'], o['out'], s))}\n"
                     f"✈️ {option_parts(options[0], 'MYR')['airlines']} · {nice_date(o['out'])}\n📉 Usually about RM{usual:,}" + th_seen(date.today().isoformat(), "Google Flights")), ""
 
 
@@ -2944,6 +2976,8 @@ def th_cheapest(s, origin, dest, ym):
         if price and price <= days[1][2]:
             usual = days[len(days) // 2][2]
             r.update(out=days[0][0], price=price, usual=usual, airline=option_parts(options[0], "MYR")["airlines"], ok=price <= usual * th_cheap(s))
+            if r["ok"]:
+                r.update(th_return(origin, dest, r["out"], s))
         elif not r["note"]:
             r["note"] = f"the cheapest day went up to RM{price:,}" if price else "the cheapest day has just sold out"
     except Exception as e:  # keep the last good answer; no "at" on a new one, so it's tried again tomorrow
@@ -2969,7 +3003,7 @@ def th_wanted(s, used, hunt=None):
     def post(origin, dest, ym, r):
         return f"want:{origin}-{dest}:{ym}", city_name(dest), (
             f"🗓️ Cheapest day in {date.fromisoformat(ym + '-01'):%B}: {city_name(origin)} → {city_name(dest)}\n"
-            f"🔥 RM{r['price']:,} one way on {nice_date(r['out'])}\n✈️ {r['airline']}\n"
+            f"🔥 RM{r['price']:,} one way on {nice_date(r['out'])}{th_return_line(r)}\n✈️ {r['airline']}\n"
             f"📉 Most days that month: about RM{r['usual']:,}" + th_seen(r["at"], "Google Flights")), ""
     due = []
     for origin, dest, ym, _ in th_wants(s):
@@ -3110,7 +3144,7 @@ def th_draft(s, force=False, hour=None):
                     asked = {"day": today, "deal": [src, place_name, fare, img]}
                 break  # Gemini is away: don't keep asking, the next hour tries again
         unchecked = sum(not x["ai"] for x in picks)
-        picks.sort(key=lambda x: x["ai"]["score"] if x["ai"] else 0, reverse=True)
+        picks.sort(key=lambda x: x["ai"]["score"] + th_boost(st, x["src"]) if x["ai"] else 0, reverse=True)
         passed = [x for x in picks if x["ai"] and x["ai"]["ok"]]
         if not force and not asked:  # a good fare that has to wait its turn today: its search is already paid
             asked = next(({"day": today, "deal": x["deal"]} for x in passed[1:] if x["src"].startswith("fare:")), None)
@@ -3132,7 +3166,7 @@ def th_draft(s, force=False, hour=None):
                     x["text"] = re.sub(rf"(https://t\.me/{re.escape(bot_name())})$", rf"\1?start={th_tag(k)}", x["text"])
                 photo = {} if x["img"].startswith("https://") else th_photo(x["src"], x["text"])
                 banner = photo.get("url") or (x["img"] if x["img"].startswith("https://") else "")
-                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "banner": banner, "credit": photo.get("credit", ""), "topic": th_settings(s)["topic"],
+                drafts[k] = {"src": x["src"], "text": x["text"], "ai": x["ai"], "fare": x["deal"][2] if x["src"].startswith(("fare:", "want:")) else "", "banner": banner, "credit": photo.get("credit", ""), "topic": th_settings(s)["topic"],
                              "img": banner or TH_ROTATE[len(drafts) % len(TH_ROTATE)], "made": time.strftime("%Y-%m-%d %H:%M"),
                              "status": "held" if x["ai"] and not x["ai"]["ok"] else "draft"}
                 if passed and x is passed[0]:
@@ -3235,6 +3269,52 @@ def th_post(s, did, auto=False):
         log_error()
 
 
+TH_LEARN = 10  # posts with numbers needed before anything is learned from them
+
+
+def th_results(st):
+    """How each post did after a day or more: [(kind, route's place, hour, points)]. A click counts like 10 views, a visit to the bot like 30."""
+    out, yesterday = [], (date.today() - timedelta(days=1)).isoformat()
+    for k, d in st.get("drafts", {}).items():
+        n = d.get("stats")
+        if d.get("status") != "posted" or not n or d["posted"][:10] > yesterday:
+            continue
+        clicks_ = sum(v for u, v in st.get("stats", {}).get("clicks", {}).items() if u.endswith("start=" + th_tag(k)))
+        points = n.get("views", 0) + 3 * sum(n.get(f, 0) for f in ("likes", "replies", "reposts", "quotes", "shares")) + 10 * clicks_ + 30 * len(st.get("opens", {}).get(th_tag(k), []))
+        out.append((*th_kind(d["src"]), int(d["posted"][11:13]), points))
+    return out
+
+
+def th_kind(src):
+    """("sale", "") or ("fare", "DPS")"""
+    return ("sale", "") if src.startswith(("aa:", "mh:")) else ("fare", src.split(":")[1][-3:])
+
+
+def th_boost(st, src):
+    """+1 / -1 on the AI's score when this kind of post, or this place, did much better / worse than the rest. 0 until there are enough posts."""
+    done = th_results(st)
+    usual = sum(x[3] for x in done) / len(done) if len(done) >= TH_LEARN else 0
+    if not usual:
+        return 0
+    kind, place = th_kind(src)
+    same = [x[3] for x in done if place and x[1] == place]
+    same = same if len(same) >= 2 else [x[3] for x in done if x[0] == kind]  # the place itself, once it has 2 posts
+    did = sum(same) / len(same) / usual if len(same) >= 2 else 1
+    return 1 if did >= 1.3 else -1 if did <= 0.7 else 0
+
+
+def th_learned_html(st):
+    done, esc = th_results(st), lambda v: html.escape(str(v), quote=True)
+    if len(done) < TH_LEARN:
+        return (f'<h3>What works</h3><p class="hint">Learning: {len(done)} of {TH_LEARN} posts so far. After that, the kinds of posts and places people like best go first when there is a choice.</p>')
+    groups = [("Sales", [x for x in done if x[0] == "sale"]), ("Cheap flights", [x for x in done if x[0] == "fare"]),
+              ("Morning (before 12)", [x for x in done if x[2] < 12]), ("Afternoon (12 to 5)", [x for x in done if 12 <= x[2] < 17]), ("Evening (after 5)", [x for x in done if x[2] >= 17])]
+    groups += [(city_name(c), [x for x in done if x[1] == c]) for c in sorted({x[1] for x in done if x[1]}) if sum(x[1] == c for x in done) >= 2]
+    rows = "".join(f'<tr><td>{esc(name)}</td><td class="n">{len(g)}</td><td class="n">{round(sum(x[3] for x in g) / len(g))}</td></tr>' for name, g in groups if g)
+    return ('<h3>What works</h3><div class="scroll"><table><tr><th>Posts</th><th class="n">How many</th><th class="n">Points each</th></tr>' + rows
+            + '</table></div><p><small>1 view = 1 point, a like or reply 3, a link click 10, a visit to the bot 30. When there is a choice, the kinds and places that do best go first.</small></p>')
+
+
 def th_waiting(s, hour=None):
     """Today's best draft the AI passed that's still waiting (you asked for suggestions): the autopilot may post it. Or None."""
     cfg, today = th_settings(s), date.today().isoformat()
@@ -3246,11 +3326,59 @@ def th_waiting(s, hour=None):
     return max(ok)[1] if ok else None
 
 
+def th_fans(d):
+    """Customers a cheap fare is news for: they looked at that place from that city in the last 60 days, said yes to
+    alerts (deal alerts, or that airline's promos), and haven't had such a message this week."""
+    m = re.match(r"(?:fare|want):([A-Z]{3})-([A-Z]{3})", d["src"])
+    if not m:
+        return []
+    day = lambda n: (date.today() - timedelta(days=n)).isoformat()
+    out = []
+    for cid, p in aa_customers():
+        look = (p.get("interests") or {}).get(m[2])
+        said_yes = p.get("deals") or (p.get("aa_promos") is True and "AirAsia" in d["fare"]) or (p.get("mh_promos") is True and "Malaysia Airlines" in d["fare"])
+        if look and look["origin"] == m[1] and look["seen"] >= day(60) and said_yes and p.get("fare_news") is not False and p.get("fare_news_on", "") <= day(7):
+            out.append(cid)
+    return out
+
+
+def th_tell(s, hour=None):
+    """In the daytime: send today's good fares (the AI passed them, you didn't skip them) to the customers who looked at that place."""
+    if not s.get("bot_token") or not th_settings(s)["tell_fans"] or not 10 <= (time.localtime().tm_hour if hour is None else hour) < 21:
+        return
+    with _th_lock:  # marked first: a crash halfway must not message anyone twice
+        st = read_json(TH_FILE, {})
+        todo = [d for d in st.get("drafts", {}).values() if d["made"][:10] == date.today().isoformat() and d["status"] in ("draft", "posted")
+                and d.get("fare") and (d.get("ai") or {}).get("ok") and "told" not in d]
+        for d in todo:
+            d["told"] = 0
+        if todo:
+            write_json(TH_FILE, st)
+    for d in todo:
+        o, dest = re.match(r"(?:fare|want):([A-Z]{3})-([A-Z]{3})", d["src"]).groups()
+        day = re.search(r"\b\d{1,2} [A-Z][a-z]{2} 20\d\d\b", d["fare"])
+        tap = f"f{o}{dest}{datetime.strptime(day[0], '%d %b %Y').date()}" if day else f"p:{dest}"
+        name, sent = city_name(dest), 0
+        for cid in th_fans(d):
+            sent += _aa_send(s["bot_token"], cid, "sendMessage", text=f"👋 You looked at <b>{html.escape(name)}</b> lately. It's cheap right now:\n\n{html.escape(d['fare'])}\n\n"
+                             "<i>Prices change fast, tap to check it.</i>", disable_web_page_preview=True,
+                             reply_markup={"inline_keyboard": [[{"text": f"🔎 See {name[:20]} flights", "callback_data": tap}], [{"text": "🔕 Stop these messages", "callback_data": "fan:stop"}]]})
+            update_profile(cid, fare_news_on=date.today().isoformat())
+        record("fare news", f"{d['src']} sent to {sent}")
+        with _th_lock:
+            st = read_json(TH_FILE, {})
+            for x in st["drafts"].values():
+                if x["src"] == d["src"] and x["made"] == d["made"]:
+                    x["told"] = sent
+            write_json(TH_FILE, st)
+
+
 def th_tick(s):
     """Hourly: keep the key alive, look for a fare worth a post, and post it by itself unless you switched that off."""
     th_renew(s)
     th_stats(s)
     did = th_waiting(s) or th_draft(s)
+    th_tell(s)
     now = load_settings()  # looking takes minutes: you may have switched it off, or changed the key
     if did and not th_settings(now)["want_auto"] and read_json(TH_FILE, {})["drafts"][did]["src"].startswith("want:"):
         return  # "What people want" was switched off meanwhile: the draft waits
@@ -3350,7 +3478,7 @@ def wanted_html(s):
     for origin, dest, ym, n in th_wants(s)[:15]:
         k = f"{origin}-{dest}:{ym}"
         r = done.get(k) or {}
-        found = (f'<b>{esc(nice_date(r["out"]))}</b><br><small>{esc(r["airline"])}{" · " + esc(r["note"]) if r["note"] else ""}</small></td><td class="n"><b>RM{r["price"]:,}</b><br><small class="nb">one way</small></td><td class="n">RM{r["usual"]:,}</td>'
+        found = (f'<b>{esc(nice_date(r["out"]))}</b><br><small>{esc(r["airline"])}{" · " + esc(r["note"]) if r["note"] else ""}</small></td><td class="n"><b>RM{r["price"]:,}</b><br><small class="nb">one way</small>{"<br><small class=nb>return RM" + format(r["ret_price"], ",") + "</small>" if r.get("ret_price") else ""}</td><td class="n">RM{r["usual"]:,}</td>'
                  f'<td><span class="chip {fate(k, origin, r)[0]}">{fate(k, origin, r)[1]}</span>' if r.get("price") else
                  f'<small>{esc(r.get("note") or "not checked yet")}</small></td><td class="n">-</td><td class="n">-</td><td>')
         rows += (f'<tr><td><b>{esc(city_name(origin))} → {esc(city_name(dest))}</b><br><small class="nb">{date.fromisoformat(ym + "-01"):%B %Y}</small></td><td class="n">{n}</td>'
@@ -3373,6 +3501,7 @@ def promo_settings_html(s):
 <fieldset><legend>Threads and the AI</legend><div class="fields">
 {box("auto_post", th["auto_post"], "AI autopilot: post good deals by itself", "Whenever it finds something worth it, 10 am to 9 pm, at least 2 hours apart. If the AI says no, or can't check, nothing is posted. Off: drafts wait for you.")}
 <div class="f"><label for="pmd">Posts a day, at most</label><input id="pmd" name="max_day" type="number" min="1" max="10" value="{th['max_day']}"><small>Posts you make yourself count too. The same route comes back within 2 weeks only if it got at least 10% cheaper.</small></div>
+{box("tell_fans", th["tell_fans"], "Tell customers who looked at that place", "A good fare also goes to Telegram customers who searched that trip in the last 60 days and said yes to alerts. At most one a week each; they can stop it with one tap.")}
 <div class="f"><label for="ps">How strict the AI is</label><select id="ps" name="min_score">{strict}</select></div>
 <div class="f"><label for="pch">A fare must be this much below usual (%)</label><input id="pch" name="cheap_pct" type="number" min="10" max="60" value="{th['cheap_pct']}"></div>
 <div class="f"><label for="tpc">Where to post: topic on Threads</label><input id="tpc" name="topic" list="topics" maxlength="50" value="{esc(th['topic'])}" placeholder="No topic">
@@ -3559,7 +3688,7 @@ def behaviour(days=7, now=None, skip=()):
 
 TAPS_FILE = LOG_FILE.with_name("taps.jsonl")  # every button tap: when, who, which button (its own file: events stay readable)
 TAP_KINDS = [(r"d\d+:\d+", "✈️ Opened a flight's details"), (r"f[A-Z]{6}.*", "📅 Tapped a cheaper day / deal fare"),
-             (r"h[A-Z]{3}.*", "🏨 Hotels, same dates"), (r"t[A-Z]{3}.*", "🗺️ Plan my trip"), (r"hc:\d", "💰 Compare hotel prices"),
+             (r"h[A-Z]{3}.*", "🏨 Hotels, same dates"), (r"t[A-Z]{3}.*", "🗺️ Plan my trip"), (r"hc:\d", "💰 Compare hotel prices"), (r"cd:1:.*", "👍 Promo code worked"), (r"cd:0:.*", "👎 Promo code didn't work"),
              (r"all", "📋 Show all flights"), (r"file:.*", "📄 Trip plan as PDF / Word"), (r"p:.*", "🔎 Saved place / price-drop search"),
              (r"deals:yes", "🎁 Deal alerts: yes"), (r"deals:no", "🎁 Deal alerts: no thanks"), (r"deals:stop", "🎁 Deal alerts: stop"),
              (r"dr:.*", "🎁 Picked a deal region"), (r"aa:yes", "🔥 AirAsia promos: yes"), (r"aa:no", "🔥 AirAsia promos: no thanks"),
@@ -4997,7 +5126,8 @@ def handle(token, msg, s):
         update_profile(chat_id, deals=[])
         return send("🔕 Deal alerts stopped. Say \"deal alerts\" any time to start again.")
     if low == "/codes":
-        return send(codes_reply(), parse_mode="HTML", disable_web_page_preview=True)
+        rows = code_keys([x for x in codes_live() if x["kind"] == "flight"][:3])
+        return send(codes_reply(), parse_mode="HTML", disable_web_page_preview=True, **({"reply_markup": {"inline_keyboard": rows}} if rows else {}))
     if low == "/aa":
         text_, keys = aa_reply(chat_id)
         return send(text_, parse_mode="HTML", reply_markup=keys, disable_web_page_preview=True)
@@ -5248,6 +5378,8 @@ def handle(token, msg, s):
             if share:  # friends bring friends: one tap to forward the deal with the bot's link
                 extra["reply_markup"]["inline_keyboard"].append([{"text": "📤 Share this deal with a friend", "url": share}])
             extra["reply_markup"]["inline_keyboard"] += buttons.get("extra_rows", [])  # cheaper days nearby
+            shown = as_html and re.search(r"With code <code>(\w+)</code>", reply)
+            extra["reply_markup"]["inline_keyboard"] += code_keys([x for x in codes_live() if shown and x["code"] == shown[1]][:1])
     except Exception as e:  # odd flight data must never leave the user without an answer
         log_error()
         reply, as_html, extra = f"Something went wrong showing the results: {e}", False, {}
@@ -5313,6 +5445,11 @@ def handle_button(token, cq, s):
         return handle(token, {"chat": {"id": chat_id}, "text": "show all flights", "from": cq.get("from"), "button": True}, s)
     if cq.get("data", "") in ("aa:yes", "aa:no", "aa:stop", "mh:yes", "mh:no", "mh:stop"):
         return aa_button(token, chat_id, cq["data"])
+    if re.fullmatch(r"cd:[01]:(aa|mh):[A-Z0-9]{4,20}", cq.get("data", "")):
+        return tg(token, "sendMessage", chat_id=chat_id, text=code_vote(chat_id, cq["data"]))
+    if cq.get("data") == "fan:stop":
+        update_profile(chat_id, fare_news=False)
+        return tg(token, "sendMessage", chat_id=chat_id, text="🔕 OK, no more messages about places you looked at. Your other alerts stay as they are.")
     if cq.get("data", "").startswith(("deals:", "dr:")):
         return deals_button(token, chat_id, cq["data"], cq["message"].get("message_id"), s)
     if cq.get("data", "") in ("file:pdf", "file:docx"):
@@ -5659,9 +5796,9 @@ box to switch that part off. The bot picks up new keys within 30 seconds, no res
 <div class="tabs"><a href="#posts">Posts</a><a href="#wanted">What people want</a><a href="#codes">Promo codes</a><a href="#airasia">AirAsia</a><a href="#mas">Malaysia Airlines</a><a href="#promo-settings">Settings</a></div>
 <div class="panel" id="posts">{threads_html}</div>
 <div class="panel" id="wanted"><h2>What people want</h2><p class="hint">Trips customers searched in the last 30 days (no names, your own chat isn't counted). With auto on, once a day the bot finds the cheapest day
-for the next one on the list that leaves from Malaysia, and can post it. All prices are one way. "Check now" looks again right away (2 SerpApi searches, refresh after a few seconds); a good one is then posted by itself. It also brings back a trip you skipped.</p>{wanted_html}</div>
+for the next one on the list that leaves from Malaysia, and can post it. Prices are one way; a good one also shows the return price for 5 days. "Check now" looks again right away (2 SerpApi searches, 3 for a good one; refresh after a few seconds). A good one is then posted by itself. It also brings back a trip you skipped.</p>{wanted_html}</div>
 <div class="panel" id="codes"><h2>Promo codes</h2><p class="hint">Found on airasia.com and malaysiaairlines.com, with their conditions. Customers see the live ones when they say "promo code", ask for deals, or when a code makes
-a flight in their results cheaper. The bot can't try a code: that only happens on the payment page, and AirAsia doesn't allow bots in its booking pages. If you try one, press Works or Doesn't work. One that doesn't work is hidden from customers.</p>{codes_html}</div>
+a flight in their results cheaper. The bot can't try a code: that only happens on the payment page, and AirAsia doesn't allow bots in its booking pages. If you try one, press Works or Doesn't work. Customers can tap 👍 or 👎 too. A code is hidden when you say it doesn't work, or when 2 customers do and more than say it works.</p>{codes_html}</div>
 <div class="panel" id="airasia"><h2>AirAsia watch</h2><p class="hint">Sale banners and route prices from airasia.com's public pages. New flight sales go to Telegram customers who said yes.</p>{aa_html}</div>
 <div class="panel" id="mas"><h2>Malaysia Airlines watch</h2><p class="hint">The public promo list on malaysiaairlines.com. New flight promos go to Telegram customers who said yes. Their pages show no route prices.</p>{mh_html}</div>
 <div class="panel" id="promo-settings"><h2>All promo settings</h2>{promo_saved}
@@ -6049,7 +6186,35 @@ def codes_save(who, found, unread=()):
 def codes_live():
     """Codes still on the airline's page (seen in the last 26 hours), not past their end date, and not marked "doesn't work" by you."""
     fresh = (datetime.now() - timedelta(hours=26)).strftime("%Y-%m-%d %H:%M")
-    return [x for x in read_json(CODES_FILE, {}).values() if x["live"] and x["last"] >= fresh and not mh_ended(x) and (x.get("tested") or {}).get("ok") is not False]
+    return [x for x in read_json(CODES_FILE, {}).values() if x["live"] and x["last"] >= fresh and not mh_ended(x) and not code_bad(x)]
+
+
+def code_bad(x):
+    """Doesn't work: you said so, or at least 2 customers did and more than said it works (unless you marked it Works)."""
+    if x.get("tested"):
+        return not x["tested"]["ok"]
+    votes = list(x.get("votes", {}).values())
+    return votes.count(0) >= 2 and votes.count(0) > votes.count(1)
+
+
+def code_keys(codes):
+    """"Did it work?" buttons under a code."""
+    return [[{"text": f"👍 {x['code']} worked", "callback_data": f"cd:1:{x['who']}:{x['code']}"},
+             {"text": "👎 Didn't work", "callback_data": f"cd:0:{x['who']}:{x['code']}"}] for x in codes]
+
+
+def code_vote(chat_id, data):
+    """A customer tried a code. Their last answer counts. Returns the reply."""
+    _, ok, key = data.split(":", 2)
+    with _codes_lock:
+        st = read_json(CODES_FILE, {})
+        if key not in st:
+            return "That code is gone now 🙏 Say \"promo code\" to see the ones on today."
+        st[key].setdefault("votes", {})[str(chat_id)] = int(ok)
+        write_json(CODES_FILE, st)
+    record("promo code", f"{key} {'worked' if ok == '1' else 'did not work'}", chat=chat_id)
+    return "Nice! Thanks for telling me 🙌 That helps everyone." if ok == "1" else \
+        "Thanks for telling me 🙏 Codes can have extra conditions. If others say the same, I'll stop showing it."
 
 
 def code_facts(x):
@@ -6091,7 +6256,7 @@ def codes_for(dest=None, country=None):
 
 
 def codes_reply():
-    """"promo code": the airlines' codes on now, flights first. (text, buttons)"""
+    """"promo code": the airlines' codes on now, flights first."""
     e, live = html.escape, codes_live()
     groups = [("✈️ Flights", "flight"), ("🧳 Flight + hotel", "flight + hotel"), ("🏨 Hotels", "hotel")]
     lines = ["🏷️ <b>Promo codes on now</b>"]
@@ -6103,7 +6268,8 @@ def codes_reply():
     if len(lines) == 1:
         return "No promo codes on AirAsia's or Malaysia Airlines' pages right now 🙏 Tell me your trip and I'll find the cheapest flight."
     return "\n".join(lines + ["", "<i>From the airlines' own pages. I can't test a code at the payment page, so check that the total drops before you pay.</i>",
-                              "", "Tell me your trip (e.g. \"KL to Shanghai 10 March\") and I'll work out the price with the code 😊"])
+                              "", "Tell me your trip (e.g. \"KL to Shanghai 10 March\") and I'll work out the price with the code 😊",
+                              "Tried one? Tap 👍 or 👎 below."])
 
 
 def codes_html():
@@ -6113,10 +6279,11 @@ def codes_html():
     rows = ""
     for k, x in sorted(read_json(CODES_FILE, {}).items(), key=lambda kv: (kv[0] not in fresh, kv[1]["kind"] != "flight", kv[0])):
         mark = x.get("tested") or {}
-        state = ('<span class="chip bad">You: doesn\'t work</span>' if mark.get("ok") is False else '<span class="chip">Gone from the page</span>' if k not in fresh
+        votes = list(x.get("votes", {}).values())
+        state = ('<span class="chip bad">You: doesn\'t work</span>' if mark.get("ok") is False else '<span class="chip bad">Customers: doesn\'t work</span>' if code_bad(x) else '<span class="chip">Gone from the page</span>' if k not in fresh
                  else '<span class="chip good">You: works</span>' if mark.get("ok") else '<span class="chip warn">Not tried yet</span>')
         rows += (f'<tr><td><b>{esc(x["code"])}</b><br><small>{esc(PROMO_BRANDS[x["who"]][0])}</small></td><td>{esc(x["kind"])}</td><td>{esc(code_facts(x))}<br>'
-                 f'<small>{esc(x["title"])}</small></td><td class="nb">{state}{"<br><small>" + esc(mark["at"]) + "</small>" if mark else ""}</td><td class="nb"><small>{esc(x["last"])}</small></td>'
+                 f'<small>{esc(x["title"])}</small></td><td class="nb">{state}{f"<br><small>👍 {votes.count(1)} · 👎 {votes.count(0)}</small>" if votes else ""}{"<br><small>" + esc(mark["at"]) + "</small>" if mark else ""}</td><td class="nb"><small>{esc(x["last"])}</small></td>'
                  f'<td class="nb"><a href="{esc(x["url"])}" target="_blank" rel="noopener">Page</a></td>'
                  f'<td><form method="post" action="/codes/tested"><input type="hidden" name="key" value="{esc(k)}">'
                  f'<button class="small" name="ok" value="1" aria-label="{esc(x["code"])} works">Works</button> '
@@ -6193,11 +6360,11 @@ def th_stats_html(s):
         cell = lambda v: f'<td class="n">{v}</td>'
         rows += (f'<tr><td class="nb">{esc(d["posted"])}</td><td>' + (f'<a href="{esc(d["link"])}" target="_blank" rel="noopener">{esc(d["text"][:90])}…</a>' if d.get("link", "").startswith("https://") else esc(d["text"][:90]))
                  + "</td>" + "".join(cell(n.get(f, 0) if n else "-") for f in ("views", "likes", "replies")) + cell(sum(n.get(f, 0) for f in ("reposts", "quotes", "shares")) if n else "-")
-                 + cell(sum(v for u, v in clicks_.items() if u.endswith(f"start={tag}")) if own else "-") + cell(came.get(tag, 0) if own else "-") + "</tr>")
-    out.append('<div class="scroll"><table><tr><th>Posted</th><th>Post</th><th class="n">Views</th><th class="n">Likes</th><th class="n">Replies</th><th class="n">Shared</th>'
-               '<th class="n">Link clicks</th><th class="n">Opened the bot</th></tr>' + (rows or '<tr><td colspan="8"><small>No posts yet.</small></td></tr>')
-               + f'</table></div><p><small>Read from Threads at {esc(x.get("at", "-"))}, every hour. "-" in the last two: that post went out before each post had its own link.</small></p>')
-    return "".join(out)
+                 + cell(d.get("told", "-")) + cell(sum(v for u, v in clicks_.items() if u.endswith(f"start={tag}")) if own else "-") + cell(came.get(tag, 0) if own else "-") + "</tr>")
+    out.append('<div class="scroll"><table><tr><th>Posted</th><th style="min-width:200px">Post</th><th class="n">Views</th><th class="n">Likes</th><th class="n">Replies</th><th class="n">Shared</th><th class="n">Told</th>'
+               '<th class="n">Clicks</th><th class="n">Opened bot</th></tr>' + (rows or '<tr><td colspan="9"><small>No posts yet.</small></td></tr>')
+               + f'</table></div><p><small>Read from Threads at {esc(x.get("at", "-"))}, every hour. Told: customers who got it on Telegram. "-": not counted for that post.</small></p>')
+    return "".join(out) + th_learned_html(st)
 
 
 def clicks_html(s):
@@ -6385,7 +6552,7 @@ class Dashboard(BaseHTTPRequestHandler):
             study_options='<option value="all">All languages</option>' + "".join(
                 f'<option value="{esc(l)}">{esc(l)}</option>' for l in STUDY_LANGUAGES),
             study_state=(f'<div class="ok">{esc(study["state"])}'
-                         + (' <a href="/#brain">refresh</a>' if study["running"] else "") + "</div>") if study["state"] else "",
+                         + (' <a href="/#brain" onclick="location.reload()">refresh</a>' if study["running"] else "") + "</div>") if study["state"] else "",
             brain_summary=(f"{len(BRAIN['places'])} places in <code>brain/places.json</code> · "
                            f"{len(BRAIN['words'])} trip words in <code>brain/words.json</code> · "
                            f"prices remembered for {len(read_json(prices_file(), {}))} route-months in <code>brain/prices.json</code> · "
@@ -6475,6 +6642,8 @@ class Dashboard(BaseHTTPRequestHandler):
         if path == "/":
             q = urllib.parse.parse_qs(query)
             return self.page(saved=q.get("saved", [""])[0], pw=q.get("pw", [""])[0])
+        if path in ("/search", "/teach"):  # a result page opened again from its address
+            return self.go("/#test" if path == "/search" else "/#brain")
         if path == "/bell":  # polled by the page every 30 s
             body = json.dumps({"count": len(new_customers())}).encode()
             self.send_response(200)
@@ -6542,7 +6711,7 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/promos/settings":  # Threads, AirAsia and Malaysia Airlines in one form
             num = lambda k, lo, hi, old: min(max(int(form[k]), lo), hi) if re.fullmatch(r"[0-9]{1,4}", form.get(k, "")) else old
             th, aa, mh = th_settings(s), aa_settings(s), mh_settings(s)
-            th.update(auto_post=form.get("auto_post") == "on", topic=th_topic(form.get("topic", "")), min_score=num("min_score", 1, 10, th["min_score"]), max_day=num("max_day", 1, 10, th["max_day"]),
+            th.update(auto_post=form.get("auto_post") == "on", tell_fans=form.get("tell_fans") == "on", topic=th_topic(form.get("topic", "")), min_score=num("min_score", 1, 10, th["min_score"]), max_day=num("max_day", 1, 10, th["max_day"]),
                       cheap_pct=num("cheap_pct", 10, 60, th["cheap_pct"]))
             aa.update({k: form.get("aa_" + k) == "on" for k in ("on", "auto_send", "alert_routes")},
                       every_hours=num("aa_every_hours", 3, 24, aa["every_hours"]), drop_pct=num("aa_drop_pct", 5, 70, aa["drop_pct"]),
@@ -6691,7 +6860,9 @@ class Dashboard(BaseHTTPRequestHandler):
             s, cid = load_settings(), int(form["id"])
             done = "retry"
             try:
-                if self.path == "/send" and form.get("text"):
+                if self.path == "/send" and not form.get("text"):
+                    done = ""  # an empty box: nothing to send
+                elif self.path == "/send":
                     tg(s["bot_token"], "sendMessage", chat_id=cid, text=form["text"][:4000])
                     log_chat(cid, "bot", "[sent by you from the dashboard] " + form["text"][:4000])
                     done = "sent"

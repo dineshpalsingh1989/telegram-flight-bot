@@ -273,6 +273,10 @@ whenever it finds a real deal, 10 am to 9 pm, at least 2 hours apart, at most 3 
   the bot takes the most wanted trip it hasn't checked this week, reads the prices of the whole month, confirms the cheapest day
   live, and can post "Cheapest day in June: KL → Tokyo". 2 more SerpApi searches a day, every 3 days below 100 left, none below 30.
   **Turn auto off** on that tab stops the daily check and its posts; the buttons keep working.
+- **Return price:** a good one-way fare also gets its return price for 5 days (one more search, none when searches run low).
+- **Tell customers who looked at that place:** a good fare also goes to Telegram customers who searched that trip from that city in the last
+  60 days and said yes to alerts. At most one a week each, 10 am to 9 pm, "Stop these messages" under each. Can be switched off in Settings.
+- **Learning:** from 10 posts with numbers on, the kinds of posts and places people like best go first (Insights → What works).
 - **AI filter:** Gemini scores up to 3 deals from 1 to 10 with a reason. Only the best one is posted, and only at 7 or more
   (adjustable). Weak ones are held back on the Posts tab. If Gemini can't check, or there's no Gemini key, nothing is posted by itself.
 - The airline, price, date and "usually about" are printed by the code. Gemini only writes the opening line, without numbers.
@@ -298,7 +302,7 @@ whenever it finds a real deal, 10 am to 9 pm, at least 2 hours apart, at most 3 
 - Customers see them with "promo code", in deals, and in flight results when a code really makes a fare the cheapest: the bot does the sum
   only for codes whose conditions it has read, in MYR.
 - The bot doesn't try codes: that happens on the payment page, and AirAsia's robots.txt keeps bots out of its booking pages. Press
-  **Works / Doesn't work** on the Promo codes tab after trying one yourself; "Doesn't work" hides it from customers.
+  **Works / Doesn't work** on the Promo codes tab after trying one yourself; "Doesn't work" hides it from customers. Customers have 👍 / 👎 buttons too: 2 who say no (and more than say yes) hide it.
 
 ## Clicks & interest
 
