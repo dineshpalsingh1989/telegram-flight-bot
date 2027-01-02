@@ -16,6 +16,7 @@ app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"
 app.USAGE_FILE, app.ai_usage = Path(tempfile.mkdtemp()) / "ai_usage.json", {}
 app.LOG_FILE = Path(tempfile.mkdtemp()) / "logs" / "events.jsonl"  # never the real monitor log
+app.STOP_FILE = app.LOG_FILE.with_name("STOPPED.json")
 app.TAPS_FILE = app.LOG_FILE.with_name("taps.jsonl")  # nor the real tap counts
 app.trips.clear()
 

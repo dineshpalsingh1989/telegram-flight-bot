@@ -13,6 +13,7 @@ app.BRAIN = {"places": {}, "words": {}}
 app.USERS_DIR = Path(tempfile.mkdtemp()) / "users"  # never the real customer folders
 app.USAGE_FILE, app.ai_usage = Path(tempfile.mkdtemp()) / "ai_usage.json", {}
 app.LOG_FILE = Path(tempfile.mkdtemp()) / "logs" / "events.jsonl"  # never the real monitor log
+app.STOP_FILE, app.RUNS_FILE = app.LOG_FILE.with_name("STOPPED.json"), app.LOG_FILE.with_name("runs.json")
 app.TAPS_FILE = app.LOG_FILE.with_name("taps.jsonl")  # nor the real tap counts
 
 assert app.parse_query("/fly kul per 2099-01-15") == ("KUL", "PER", "2099-01-15", None)
@@ -2254,7 +2255,7 @@ new = [d for d in app.read_json(app.TH_FILE, {})["drafts"].values() if d["made"]
 assert [d["src"] for d in new] == ["aa:deal0"] and new[0]["ai"] is None, "an unposted sale may come back; one Threads may have taken can't"
 page = get("/", cookie, settings=s_th).wfile.write.call_args[0][0].decode()
 views = re.findall(r'<div class="view" data-title="([^"]+)">', page)
-assert len(views) == 7 and "AI didn&#x27;t check" in page, views
+assert len(views) == 8 and "AI didn&#x27;t check" in page, views
 ids = re.findall(r'\bid="([^"]+)"', page)
 assert len(ids) == len(set(ids)), [x for x in ids if ids.count(x) > 1]
 assert {h for h in re.findall(r'href="#([^"]+)"', page)} <= set(ids), "every menu link and tab leads somewhere"
@@ -2788,6 +2789,71 @@ with mock.patch.object(app.genai, "Client", side_effect=lambda **kw: (app.time.s
 app._clients.clear()
 (app.BRAIN_DIR / "talk.json").unlink()
 app.TH_FILE, app.LOG_FILE = real_th, real_log
+
+
+# the emergency stop: nothing leaves the bot, only the owner gets through, it holds in a running job, and it can be undone
+own = dict(s, owner_chat_id="6001", bot_token="t", gemini_key="g", travelpayouts_token="tp")
+net = []
+class Reply:
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def read(self): return b'{"result": {"message_id": 1}}'
+def tries(job):
+    try:
+        job()
+    except app.Stopped:
+        return "stopped"
+upd = lambda chat, text: {"update_id": 1, "message": {"chat": {"id": chat}, "text": text}}
+with mock.patch.object(app.urllib.request, "urlopen", side_effect=lambda r, timeout=0: net.append(r if isinstance(r, str) else r.full_url) or Reply()), mock.patch.object(app, "_pace"):
+    app.handle("t", {"chat": {"id": 6002}, "text": "stop everything"}, dict(own, serpapi_key=""))
+    assert not app.stopped(), "a customer can't stop the bot"
+    app.handle("t", {"chat": {"id": 6001}, "text": "STOP EVERYTHING!"}, own)
+    assert app.stopped()
+    net.clear()
+    assert [tries(j) for j in (lambda: app.tg("t", "sendMessage", chat_id=6002, text="x"), lambda: app.tg("t", "sendPhoto", chat_id=6002), lambda: app.tg_file("t", 6001, "a", b""),
+            lambda: app._th_call("v1.0/me/threads_publish", "K", post=True), lambda: app.generate(own, contents="x"), lambda: app.http_json("https://serpapi.com/search.json?q=1"))] == ["stopped"] * 6 and not net
+    ran = []
+    app.run_job("watch", lambda s_: ran.append(1))
+    assert not ran and app.check_models(dict(own)) is app.model_checks and not net, "no job starts, no model test"
+    assert not app.stop_allows("t", upd(6002, "hi"), own) and not app.stop_allows("t", upd(6002, "hello?"), own) and len(net) == 1, "a customer hears it once"
+    assert app.stop_allows("t", upd(6001, "start everything"), own)
+    assert "Everything is stopped" in get("/", cookie).wfile.write.call_args[0][0].decode()
+    app.handle("t", {"chat": {"id": 6001}, "text": "start everything"}, own)
+    assert not app.stopped() and tries(lambda: app.tg("t", "sendMessage", chat_id=6002, text="x")) is None
+app.run_job("watch", lambda s_: ran.append(1)); app.run_job("aa", lambda s_: 1 / 0)
+assert ran == [1] and app.read_json(app.RUNS_FILE, {})["aa"]["problem"].startswith("ZeroDivisionError") and "Problem" in app.bots_html(own)
+
+# bots you ask for: saved tasks of known kinds, they message only the owner
+mark = len(sent)
+with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "generate", side_effect=AssertionError("no Gemini for a plain price watch")):
+    app.handle("t", {"chat": {"id": 6001}, "text": "make a bot that watches KL to Bali in June and tells me when below 200"}, own)
+assert "is working" in sent[-1][1]["text"] and "RM200 or less" in sent[-1][1]["text"], sent[-1]
+hid = next(iter(app.helpers())); h = app.helpers()[hid]
+assert (h["origin"], h["dest"], h["max_price"], h["month"][5:]) == ("KUL", "DPS", 200, "06") and any(x[:3] == ("KUL", "DPS", h["month"]) for x in app.th_wants(own))
+plan = lambda **k: mock.Mock(parsed=app.HelperPlan(**k))
+with mock.patch.object(app, "generate", return_value=plan(kind="cannot", why="It can't book flights.")):
+    assert "can't book" in app.helper_make(own, "book me a flight") and len(app.helpers()) == 1
+with mock.patch.object(app, "generate", return_value=plan(kind="price", origin="KUL", dest="ZZZZ", month="2099-06")):
+    assert "Which trip" in app.helper_make(own, "watch something every day") and len(app.helpers()) == 1
+with mock.patch.object(app, "generate", return_value=plan(kind="remind", name="<b>Tea</b>", text="post a photo", every="week", weekday=0, hour=9)):
+    assert "every Monday at 9:00" in app.helper_make(own, "remind me every monday")
+at = lambda d_, h_: app.time.strptime(f"2027-01-{d_:02d} {h_:02d}:00", "%Y-%m-%d %H:%M")  # 4 Jan 2027 is a Monday
+def go(price, d_, h_):
+    n_ = len(sent)
+    with mock.patch.object(app, "tg", side_effect=fake_tg), mock.patch.object(app, "tp_prices", return_value=[(h["month"] + "-08", None, price)]):
+        app.helpers_run(own, at(d_, h_))
+    return [x[1]["text"] for x in sent[n_:]], {x[1]["chat_id"] for x in sent[n_:]}
+assert go(250, 3, 10) == ([], set()), "too dear, and not Monday"
+told = go(190, 4, 10)
+assert len(told[0]) == 2 and told[1] == {6001} and "RM190" in "".join(told[0]) and "post a photo" in "".join(told[0]), told
+assert go(190, 4, 16) == ([], set()) and go(188, 5, 10) == ([], set()) and len(go(170, 5, 16)[0]) == 1, "said once, again only when clearly lower"
+app.helper_save(hid, on=False)
+assert go(100, 6, 10) == ([], set()), "paused"
+page_ = app.bots_html(own)
+assert "&lt;b&gt;Tea" in page_ and "<b>Tea" not in page_ and "Customer bot" in page_
+for hid in list(app.helpers()):
+    app.helper_save(hid)
+assert app.helpers() == {}
 
 
 print("OK")
